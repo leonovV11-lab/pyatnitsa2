@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 import aiohttp
 
 _PATH = "/api/v5/trade/fills-history"
+_BALANCE_PATH = "/api/v5/account/balance"
 _HOSTS = {"openapi.okx.com", "eea.okx.com", "us.okx.com"}
 _PAGE_SIZE = 100
 _MAX_PAGES = 10
@@ -62,15 +63,18 @@ def _match_pair(base, quote, rows):
         side, currency = row.get("side"), row.get("feeCcy")
         if qty <= 0 or price <= 0 or (fee and currency not in {base, quote}):
             raise ValueError("Unpriced fee or invalid fill")
+        amount = _number(row["fillQuoteQty"]) if "fillQuoteQty" in row else qty * price
+        if amount <= 0:
+            raise ValueError("Invalid execution notional")
         base_fee = fee if currency == base else _ZERO
         quote_fee = fee if currency == quote else _ZERO
         if side == "buy":
-            quantity, cost = qty + base_fee, qty * price - quote_fee
+            quantity, cost = qty + base_fee, amount - quote_fee
             if quantity <= 0 or cost <= 0:
                 raise ValueError("Invalid buy net settlement")
             lots.append((quantity, cost))
         elif side == "sell":
-            remaining, proceeds = qty - base_fee, qty * price + quote_fee
+            remaining, proceeds = qty - base_fee, amount + quote_fee
             if remaining <= 0 or proceeds <= 0:
                 raise ValueError("Invalid sell net settlement")
             while remaining > 0:
@@ -136,8 +140,12 @@ def calculate_pnl(rows, *, start: float, end: float) -> SessionPnl:
                       tuple(totals[currency] for currency in sorted(totals)))
 
 
-async def read_okx_fills(request, *, start: float) -> list[dict]:
+async def read_okx_fills(request, *, start: float, instrument: str | None = None, order: str | None = None) -> list[dict]:
     params = {"instType": "SPOT", "begin": str(int(start * 1000)), "limit": str(_PAGE_SIZE)}
+    if instrument is not None:
+        params["instId"] = instrument
+    if order is not None:
+        params["ordId"] = order
     rows = []
     for _ in range(_MAX_PAGES):
         page = await request(params.copy())
@@ -174,7 +182,12 @@ class OkxFills:
         return cls(session, host, key, secret, passphrase) if key and secret and passphrase and host in _HOSTS else None
 
     async def _request(self, params):
-        path = f"{_PATH}?{urlencode(params)}"
+        return await self._read_private(_PATH, params)
+
+    async def _read_private(self, endpoint, params):
+        if endpoint not in {_PATH, _BALANCE_PATH}:
+            raise ValueError("Unsupported private read endpoint")
+        path = f"{endpoint}?{urlencode(params)}"
         stamp = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         signature = hmac.digest(self._secret.encode(), f"{stamp}GET{path}".encode(), "sha256")
         headers = {

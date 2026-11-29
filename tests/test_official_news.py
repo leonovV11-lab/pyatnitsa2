@@ -1,4 +1,5 @@
 import asyncio
+import gzip
 import ssl
 import unittest
 from datetime import UTC, datetime
@@ -213,6 +214,49 @@ class ParseOfficialFeedTests(unittest.TestCase):
 
 
 class FetchOfficialFeedTests(unittest.IsolatedAsyncioTestCase):
+    async def test_un_accepts_bounded_gzip_and_still_requires_official_dated_article(self):
+        unpress = REGISTERED_SOURCES["unpress"]
+        good = "/en/2026/sc16518.doc.htm"
+        body = gzip.compress(rss(entry(good), entry("https://unknown.invalid/en/2026/fake.doc.htm")))
+        session = Session({unpress.feed_url: Response(200, body, {
+            "Content-Encoding": "gzip", "Content-Length": str(len(body)),
+        })})
+        with patch("official_news.time.time", return_value=NOW):
+            items, health = await fetch_official_news(cast(ClientSession, session), sources=(unpress,))
+        self.assertEqual(health, {"unpress": "ok"})
+        self.assertEqual([item.url for item in items], [f"https://press.un.org{good}"])
+        self.assertFalse(session.calls[0][1]["auto_decompress"])
+
+    async def test_incomplete_or_extra_gzip_stream_and_length_mismatch_cannot_confirm_news(self):
+        payload = gzip.compress(rss(entry()))
+        responses = (
+            Response(200, payload[:-3], {"Content-Encoding": "gzip"}),
+            Response(200, payload + gzip.compress(b"extra"), {"Content-Encoding": "gzip"}),
+            Response(200, payload + b"extra", {"Content-Encoding": "gzip"}),
+            Response(200, payload, {"Content-Encoding": "gzip", "Content-Length": str(len(payload) + 1)}),
+        )
+        for response in responses:
+            with self.subTest(response=response):
+                session = Session({NVIDIA.feed_url: response})
+                items, health = await fetch_official_news(cast(ClientSession, session), sources=(NVIDIA,))
+                self.assertEqual(items, [])
+                self.assertEqual(health, {"nvidia": "invalid_feed"})
+
+    async def test_compressed_limit_counts_decoded_and_wire_bytes_separately(self):
+        packed = gzip.compress(rss(entry(description="x" * 4096)))
+        self.assertLess(len(packed), 512)
+        responses = (
+            Response(200, packed, {"Content-Encoding": "gzip"}),
+            Response(200, b"x" * 513, {"Content-Encoding": "gzip"}),
+            Response(200, b"ignored", {"Content-Encoding": "gzip", "Content-Length": "513"}),
+        )
+        with patch("official_news.MAX_FEED_BYTES", 512):
+            for response in responses:
+                session = Session({NVIDIA.feed_url: response})
+                items, health = await fetch_official_news(cast(ClientSession, session), sources=(NVIDIA,))
+                self.assertEqual(items, [])
+                self.assertEqual(health, {"nvidia": "too_large"})
+
     async def test_feed_failure_isolated_and_redirect_not_followed(self):
         session = Session({
             NVIDIA.feed_url: Response(200, rss(entry())),

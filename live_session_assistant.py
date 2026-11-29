@@ -1,19 +1,34 @@
 """Compose owner-only Telegram session prompts and fill-based reports."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Protocol
 
 from telegram import ReplyKeyboardMarkup
 
-from live_session import CUSTOM_TIME_BUTTON, Session, SessionJournal
-from live_session_pnl import FillHistoryUnavailable, OkxFills
+from live_session import (
+    CUSTOM_TIME_BUTTON,
+    EDIT_BUTTON,
+    EDIT_FIELDS,
+    START_BUTTON,
+    Session,
+    SessionJournal,
+    venue_name,
+)
+from live_session_pnl import FillHistoryUnavailable, SessionPnl
 
 _SESSION_KEYS = {
+    "balance": (("/stop",),),
     "duration": (("30м", "1ч", "2ч"), (CUSTOM_TIME_BUTTON, "/stop")),
+    "confirm": ((START_BUTTON, EDIT_BUTTON), ("/stop",)),
     "active": (("/status", "/pnl"), ("/stop",)),
     "ended": (("/start", "/pnl"),),
 }
+
+
+class FillReader(Protocol):
+    async def report(self, *, start: float, end: float) -> SessionPnl: ...
 
 
 @dataclass(frozen=True)
@@ -23,24 +38,44 @@ class AssistantReply:
     wake: bool = False
 
 
-def _keyboard(session: Session | None) -> ReplyKeyboardMarkup:
-    phase = session.phase if session is not None else ""
-    return ReplyKeyboardMarkup(_SESSION_KEYS.get(phase, (("/start", "/help"),)), resize_keyboard=True)
-
-
 class SessionAssistant:
-    def __init__(self, journal: SessionJournal, route: str, fills: OkxFills | None,
-                 count_sent: Callable[[str, int], int]):
+    def __init__(
+        self, journal: SessionJournal, route: str, fills: Mapping[str, FillReader] | FillReader | None,
+        count_sent: Callable[[str, int], int], *, position_report: Callable[[Session], str] | None = None,
+        read_venues: Collection[str] = (),
+    ):
         self.journal = journal
         self.route = route
-        self.fills = fills
+        self.fills: Mapping[str, FillReader] = (
+            fills if isinstance(fills, Mapping) else ({"okx": fills} if fills is not None else {})
+        )
         self.count_sent = count_sent
+        self.position_report = position_report
+        self.read_venues = set(read_venues) | self.fills.keys()
+
+    def _keyboard(
+        self, session: Session | None, *, venues: tuple[str, ...] = (), edit: bool = False,
+    ) -> ReplyKeyboardMarkup:
+        phase = session.phase if session is not None else ""
+        if phase == "venue":
+            keys = (venues or tuple(venue_name(venue) for venue in self.journal.venues), ("/stop",))
+        elif edit:
+            keys = (EDIT_FIELDS, ("/status", "/stop"))
+        else:
+            keys = _SESSION_KEYS.get(phase, (("/start", "/help"),))
+        return ReplyKeyboardMarkup(keys, resize_keyboard=True)
 
     async def handle(self, update_id: int, text: str, *, as_of: float) -> AssistantReply | None:
-        command = text.strip().partition(" ")[0].casefold()
+        command, _, argument = text.strip().partition(" ")
+        command = command.casefold()
         if command == "/pnl":
-            session = self.journal.get(self.route, as_of=as_of)
-            return AssistantReply(await self.report(session, as_of=as_of), _keyboard(session))
+            current = self.journal.get(self.route, as_of=as_of)
+            argument = argument.strip()
+            if argument and not (argument.isascii() and argument.isdecimal() and len(argument) <= 18):
+                return AssistantReply("Укажи номер сессии, например /pnl 12.", self._keyboard(current))
+            session = self.journal.reportable(self.route, as_of=as_of, session_id=int(argument) if argument else None)
+            text = await self.report(session, as_of=as_of)
+            return AssistantReply(text, self._keyboard(current))
         reply = self.journal.handle(self.route, update_id, text, as_of=as_of)
         if reply is None:
             return None
@@ -50,8 +85,16 @@ class SessionAssistant:
         elif reply.event == "stopped" and reply.session is not None and reply.session.started_at is not None:
             body = await self.report(reply.session, as_of=as_of)
         elif command == "/help":
-            body += "\n/pnl — отчёт по исполненным сделкам за сессию."
-        return AssistantReply(body, _keyboard(reply.session), wake=reply.event is not None)
+            body += "\n/pnl — отчёт по сделкам. /pnl 12 — отчёт по сессии №12."
+        if (
+            reply.session is not None and reply.session.venue is not None
+            and reply.session.phase in {"confirm", "active"} and reply.session.venue not in self.read_venues
+        ):
+            body += "\nДоступны сигналы и графики. Для фактического PnL нужно подключить чтение исполнений."
+        return AssistantReply(
+            body, self._keyboard(reply.session, venues=reply.venue_options, edit=reply.edit_options),
+            wake=reply.event is not None,
+        )
 
     async def finished(self, *, as_of: float) -> AssistantReply | None:
         session = self.journal.claim_finished(self.route, as_of=as_of)
@@ -59,22 +102,31 @@ class SessionAssistant:
             return None
         # Preserve the keyboard of a newer session if one has already been started.
         current = self.journal.get(self.route, as_of=as_of)
-        return AssistantReply(await self.report(session, as_of=as_of), _keyboard(current))
+        return AssistantReply(await self.report(session, as_of=as_of), self._keyboard(current))
 
     async def report(self, session: Session | None, *, as_of: float) -> str:
         if session is None or session.started_at is None or session.ends_at is None or session.budget is None:
             return "Запусти сессию через /start. Отчёт появится после её начала."
         status = "Сессия завершена" if session.phase == "ended" else "Сессия активна"
         sent = self.count_sent(self.route, session.id)
-        header = f"📊 {status}\nБюджет {session.budget:f} USDT · Получено сигналов {sent}."
-        if self.fills is None:
-            return f"{header}\nФактический PnL недоступен. Для него подключи чтение исполнений OKX."
+        venue = session.venue
+        if venue is None:
+            return "Площадка этой сессии неизвестна. Запусти новую сессию через /start."
+        label = venue_name(venue)
+        header = f"📊 {status} · {label} · №{session.id}\nБюджет {session.budget:f} USDT · Получено сигналов {sent}."
+        if self.position_report is not None and (positions := self.position_report(session)):
+            header += f"\n{positions}"
+        reader = self.fills.get(venue)
+        if reader is None:
+            if venue in self.read_venues:
+                return f"{header}\nPnL по карточкам появляется после подтверждения ордера в Telegram."
+            return f"{header}\nФактический PnL недоступен. Для него подключи чтение исполнений {label}."
         try:
-            result = await self.fills.report(start=session.started_at, end=min(as_of, session.ends_at))
+            result = await reader.report(start=session.started_at, end=min(as_of, session.ends_at))
         except FillHistoryUnavailable:
-            return f"{header}\nИстория OKX сейчас недоступна. Повтори /pnl позже."
+            return f"{header}\nИстория {label} сейчас недоступна. Повтори /pnl позже."
 
-        lines = [header, "Спотовые исполнения OKX за время сессии."]
+        lines = [header, f"Спотовые исполнения {label} за время сессии."]
         if result.closed_fills:
             percent = result.realized / session.budget * Decimal(100)
             label = "PnL сопоставленных сделок" if result.excluded else "Реализованный PnL с комиссиями"

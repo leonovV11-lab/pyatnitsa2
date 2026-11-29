@@ -41,8 +41,11 @@ class TelegramOutbox:
                     SELECT id, status, expires_at, payload, issued_at, reason FROM live_setups;
             """)
             db.execute("BEGIN IMMEDIATE")
-            if "photo" not in {row[1] for row in db.execute("PRAGMA table_info(telegram_deliveries)")}:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(telegram_deliveries)")}
+            if "photo" not in columns:
                 db.execute("ALTER TABLE telegram_deliveries ADD COLUMN photo INTEGER NOT NULL DEFAULT 0")
+            if "sent_at" not in columns:
+                db.execute("ALTER TABLE telegram_deliveries ADD COLUMN sent_at REAL")
 
     @staticmethod
     def enqueue(db, signal_id, route, now):
@@ -109,9 +112,10 @@ class TelegramOutbox:
                 else:
                     state = "rejected"
             db.execute("""
-                UPDATE telegram_deliveries SET state=?, next_attempt_at=?, message_id=?, reason=?, photo=?
+                UPDATE telegram_deliveries SET state=?, next_attempt_at=?, message_id=?, reason=?, photo=?, sent_at=?
                 WHERE signal_id=?
-            """, (state, next_attempt, result.message_id, result.reason, result.photo, signal_id))
+            """, (state, next_attempt, result.message_id, result.reason, result.photo,
+                  (result.sent_at or now) if state == "sent" else None, signal_id))
             return state
 
     def claim_update(self, route, now):

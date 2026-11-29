@@ -52,16 +52,22 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
             await monitor.publish_technical_setups(batch)
             quotes.assert_not_awaited()
             opening = await assistant.handle(1, "/start", as_of=STAMP)
+            chosen = await assistant.handle(6, "OKX", as_of=STAMP)
             duration = await assistant.handle(2, "75 USDT", as_of=STAMP)
             custom = await assistant.handle(3, "Своё время", as_of=STAMP)
-            ready = await assistant.handle(4, "1ч 25м", as_of=STAMP)
-            assert opening is not None and duration is not None and custom is not None and ready is not None
+            pending_start = await assistant.handle(4, "1ч 25м", as_of=STAMP)
+            ready = await assistant.handle(7, "Начать", as_of=STAMP)
+            assert opening is not None and duration is not None and custom is not None
+            assert chosen is not None and pending_start is not None and ready is not None
             self.assertIn("Пятница на связи", opening.text)
+            self.assertEqual(opening.keyboard.keyboard[0][0].text, "OKX")
             self.assertIn("Сколько работаем", duration.text)
             self.assertEqual(duration.keyboard.keyboard[0][0].text, "30м")
             self.assertEqual(duration.keyboard.keyboard[1][0].text, "Своё время")
             self.assertIn("1ч 25м", custom.text)
             self.assertFalse(custom.wake)
+            self.assertFalse(pending_start.wake)
+            self.assertEqual(pending_start.keyboard.keyboard[0][0].text, "Начать")
             self.assertTrue(ready.wake)
 
             await monitor.publish_technical_setups(batch)
@@ -90,7 +96,7 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
             journal = LiveJournal(Path(root) / "live.sqlite3")
             sessions = SessionJournal(journal.connect)
             assistant = SessionAssistant(sessions, ROUTE, None, journal.telegram.count_session_sent)
-            for index, text in enumerate(("/start", "25,50", "1"), 1):
+            for index, text in enumerate(("/start", "OKX", "25,50", "1", "Начать"), 1):
                 await assistant.handle(index, text, as_of=STAMP)
             self.assertIsNone(await assistant.finished(as_of=STAMP + 59))
             result = await assistant.finished(as_of=STAMP + 60)
@@ -99,3 +105,27 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("+0", result.text)
             restarted = SessionAssistant(SessionJournal(journal.connect), ROUTE, None, journal.telegram.count_session_sent)
             self.assertIsNone(await restarted.finished(as_of=STAMP + 61))
+
+    async def test_old_session_report_uses_its_venue_and_can_include_position_summary(self):
+        with TemporaryDirectory() as root:
+            journal = LiveJournal(Path(root) / "live.sqlite3")
+            sessions = SessionJournal(journal.connect)
+            okx = Mock(spec=OkxFills)
+            binance = Mock(spec=OkxFills)
+            empty = SessionPnl(Decimal(0), Decimal(0), 0, ())
+            okx.report = AsyncMock(return_value=empty)
+            binance.report = AsyncMock(return_value=empty)
+            assistant = SessionAssistant(
+                sessions, ROUTE, {"okx": okx, "binance": binance}, journal.telegram.count_session_sent,
+                position_report=lambda session: f"Открытые позиции {session.venue}",
+            )
+            for index, text in enumerate(("/start", "Binance, 75 USDT, 1", "Начать"), 1):
+                await assistant.handle(index, text, as_of=STAMP)
+            for index, text in enumerate(("/start", "OKX, 75 USDT, 2", "Начать"), 4):
+                await assistant.handle(index, text, as_of=STAMP + 60)
+            report = await assistant.finished(as_of=STAMP + 61)
+            assert report is not None
+            self.assertIn("Binance", report.text)
+            self.assertIn("Открытые позиции binance", report.text)
+            okx.report.assert_not_awaited()
+            binance.report.assert_awaited_once_with(start=STAMP, end=STAMP + 60)

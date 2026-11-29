@@ -7,7 +7,9 @@ import math
 import re
 import time
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation, localcontext
 from itertools import pairwise
+from typing import TypeGuard
 
 import aiohttp
 import pandas as pd
@@ -19,7 +21,11 @@ _INTERVALS = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14400}
 _SYMBOL = re.compile(r"[A-Z0-9]+/USDT")
 _OKX_CATALOG_PATH = "/api/v5/public/instruments"
 _BINANCE_CATALOG_PATH = "/api/v3/exchangeInfo"
+_OKX_DEPTH_PATH = "/api/v5/market/books"
+_BINANCE_DEPTH_PATH = "/api/v3/depth"
+_DEPTH_LEVELS = 20
 _MAX_CATALOG_BYTES = 8 * 1024 * 1024
+_MAX_DEPTH_BYTES = 128 * 1024
 _MAX_CATALOG_ROWS = 10_000
 _CATALOG_TTL = 300.0
 _CATALOG_RETRY_SECONDS = 5.0
@@ -44,6 +50,178 @@ class Quote:
         return 0 <= time.time() - self.observed_at <= max_age
 
 
+@dataclass(frozen=True, slots=True)
+class MarketCapabilities:
+    """Capabilities of the public spot client, before a live health check."""
+
+    book_source_timestamp: bool
+    catalog: bool = True
+    candles: bool = True
+    batch_quotes: bool = True
+    depth: bool = True
+    order_rules: bool = True
+
+
+def _decimal(value: object, *, allow_zero: bool = False) -> Decimal:
+    if isinstance(value, bool) or not isinstance(value, (Decimal, float, int, str)) or len(str(value)) > 65:
+        raise MarketError("Invalid decimal market value")
+    try:
+        result = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise MarketError("Invalid decimal market value") from exc
+    if not result.is_finite() or result < 0 or (not allow_zero and result == 0):
+        raise MarketError("Invalid decimal market value")
+    if result and not -30 <= result.adjusted() <= 30:
+        raise MarketError("Decimal market value outside supported bounds")
+    return result
+
+
+def _optional_bound(value: object) -> Decimal | None:
+    if value is None or value == "":
+        return None
+    return _decimal(value, allow_zero=True) or None
+
+
+def _outside(value: Decimal, minimum: Decimal | None, maximum: Decimal | None) -> bool:
+    return (minimum is not None and value < minimum) or (maximum is not None and value > maximum)
+
+
+@dataclass(frozen=True, slots=True)
+class InstrumentRules:
+    """Venue-provided static spot limit-order rules; amounts use native currencies."""
+
+    venue: str
+    symbol: str
+    native_id: str
+    base: str
+    quote: str
+    tick_size: Decimal
+    quantity_step: Decimal
+    min_quantity: Decimal
+    max_quantity: Decimal | None
+    min_price: Decimal | None = None
+    max_price: Decimal | None = None
+    min_notional: Decimal | None = None
+    max_notional: Decimal | None = None
+
+    def align_limit(self, price: object, quantity: object) -> tuple[Decimal, Decimal]:
+        """Floor the limit price and base quantity, then enforce static bounds."""
+        with localcontext() as ctx:
+            ctx.prec = 80
+            price_on_grid = (_decimal(price) // self.tick_size) * self.tick_size
+            quantity_on_grid = (_decimal(quantity) // self.quantity_step) * self.quantity_step
+            if not price_on_grid or _outside(price_on_grid, self.min_price, self.max_price):
+                raise MarketError("Limit price outside venue bounds")
+            if not quantity_on_grid or _outside(quantity_on_grid, self.min_quantity, self.max_quantity):
+                raise MarketError("Limit quantity outside venue bounds")
+            if _outside(price_on_grid * quantity_on_grid, self.min_notional, self.max_notional):
+                raise MarketError("Limit notional outside venue bounds")
+        return price_on_grid, quantity_on_grid
+
+
+@dataclass(frozen=True, slots=True)
+class DepthExecution:
+    quantity: Decimal
+    average_price: Decimal
+    worst_price: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class OrderBook:
+    symbol: str
+    venue: str
+    bids: tuple[tuple[Decimal, Decimal], ...]
+    asks: tuple[tuple[Decimal, Decimal], ...]
+    observed_at: float
+    source_at: float | None
+
+    def execution(self, quantity: object, *, side: str) -> DepthExecution:
+        """Estimate an immediate base quantity fill from the verified snapshot."""
+        if side not in ("buy", "sell"):
+            raise MarketError("Invalid order book side")
+        if not 0 <= time.time() - self.observed_at <= DEFAULT_QUOTE_MAX_AGE:
+            raise MarketError("Order book is stale")
+        levels = self.asks if side == "buy" else self.bids
+        amount = remaining = _decimal(quantity)
+        spent = Decimal(0)
+        with localcontext() as ctx:
+            ctx.prec = 80
+            for price, size in levels:
+                used = min(size, remaining)
+                spent += used * price
+                remaining -= used
+                if remaining == 0:
+                    return DepthExecution(amount, spent / amount, price)
+        raise MarketError("Insufficient order book depth")
+
+
+def _binance_limits(row: dict) -> dict:
+    interesting = {"PRICE_FILTER", "LOT_SIZE", "MIN_NOTIONAL", "NOTIONAL"}
+    filters = {}
+    if not isinstance(raw := row.get("filters"), list):
+        raise MarketError("Missing Binance filters")
+    for entry in raw:
+        if not isinstance(entry, dict) or not isinstance(kind := entry.get("filterType"), str):
+            raise MarketError("Invalid Binance filter")
+        if kind not in interesting:
+            continue
+        if kind in filters:
+            raise MarketError("Duplicate Binance filter")
+        filters[kind] = entry
+    price_filter = filters.get("PRICE_FILTER", {})
+    quantity_filter = filters.get("LOT_SIZE", {})
+    min_notionals = [
+        _decimal(filters[name].get("minNotional"), allow_zero=True)
+        for name in ("MIN_NOTIONAL", "NOTIONAL") if name in filters
+    ]
+    return {
+        "tick_size": _decimal(price_filter.get("tickSize")),
+        "quantity_step": _decimal(quantity_filter.get("stepSize")),
+        "min_quantity": _decimal(quantity_filter.get("minQty")),
+        "max_quantity": _decimal(quantity_filter.get("maxQty")),
+        "min_price": _optional_bound(price_filter.get("minPrice")),
+        "max_price": _optional_bound(price_filter.get("maxPrice")),
+        "min_notional": max(min_notionals, default=Decimal(0)) or None,
+        "max_notional": _optional_bound(filters.get("NOTIONAL", {}).get("maxNotional")),
+    }
+
+
+def _order_rules(exchange: str, row: dict, base: str, quote: str, instrument: str) -> InstrumentRules:
+    # OKX minSz and maxLmtSz are base quantities for spot. Its USD maxLmtAmt is not native quote notional.
+    if exchange == "okx":
+        limits = {
+            "tick_size": _decimal(row.get("tickSz")),
+            "quantity_step": _decimal(row.get("lotSz")),
+            "min_quantity": _decimal(row.get("minSz")),
+            "max_quantity": _optional_bound(row.get("maxLmtSz")),
+        }
+    else:
+        limits = _binance_limits(row)
+    rules = InstrumentRules(exchange, f"{base}/{quote}", instrument, base, quote, **limits)
+    for low, high in (
+        (rules.min_price, rules.max_price),
+        (rules.min_quantity, rules.max_quantity),
+        (rules.min_notional, rules.max_notional),
+    ):
+        if low is not None and high is not None and low > high:
+            raise MarketError("Inconsistent order rules")
+    return rules
+
+
+def _book_levels(raw: object, *, bids: bool) -> tuple[tuple[Decimal, Decimal], ...]:
+    if not isinstance(raw, list) or not 1 <= len(raw) <= _DEPTH_LEVELS:
+        raise MarketError("Invalid order book level count")
+    levels = []
+    for row in raw:
+        if not isinstance(row, list) or len(row) < 2:
+            raise MarketError("Invalid order book level")
+        levels.append((_decimal(row[0]), _decimal(row[1])))
+    if any((first[0] <= following[0] if bids else first[0] >= following[0])
+           for first, following in pairwise(levels)):
+        raise MarketError("Invalid order book level order")
+    return tuple(levels)
+
+
 def _number(value):
     if isinstance(value, bool):
         raise TypeError("Boolean market value")
@@ -53,7 +231,7 @@ def _number(value):
     return number
 
 
-def _valid_asset(value):
+def _valid_asset(value: object) -> TypeGuard[str]:
     # Binance lists some spot assets with Unicode names. Punctuation and control characters are not asset names.
     return isinstance(value, str) and 0 < len(value) <= 32 and value.isalnum() and value.upper() == value
 
@@ -64,6 +242,7 @@ class Market:
             raise ValueError(f"Unsupported spot exchange: {exchange}")
         self.session = session
         self.exchange = exchange
+        self.capabilities = MarketCapabilities(book_source_timestamp=exchange == "okx")
         self._all_spot = all_spot
         self._requests = asyncio.Semaphore(6)
         self._pace = asyncio.Lock()
@@ -71,6 +250,7 @@ class Market:
         self._retry_at = 0.0
         self._catalog_lock = asyncio.Lock()
         self._catalog: dict[str, str] = {}
+        self._rules: dict[str, InstrumentRules] = {}
         self._catalog_expires_at = 0.0
         self._catalog_retry_at = 0.0
 
@@ -98,11 +278,16 @@ class Market:
                         self._retry_at = max(self._retry_at, time.monotonic() + delay)
                     if response.status != 200:
                         raise MarketError(f"{self.exchange} {path}: HTTP {response.status}")
+                    limit = None
                     if path in {_OKX_CATALOG_PATH, _BINANCE_CATALOG_PATH}:
+                        limit = _MAX_CATALOG_BYTES
+                    elif path in {_OKX_DEPTH_PATH, _BINANCE_DEPTH_PATH}:
+                        limit = _MAX_DEPTH_BYTES
+                    if limit is not None:
                         payload = bytearray()
                         async for chunk in response.content.iter_chunked(64 * 1024):
-                            if len(payload) + len(chunk) > _MAX_CATALOG_BYTES:
-                                raise MarketError(f"{self.exchange} spot catalog exceeds its size limit")
+                            if len(payload) + len(chunk) > limit:
+                                raise MarketError(f"{self.exchange} {path}: response exceeds its size limit")
                             payload.extend(chunk)
                         body = json.loads(payload)
                     else:
@@ -153,6 +338,7 @@ class Market:
         if len(rows) > _MAX_CATALOG_ROWS:
             raise MarketError(f"{self.exchange} spot catalog exceeds its instrument limit")
         catalog = {}
+        rules = {}
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -163,12 +349,19 @@ class Market:
             if not active:
                 continue
             base, quote, instrument = row.get(base_key), row.get(quote_key), row.get(symbol_key)
-            if (_valid_asset(base) and _valid_asset(quote) and base != quote
+            if (_valid_asset(base) and _valid_asset(quote) and base != quote and isinstance(instrument, str)
                     and instrument == f"{base}{separator}{quote}"):
-                catalog[f"{base}/{quote}"] = instrument
+                symbol = f"{base}/{quote}"
+                if symbol in catalog:
+                    raise MarketError(f"{self.exchange} spot catalog contains a duplicate symbol")
+                catalog[symbol] = instrument
+                try:
+                    rules[symbol] = _order_rules(self.exchange, row, base, quote, instrument)
+                except MarketError:
+                    _LOG.debug("Unusable %s order rules for %s", self.exchange, symbol)
         if not catalog or len(set(catalog.values())) != len(catalog):
             raise MarketError(f"{self.exchange} spot catalog is empty or ambiguous")
-        return catalog
+        return catalog, rules
 
     async def _spot_catalog(self):
         async with self._catalog_lock:
@@ -178,7 +371,7 @@ class Market:
             if now < self._catalog_retry_at:
                 raise MarketError(f"{self.exchange} spot catalog is temporarily unavailable")
             try:
-                self._catalog = await self._read_catalog()
+                self._catalog, self._rules = await self._read_catalog()
             except MarketError:
                 self._catalog_retry_at = time.monotonic() + _CATALOG_RETRY_SECONDS
                 raise
@@ -188,6 +381,13 @@ class Market:
     async def spot_symbols(self) -> tuple[str, ...]:
         """Return the sorted active public spot catalog, including non-USDT quotes."""
         return tuple(sorted(await self._spot_catalog()))
+
+    async def instrument_rules(self, symbol: str) -> InstrumentRules:
+        """Require verified native static rules when preparing an actionable size."""
+        catalog = await self._spot_catalog()
+        if symbol not in catalog or (rules := self._rules.get(symbol)) is None:
+            raise MarketError(f"{self.exchange} {symbol}: verified order rules are unavailable")
+        return rules
 
     async def _instruments(self, symbols):
         if not self._all_spot:
@@ -259,6 +459,34 @@ class Market:
         if symbol not in quotes:
             raise MarketError(f"{self.exchange} {symbol}: no fresh order book quote")
         return quotes[symbol]
+
+    async def depth(self, symbol: str) -> OrderBook:
+        """Read bounded full-book levels from this spot venue with conservative freshness."""
+        instrument = (await self._instruments((symbol,)))[symbol]
+        source_at = None
+        if self.capabilities.book_source_timestamp:
+            rows, started = await self._get(_OKX_DEPTH_PATH, instId=instrument, sz=_DEPTH_LEVELS)
+            rows = self._rows(rows)
+            if len(rows) != 1 or not isinstance(book := rows[0], dict):
+                raise MarketError(f"{self.exchange} {symbol}: invalid order book response")
+            try:
+                source_at = _number(book.get("ts")) / 1000
+            except (OverflowError, TypeError, ValueError) as exc:
+                raise MarketError(f"{self.exchange} {symbol}: invalid order book timestamp") from exc
+            if source_at <= 0 or source_at > time.time() + 1:
+                raise MarketError(f"{self.exchange} {symbol}: invalid order book timestamp")
+        else:
+            book, started = await self._get(_BINANCE_DEPTH_PATH, symbol=instrument, limit=_DEPTH_LEVELS)
+            if not isinstance(book, dict):
+                raise MarketError(f"{self.exchange} {symbol}: invalid order book response")
+        stamp = min(started, source_at) if source_at is not None else started
+        if not 0 <= time.time() - stamp <= DEFAULT_QUOTE_MAX_AGE:
+            raise MarketError(f"{self.exchange} {symbol}: order book is stale")
+        bids = _book_levels(book.get("bids"), bids=True)
+        asks = _book_levels(book.get("asks"), bids=False)
+        if bids[0][0] > asks[0][0]:
+            raise MarketError(f"{self.exchange} {symbol}: crossed order book")
+        return OrderBook(symbol, self.exchange, bids, asks, stamp, source_at)
 
     async def quotes(self, symbols):
         """Get a batch of fresh quotes and omit instruments without a usable book."""

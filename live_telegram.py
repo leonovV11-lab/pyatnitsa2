@@ -68,6 +68,7 @@ class DeliveryResult:
     retry_after: int | None = None
     reason: str | None = None
     photo: bool = False
+    sent_at: float | None = None
 
 
 def _is_positive_int(value: object) -> TypeGuard[int]:
@@ -319,7 +320,9 @@ def _message_result(message, chat_id: int, expected_id: int | None = None) -> De
         and _is_positive_int(message_id)
         and (expected_id is None or message_id == expected_id)
     ):
-        return DeliveryResult("sent", message_id=message_id)
+        date = getattr(message, "date", None)
+        stamp = date.timestamp() if expected_id is None and isinstance(date, datetime) and date.tzinfo else None
+        return DeliveryResult("sent", message_id=message_id, sent_at=stamp)
     return DeliveryResult("unconfirmed", reason="invalid_reply")
 
 
@@ -330,10 +333,18 @@ def _photo_caption(text: str) -> str:
     return encoded[:2044].decode("utf-16-le", errors="ignore").rsplit("\n", 1)[0] + "\n…"
 
 
-def _source_button(caption: str, url: str) -> InlineKeyboardMarkup | None:
-    if url in caption:
-        return None
-    return InlineKeyboardMarkup([[InlineKeyboardButton("Источник новости", url=url)]])
+def _setup_buttons(signal: dict, caption: str) -> InlineKeyboardMarkup | None:
+    rows = []
+    if signal.get("url") and signal["url"] not in caption:
+        rows.append([InlineKeyboardButton("Источник новости", url=signal["url"])])
+    if type(signal.get("session_id")) is int and re.fullmatch(r"[a-f0-9]{32}", signal["id"]):
+        identity = signal["id"]
+        rows.extend([
+            [InlineKeyboardButton("Проверить вход сейчас", callback_data=f"ps:r:{identity}")],
+            [InlineKeyboardButton("Привязать покупку", callback_data=f"ps:b:{identity}"),
+             InlineKeyboardButton("Привязать продажу", callback_data=f"ps:s:{identity}")],
+        ])
+    return InlineKeyboardMarkup(rows) if rows else None
 
 
 async def send_signal(bot: Bot, chat_id: int, signal: dict) -> DeliveryResult:
@@ -344,8 +355,10 @@ async def send_signal(bot: Bot, chat_id: int, signal: dict) -> DeliveryResult:
         return DeliveryResult("rejected", reason="chat_id_invalid")
     try:
         text, expiry = _render(signal)
-        markup = (reply_markup(signal["id"], "waiting")
-                  if signal.get("type") != "technical_setup" and signal.get("reply_required") is True else None)
+        if signal.get("type") == "technical_setup":
+            markup = _setup_buttons(signal, text)
+        else:
+            markup = reply_markup(signal["id"], "waiting") if signal.get("reply_required") is True else None
     except (AttributeError, OverflowError, OSError, TypeError, ValueError):
         return DeliveryResult("rejected", reason="signal_invalid")
     png = None
@@ -358,7 +371,7 @@ async def send_signal(bot: Bot, chat_id: int, signal: dict) -> DeliveryResult:
             caption = _photo_caption(text)
             message = await bot.send_photo(
                 chat_id=chat_id, photo=InputFile(png, filename="signal.png"), caption=caption,
-                parse_mode=None, reply_markup=_source_button(caption, signal["url"]),
+                parse_mode=None, reply_markup=_setup_buttons(signal, caption),
                 allow_paid_broadcast=False, **TIMEOUTS,
             )
         else:
@@ -386,7 +399,7 @@ async def edit_signal(
         text, _ = _render(signal, reason)
         markup: _ReplyMarkup = {}
         if signal.get("type") == "technical_setup":
-            markup["reply_markup"] = None
+            markup["reply_markup"] = _setup_buttons(signal, text)
         elif signal.get("reply_required") is True:
             markup["reply_markup"] = reply_markup(signal["id"], response_state)
     except (AttributeError, OverflowError, OSError, TypeError, ValueError):
@@ -396,7 +409,7 @@ async def edit_signal(
             caption = _photo_caption(text)
             message = await bot.edit_message_caption(
                 chat_id=chat_id, message_id=message_id, caption=caption,
-                parse_mode=None, reply_markup=_source_button(caption, signal["url"]), **TIMEOUTS,
+                parse_mode=None, reply_markup=_setup_buttons(signal, caption), **TIMEOUTS,
             )
         else:
             message = await bot.edit_message_text(

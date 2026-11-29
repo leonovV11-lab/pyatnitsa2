@@ -5,6 +5,7 @@ import json
 import re
 import ssl
 import time
+import zlib
 from dataclasses import dataclass
 from datetime import datetime
 from email.utils import parsedate_to_datetime
@@ -16,11 +17,14 @@ from xml.etree import ElementTree
 import aiohttp
 import certifi
 
+from official_bls import cached_labor_cpi
+
 MAX_FEED_BYTES = 2 * 1024 * 1024
 MAX_ITEMS_PER_SOURCE = 40
 FEED_TIMEOUT = aiohttp.ClientTimeout(total=10)
 ATOM = "{http://www.w3.org/2005/Atom}"
 XML_DECLARATION = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_BLS_FEED = "https://www.bls.gov/feed/cpi.rss"
 
 
 @dataclass(frozen=True)
@@ -56,7 +60,7 @@ SOURCES = (
                "www.federalreserve.gov", "/newsevents/pressreleases/"),
     NewsSource("ecb", "European Central Bank", "https://www.ecb.europa.eu/rss/press.html",
                "www.ecb.europa.eu", "/press/"),
-    NewsSource("bls", "U.S. Bureau of Labor Statistics", "https://www.bls.gov/feed/cpi.rss",
+    NewsSource("bls", "U.S. Bureau of Labor Statistics", _BLS_FEED,
                "www.bls.gov", "/news.release/", reuse_article_url=True),
     NewsSource("sec", "U.S. Securities and Exchange Commission", "https://www.sec.gov/news/pressreleases.rss",
                "www.sec.gov", "/newsroom/press-releases/"),
@@ -130,6 +134,9 @@ def _published_at(raw: str) -> float | None:
 def _digest(*values: str | float) -> str:
     return sha256(json.dumps(values, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
+def _bls_cpi_id(published: float) -> str:
+    return _digest("bls", "cpi", published)
+
 
 def _item_from_entry(
     entry: ElementTree.Element, source: NewsSource, atom: str, fetched_at: float,
@@ -154,6 +161,8 @@ def _item_from_entry(
         return None
     # BLS republishes some recurring releases at a fixed latest-release URL.
     identity = _digest(source.slug, url, stamp) if source.reuse_article_url else _digest(source.slug, url)
+    if source.feed_url == _BLS_FEED:
+        identity = _bls_cpi_id(stamp)
     return NewsItem(id=identity, source=source.slug, publisher=source.publisher, title=title[:500], url=url,
                     published_at=stamp, fetched_at=fetched_at, revision=_digest(title, stamp, details, updated))
 
@@ -200,12 +209,38 @@ async def _fetch_feed(session: aiohttp.ClientSession, source: NewsSource) -> tup
         ) as response:
             if response.status != 200:
                 return [], f"http_{response.status}"
-            if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+            encoding = response.headers.get("Content-Encoding", "identity").strip().lower()
+            if encoding not in {"identity", "gzip"}:
                 return [], "unsupported_encoding"
-            async for chunk in response.content.iter_chunked(64 * 1024):
-                if len(payload) + len(chunk) > MAX_FEED_BYTES:
+            declared_length = response.headers.get("Content-Length")
+            expected_bytes = None
+            if declared_length is not None:
+                if not re.fullmatch(r"[0-9]{1,16}", declared_length.strip()):
+                    return [], "invalid_feed"
+                expected_bytes = int(declared_length)
+                if expected_bytes > MAX_FEED_BYTES:
                     return [], "too_large"
+            decoder = zlib.decompressobj(wbits=16 + zlib.MAX_WBITS) if encoding == "gzip" else None
+            wire_bytes = 0
+            async for chunk in response.content.iter_chunked(64 * 1024):
+                wire_bytes += len(chunk)
+                if wire_bytes > MAX_FEED_BYTES:
+                    return [], "too_large"
+                if decoder is not None:
+                    if decoder.eof:
+                        return [], "invalid_feed"
+                    chunk = decoder.decompress(chunk, MAX_FEED_BYTES - len(payload) + 1)
+                    if len(chunk) + len(payload) > MAX_FEED_BYTES or decoder.unconsumed_tail:
+                        return [], "too_large"
+                    if decoder.unused_data:
+                        return [], "invalid_feed"
                 payload.extend(chunk)
+            if (expected_bytes is not None and expected_bytes != wire_bytes) or (
+                decoder is not None and not decoder.eof
+            ):
+                return [], "invalid_feed"
+    except zlib.error:
+        return [], "invalid_feed"
     except TimeoutError:
         return [], "timeout"
     except (aiohttp.ClientError, OSError):
@@ -217,10 +252,23 @@ async def _fetch_feed(session: aiohttp.ClientSession, source: NewsSource) -> tup
     return items, "ok" if items else "no_verified_items"
 
 
+async def _fetch_verified_source(session: aiohttp.ClientSession, source: NewsSource):
+    items, status = await _fetch_feed(session, source)
+    if status == "ok" or source.feed_url != _BLS_FEED:
+        return items, status
+    release = cached_labor_cpi(session)
+    if release is None:
+        return items, status
+    return [NewsItem(
+        _bls_cpi_id(release.published_at), source.slug, source.publisher,
+        release.headline, release.url, release.published_at, time.time(), release.revision,
+    )], "ok"
+
+
 async def fetch_official_news(
     session: aiohttp.ClientSession, *, sources: tuple[NewsSource, ...] = SOURCES,
 ) -> tuple[list[NewsItem], dict[str, str]]:
-    batches = await asyncio.gather(*(_fetch_feed(session, source) for source in sources))
+    batches = await asyncio.gather(*(_fetch_verified_source(session, source) for source in sources))
     items: list[NewsItem] = []
     health: dict[str, str] = {}
     for source, (batch, status) in zip(sources, batches, strict=True):

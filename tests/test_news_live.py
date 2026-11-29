@@ -347,7 +347,7 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
         options = SimpleNamespace(venue="okx", symbols=["BTC/USDT"], team=False, once=False, all_pairs=False,
                                   manual_replies=False, collect_market_evidence=False, daily_risk_cap=None,
                                   technical_signals=True, setup_fee_rate=0.001, interval=0.01)
-        monitor = SimpleNamespace(sampler=None, scan_once=AsyncMock())
+        monitor = SimpleNamespace(sampler=None, samplers={}, scan_once=AsyncMock())
         publisher = SimpleNamespace(bot=object(), chat_id=1234, route="owner", run=AsyncMock())
         commands_started = asyncio.Event()
 

@@ -6,7 +6,14 @@ from datetime import timedelta
 from sqlite3 import OperationalError
 from typing import Protocol
 
-from telegram import Bot, ReplyKeyboardMarkup, Update
+from telegram import (
+    Bot,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
+    ReplyParameters,
+    Update,
+)
 from telegram.constants import ChatType
 from telegram.error import (
     BadRequest,
@@ -18,6 +25,7 @@ from telegram.error import (
     TelegramError,
 )
 
+from live_position_ops import PositionOperations
 from live_session_assistant import SessionAssistant
 from live_telegram import TIMEOUTS, parse_chat_id, parse_reply_callback, reply_markup
 from news_journal import emit
@@ -86,11 +94,14 @@ async def _answer(bot: Bot, query_id: str, text: str) -> None:
 
 
 async def _send_owner_text(
-    bot: Bot, chat_id: int, text: str, *, keyboard: ReplyKeyboardMarkup | None = None,
+    bot: Bot, chat_id: int, text: str, *, keyboard: ReplyKeyboardMarkup | InlineKeyboardMarkup | None = None,
+    reply_to: int | None = None,
 ) -> bool:
     try:
         await bot.send_message(
-            chat_id=chat_id, text=text, allow_paid_broadcast=False, reply_markup=keyboard, **TIMEOUTS,
+            chat_id=chat_id, text=text, allow_paid_broadcast=False, reply_markup=keyboard,
+            reply_parameters=ReplyParameters(reply_to, allow_sending_without_reply=True) if reply_to else None,
+            **TIMEOUTS,
         )
     except (TelegramError, OSError):
         _log("acknowledgment_unavailable")
@@ -165,16 +176,28 @@ async def run_session_notices(bot: Bot, chat_id: int, assistant: SessionAssistan
             _log("telegram_reply_storage_unavailable")
         await asyncio.sleep(5)
 
+async def run_position_notices(bot: Bot, chat_id: int, positions: PositionOperations) -> None:
+    async def notify(text, message_id):
+        return await _send_owner_text(bot, chat_id, text, reply_to=message_id)
+
+    while True:
+        try:
+            await positions.watch(notify)
+        except OperationalError:
+            _log("telegram_reply_storage_unavailable")
+            await asyncio.sleep(5)
+
 
 async def run_replies(
     bot: Bot, chat_id: int, route: str, slots: ReplySlots | None, wake: asyncio.Event, *,
     edit_lock: asyncio.Lock | None = None,
     assistant: SessionAssistant | None = None,
+    positions: PositionOperations | None = None,
 ) -> None:
     """Poll private owner commands or manual replies without modifying webhook settings."""
     chat_id = parse_chat_id(chat_id)
     lock = edit_lock if edit_lock is not None else asyncio.Lock()
-    allowed_updates = _POLL_TYPES if slots is not None else (Update.MESSAGE,)
+    allowed_updates = _POLL_TYPES if slots is not None or positions is not None else (Update.MESSAGE,)
     if slots is None:
         while (status := await check_reply_transport(bot)) == "telegram_unavailable":
             emit({"type": "telegram_commands_check", "status": status})
@@ -215,16 +238,38 @@ async def run_replies(
             try:
                 if update.callback_query is not None and slots is not None:
                     await _callback(bot, update.callback_query, chat_id, route, slots, wake, lock)
+                elif (query := update.callback_query) is not None and positions is not None:
+                    if query.message is not None and _private_owner(query.message.chat, query.from_user, chat_id):
+                        await _answer(bot, query.id, "Сверяю данные.")
+                        action = await positions.callback(query.data, query.message.message_id)
+                        if action:
+                            keyboard = InlineKeyboardMarkup([
+                                [InlineKeyboardButton(label, callback_data=data)] for label, data in action.choices
+                            ]) if action.choices else None
+                            await _send_owner_text(bot, chat_id, action.text, keyboard=keyboard, reply_to=action.reply_to)
                 elif (
                     (message := update.message) is not None
                     and _private_owner(message.chat, message.from_user, chat_id)
                 ):
                     if assistant is not None and slots is None and message.text:
-                        reply = await assistant.handle(update.update_id, message.text, as_of=time.time())
+                        command = message.text.partition(" ")[0].casefold()
+                        action = await positions.command(message.text) if positions is not None else None
+                        reply = (
+                            await assistant.handle(update.update_id, message.text, as_of=time.time())
+                            if action is None else None
+                        )
+                        if action is not None:
+                            await _send_owner_text(bot, chat_id, action.text, reply_to=action.reply_to)
                         if reply is not None:
                             if reply.wake:
                                 wake.set()
-                            if await _send_owner_text(bot, chat_id, reply.text, keyboard=reply.keyboard):
+                            body = reply.text
+                            if positions is not None and command == "/status":
+                                body += "\n" + positions.status()
+                            if positions is not None and command == "/help":
+                                body += "\n/positions — открытые позиции. /stats OKX — результат по площадке."
+                                body += "\n/buy_id ID_карточки ID_ордера и /sell_id — привязка по номеру."
+                            if await _send_owner_text(bot, chat_id, body, keyboard=reply.keyboard):
                                 _log("command_replied")
                     elif slots is None:
                         command = (message.text or "").strip().partition(" ")[0].casefold()
