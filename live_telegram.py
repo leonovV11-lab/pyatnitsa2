@@ -4,13 +4,19 @@ import math
 import re
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Literal, TypedDict, TypeGuard
 from urllib.parse import urlsplit
 
-from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
+from telegram import (
+    Bot,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputFile,
+    LinkPreviewOptions,
+)
 from telegram.constants import ChatType
 from telegram.error import (
     BadRequest,
@@ -20,6 +26,8 @@ from telegram.error import (
     RetryAfter,
     TelegramError,
 )
+
+from live_signal_chart import render_signal_chart
 
 MOSCOW_TIME = timezone(timedelta(hours=3))
 MAX_CHAT_ID = 2 ** 52 - 1
@@ -59,6 +67,7 @@ class DeliveryResult:
     message_id: int | None = None
     retry_after: int | None = None
     reason: str | None = None
+    photo: bool = False
 
 
 def _is_positive_int(value: object) -> TypeGuard[int]:
@@ -261,6 +270,13 @@ def _render(signal: dict, reason: str | None = None) -> tuple[str, float]:
             "Стоп и цели описывают расчётный сценарий.",
             "Объём позиции и фактическая доходность требуют данных о портфеле и исполнениях.",
         ]
+        if signal.get("session_id") is not None:
+            cost = fee_rate + extra_cost
+            stop_pct, tp1_pct, tp2_pct = [
+                (level * (1 - cost) / (entry * (1 + cost)) - 1) * 100
+                for level in (stop, tp1, tp2)
+            ]
+            lines.append(f"Сценарий от суммы входа · стоп {stop_pct:+.2f}% · цели {tp1_pct:+.2f}% / {tp2_pct:+.2f}%.")
     else:
         qty, loss, reward, ratio = (_positive(plan.get(key)) for key in ("qty", "loss", "reward", "ratio"))
         stress = _positive(plan.get("stressed_loss_usdt", loss))
@@ -307,6 +323,19 @@ def _message_result(message, chat_id: int, expected_id: int | None = None) -> De
     return DeliveryResult("unconfirmed", reason="invalid_reply")
 
 
+def _photo_caption(text: str) -> str:
+    encoded = text.encode("utf-16-le")
+    if len(encoded) <= 2048:
+        return text
+    return encoded[:2044].decode("utf-16-le", errors="ignore").rsplit("\n", 1)[0] + "\n…"
+
+
+def _source_button(caption: str, url: str) -> InlineKeyboardMarkup | None:
+    if url in caption:
+        return None
+    return InlineKeyboardMarkup([[InlineKeyboardButton("Источник новости", url=url)]])
+
+
 async def send_signal(bot: Bot, chat_id: int, signal: dict) -> DeliveryResult:
     """Deliver an unexpired signal to a chat accepted by verify_chat."""
     try:
@@ -319,17 +348,28 @@ async def send_signal(bot: Bot, chat_id: int, signal: dict) -> DeliveryResult:
                   if signal.get("type") != "technical_setup" and signal.get("reply_required") is True else None)
     except (AttributeError, OverflowError, OSError, TypeError, ValueError):
         return DeliveryResult("rejected", reason="signal_invalid")
+    png = None
+    if signal.get("type") == "technical_setup" and signal.get("chart_bars"):
+        png = render_signal_chart(signal["symbol"], signal["chart_bars"], signal["plan"])
     if expiry <= time.time():
         return DeliveryResult("rejected", reason="signal_expired")
     try:
-        message = await bot.send_message(
-            chat_id=chat_id, text=text, parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True),
-            allow_paid_broadcast=False, reply_markup=markup,
-            **TIMEOUTS,
-        )
+        if png:
+            caption = _photo_caption(text)
+            message = await bot.send_photo(
+                chat_id=chat_id, photo=InputFile(png, filename="signal.png"), caption=caption,
+                parse_mode=None, reply_markup=_source_button(caption, signal["url"]),
+                allow_paid_broadcast=False, **TIMEOUTS,
+            )
+        else:
+            message = await bot.send_message(
+                chat_id=chat_id, text=text, parse_mode=None, link_preview_options=LinkPreviewOptions(is_disabled=True),
+                allow_paid_broadcast=False, reply_markup=markup, **TIMEOUTS,
+            )
     except (TelegramError, OSError) as error:
         return _delivery_error(error)
-    return _message_result(message, chat_id)
+    result = _message_result(message, chat_id)
+    return replace(result, photo=True) if png and result.status == "sent" else result
 
 
 async def edit_signal(
@@ -352,10 +392,17 @@ async def edit_signal(
     except (AttributeError, OverflowError, OSError, TypeError, ValueError):
         return DeliveryResult("rejected", reason="signal_invalid")
     try:
-        message = await bot.edit_message_text(
-            chat_id=chat_id, message_id=message_id, text=text, parse_mode=None,
-            link_preview_options=LinkPreviewOptions(is_disabled=True), **markup, **TIMEOUTS,
-        )
+        if signal.get("_telegram_photo") is True:
+            caption = _photo_caption(text)
+            message = await bot.edit_message_caption(
+                chat_id=chat_id, message_id=message_id, caption=caption,
+                parse_mode=None, reply_markup=_source_button(caption, signal["url"]), **TIMEOUTS,
+            )
+        else:
+            message = await bot.edit_message_text(
+                chat_id=chat_id, message_id=message_id, text=text, parse_mode=None,
+                link_preview_options=LinkPreviewOptions(is_disabled=True), **markup, **TIMEOUTS,
+            )
     except (TelegramError, OSError) as error:
         if isinstance(error, BadRequest) and str(error).casefold().startswith("message is not modified"):
             # The requested update already matches the original message.

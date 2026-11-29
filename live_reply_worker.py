@@ -1,11 +1,12 @@
 """Receive commands and manual execution confirmations from the Telegram owner."""
 
 import asyncio
+import time
 from datetime import timedelta
 from sqlite3 import OperationalError
 from typing import Protocol
 
-from telegram import Bot, Update
+from telegram import Bot, ReplyKeyboardMarkup, Update
 from telegram.constants import ChatType
 from telegram.error import (
     BadRequest,
@@ -17,6 +18,7 @@ from telegram.error import (
     TelegramError,
 )
 
+from live_session_assistant import SessionAssistant
 from live_telegram import TIMEOUTS, parse_chat_id, parse_reply_callback, reply_markup
 from news_journal import emit
 
@@ -83,9 +85,13 @@ async def _answer(bot: Bot, query_id: str, text: str) -> None:
         _log("acknowledgment_unavailable")
 
 
-async def _send_owner_text(bot: Bot, chat_id: int, text: str) -> bool:
+async def _send_owner_text(
+    bot: Bot, chat_id: int, text: str, *, keyboard: ReplyKeyboardMarkup | None = None,
+) -> bool:
     try:
-        await bot.send_message(chat_id=chat_id, text=text, allow_paid_broadcast=False, **TIMEOUTS)
+        await bot.send_message(
+            chat_id=chat_id, text=text, allow_paid_broadcast=False, reply_markup=keyboard, **TIMEOUTS,
+        )
     except (TelegramError, OSError):
         _log("acknowledgment_unavailable")
         return False
@@ -150,16 +156,29 @@ async def _skip_pending(bot: Bot, chat_id: int, route: str, slots: ReplySlots, w
     await _send_owner_text(bot, chat_id, text)
 
 
+async def run_session_notices(bot: Bot, chat_id: int, assistant: SessionAssistant) -> None:
+    while True:
+        try:
+            if reply := await assistant.finished(as_of=time.time()):
+                await _send_owner_text(bot, chat_id, reply.text, keyboard=reply.keyboard)
+        except OperationalError:
+            _log("telegram_reply_storage_unavailable")
+        await asyncio.sleep(5)
+
+
 async def run_replies(
     bot: Bot, chat_id: int, route: str, slots: ReplySlots | None, wake: asyncio.Event, *,
     edit_lock: asyncio.Lock | None = None,
+    assistant: SessionAssistant | None = None,
 ) -> None:
     """Poll private owner commands or manual replies without modifying webhook settings."""
     chat_id = parse_chat_id(chat_id)
     lock = edit_lock if edit_lock is not None else asyncio.Lock()
     allowed_updates = _POLL_TYPES if slots is not None else (Update.MESSAGE,)
     if slots is None:
-        status = await check_reply_transport(bot)
+        while (status := await check_reply_transport(bot)) == "telegram_unavailable":
+            emit({"type": "telegram_commands_check", "status": status})
+            await asyncio.sleep(15)
         emit({"type": "telegram_commands_check", "status": status})
         if status != "ready":
             return
@@ -171,9 +190,11 @@ async def run_replies(
                                             **TIMEOUTS)
         except Conflict:
             _log("telegram_polling_conflict")
-            if slots is None:
-                return
-            raise RuntimeError("telegram_polling_conflict") from None
+            if slots is not None:
+                raise RuntimeError("telegram_polling_conflict") from None
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 15)
+            continue
         except (InvalidToken, Forbidden, BadRequest):
             _log("telegram_polling_rejected")
             if slots is None:
@@ -198,7 +219,14 @@ async def run_replies(
                     (message := update.message) is not None
                     and _private_owner(message.chat, message.from_user, chat_id)
                 ):
-                    if slots is None:
+                    if assistant is not None and slots is None and message.text:
+                        reply = await assistant.handle(update.update_id, message.text, as_of=time.time())
+                        if reply is not None:
+                            if reply.wake:
+                                wake.set()
+                            if await _send_owner_text(bot, chat_id, reply.text, keyboard=reply.keyboard):
+                                _log("command_replied")
+                    elif slots is None:
                         command = (message.text or "").strip().partition(" ")[0].casefold()
                         if (text := _TECHNICAL_COMMANDS.get(command)) and await _send_owner_text(bot, chat_id, text):
                             _log("command_replied")

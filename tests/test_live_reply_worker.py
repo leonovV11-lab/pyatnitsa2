@@ -107,6 +107,7 @@ class LiveReplyTests(unittest.IsolatedAsyncioTestCase):
     async def test_technical_mode_answers_private_commands_without_processing_trade_replies(self):
         self.bot.get_webhook_info.return_value = SimpleNamespace(url="")
         self.bot.get_updates.side_effect = [
+            Conflict("sensitive transport detail"),
             [
                 command(1, "/start", user=CHAT_ID + 1),
                 command(2, "/start", target=chat(chat_type=ChatType.GROUP)),
@@ -117,10 +118,15 @@ class LiveReplyTests(unittest.IsolatedAsyncioTestCase):
                 callback(7, "e"),
                 command(8, "/unknown"),
             ],
-            Conflict("sensitive transport detail"),
+            asyncio.CancelledError,
         ]
-        with patch("live_reply_worker.emit") as log:
+        with (
+            patch("live_reply_worker.emit") as log,
+            patch("live_reply_worker.asyncio.sleep", new_callable=AsyncMock) as sleep,
+            self.assertRaises(asyncio.CancelledError),
+        ):
             await run_replies(self.bot, CHAT_ID, ROUTE, None, self.wake)
+        sleep.assert_awaited_once_with(1)
         sends = [item.kwargs for item in self.bot.send_message.await_args_list]
         self.assertEqual(len(sends), 3)
         self.assertIn("Пятница 2", sends[0]["text"])

@@ -6,6 +6,7 @@ import math
 import time
 from contextlib import closing
 
+from live_session import has_active_session
 from live_telegram import edit_signal, send_signal
 from news_journal import emit
 
@@ -39,13 +40,16 @@ class TelegramOutbox:
                     UNION ALL
                     SELECT id, status, expires_at, payload, issued_at, reason FROM live_setups;
             """)
+            db.execute("BEGIN IMMEDIATE")
+            if "photo" not in {row[1] for row in db.execute("PRAGMA table_info(telegram_deliveries)")}:
+                db.execute("ALTER TABLE telegram_deliveries ADD COLUMN photo INTEGER NOT NULL DEFAULT 0")
 
     @staticmethod
     def enqueue(db, signal_id, route, now):
         db.execute("INSERT INTO telegram_deliveries (signal_id,route,next_attempt_at) VALUES (?,?,?)",
                    (signal_id, route, now))
 
-    def claim_send(self, route, now):
+    def claim_send(self, route, now, *, session_only=False):
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("""
@@ -67,11 +71,21 @@ class TelegramOutbox:
             """, (route, now)).fetchone()
             if row is None:
                 return None
+            payload = json.loads(row["payload"])
+            session_id = payload.get("session_id")
+            if session_id is None and session_only or (
+                session_id is not None and not has_active_session(db, route, session_id, as_of=now)
+            ):
+                db.execute(
+                    "UPDATE telegram_deliveries SET state='skipped',reason='session_ended' WHERE signal_id=?",
+                    (row["signal_id"],),
+                )
+                return None
             db.execute("""
                 UPDATE telegram_deliveries SET state='sending', attempts=attempts+1, attempted_at=?
                 WHERE signal_id=?
             """, (now, row["signal_id"]))
-            return json.loads(row["payload"])
+            return payload
 
     def finish_send(self, signal_id, result, now):
         with closing(self.connect()) as db, db:
@@ -95,8 +109,9 @@ class TelegramOutbox:
                 else:
                     state = "rejected"
             db.execute("""
-                UPDATE telegram_deliveries SET state=?, next_attempt_at=?, message_id=?, reason=? WHERE signal_id=?
-            """, (state, next_attempt, result.message_id, result.reason, signal_id))
+                UPDATE telegram_deliveries SET state=?, next_attempt_at=?, message_id=?, reason=?, photo=?
+                WHERE signal_id=?
+            """, (state, next_attempt, result.message_id, result.reason, result.photo, signal_id))
             return state
 
     def claim_update(self, route, now):
@@ -107,7 +122,7 @@ class TelegramOutbox:
                 WHERE route=? AND notice_state='editing' AND notice_attempted_at<=?
             """, (route, now - ATTEMPT_TIMEOUT))
             row = db.execute("""
-                SELECT d.signal_id, d.message_id, s.payload,
+                SELECT d.signal_id, d.message_id, d.photo, s.payload,
                     CASE WHEN s.status='cancelled' THEN s.reason ELSE 'alert_expired' END AS reason
                 FROM telegram_deliveries d JOIN telegram_signal_records s ON s.id=d.signal_id
                 WHERE d.route=? AND d.state='sent' AND d.notice_state='waiting'
@@ -119,7 +134,10 @@ class TelegramOutbox:
             db.execute("""
                 UPDATE telegram_deliveries SET notice_state='editing', notice_attempted_at=? WHERE signal_id=?
             """, (now, row["signal_id"]))
-            return json.loads(row["payload"]), row["message_id"], row["reason"]
+            payload = json.loads(row["payload"])
+            if row["photo"]:
+                payload["_telegram_photo"] = True
+            return payload, row["message_id"], row["reason"]
 
     def finish_update(self, signal_id, result):
         with closing(self.connect()) as db, db:
@@ -133,18 +151,26 @@ class TelegramOutbox:
             rows = db.execute("SELECT state, COUNT(*) AS total FROM telegram_deliveries GROUP BY state")
             return {row["state"]: row["total"] for row in rows}
 
+    def count_session_sent(self, route: str, session_id: int) -> int:
+        with closing(self.connect()) as db:
+            return db.execute("""
+                SELECT COUNT(*) FROM telegram_deliveries d JOIN live_setups s ON s.id=d.signal_id
+                WHERE d.route=? AND d.state='sent' AND json_extract(s.payload,'$.session_id')=?
+            """, (route, session_id)).fetchone()[0]
+
 
 class TelegramPublisher:
-    def __init__(self, bot, chat_id, route, outbox, *, slots=None):
+    def __init__(self, bot, chat_id, route, outbox, *, slots=None, session_only=False):
         self.bot = bot
         self.chat_id = chat_id
         self.route = route
         self.outbox = outbox
         self.slots = slots
+        self.session_only = session_only
         self.edit_lock = asyncio.Lock()
 
     async def flush(self):
-        signal = self.outbox.claim_send(self.route, time.time())
+        signal = self.outbox.claim_send(self.route, time.time(), session_only=self.session_only)
         if signal is not None:
             result = await send_signal(self.bot, self.chat_id, signal)
             status = self.outbox.finish_send(signal["id"], result, time.time())

@@ -34,6 +34,25 @@ def queue_setup(journal, now, *, expires_at):
 
 
 class DeliveryJournalTests(unittest.TestCase):
+    def test_session_assistant_skips_pending_cards_from_before_upgrade(self):
+        now = time.time()
+        with TemporaryDirectory() as root:
+            journal = LiveJournal(Path(root) / "news.sqlite3")
+            queue_setup(journal, now, expires_at=now + 5)
+            self.assertIsNone(journal.telegram.claim_send("owner", now, session_only=True))
+            self.assertEqual(journal.telegram.counts(), {"skipped": 1})
+
+    def test_photo_delivery_keeps_edit_format_across_restart(self):
+        now = time.time()
+        with TemporaryDirectory() as root:
+            path = Path(root) / "news.sqlite3"
+            journal = LiveJournal(path)
+            signal = queue_setup(journal, now, expires_at=now + 5)
+            journal.telegram.claim_send("owner", now)
+            journal.telegram.finish_send(signal["id"], DeliveryResult("sent", message_id=21, photo=True), now)
+            result = LiveJournal(path).telegram.claim_update("owner", now + 5)
+            self.assertEqual(result, ({**signal, "_telegram_photo": True}, 21, "alert_expired"))
+
     def test_technical_setup_uses_same_durable_outbox_without_reserving_trade(self):
         now = time.time()
         with TemporaryDirectory() as root:

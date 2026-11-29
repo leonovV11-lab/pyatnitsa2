@@ -31,7 +31,10 @@ from live_market_check import (
 )
 from live_portfolio import MAX_PORTFOLIO_AGE_SECONDS, read_portfolio
 from live_readiness import readiness_report
-from live_reply_worker import check_reply_transport, run_replies
+from live_reply_worker import check_reply_transport, run_replies, run_session_notices
+from live_session import Session, SessionJournal, has_active_session
+from live_session_assistant import SessionAssistant
+from live_session_pnl import OkxFills
 from live_slots import SlotJournal
 from live_telegram import MOSCOW_TIME, parse_chat_id, verify_chat
 from market import DEFAULT_QUOTE_MAX_AGE, SUPPORTED_EXCHANGES, Market, MarketError
@@ -258,12 +261,17 @@ class LiveJournal(HeadlineJournal):
                 "SELECT 1 FROM live_setups WHERE id=?", (key("setup", event_id, venue, symbol),),
             ).fetchone() is not None
 
-    def issue_setup(self, event, venue, symbol, plan, *, as_of, telegram_route, details=None):
+    def issue_setup(self, event, venue, symbol, plan, *, as_of, telegram_route, details=None,
+                    session: Session | None = None, chart_bars=None):
         quote_time = plan["quote_observed_at"]
         if not telegram_route or not 0 <= as_of - quote_time <= DEFAULT_QUOTE_MAX_AGE:
             return None
         expiry = min(quote_time + TECHNICAL_SETUP_TTL, plan["valid_until"],
                      event["published_at"] + REACTION_WINDOW)
+        if session is not None:
+            if session.ends_at is None:
+                return None
+            expiry = min(expiry, session.ends_at)
         if expiry <= as_of:
             return None
         setup_id = key("setup", event["id"], venue, symbol)
@@ -274,8 +282,14 @@ class LiveJournal(HeadlineJournal):
             "known_at": event["known_at"], "issued_at": as_of, "expires_at": expiry,
             "plan": plan, "evidence": details or {},
         }
+        if session is not None:
+            payload["session_id"] = session.id
+            if chart_bars:
+                payload["chart_bars"] = chart_bars
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            if session is not None and not has_active_session(db, telegram_route, session.id, as_of=as_of):
+                return None
             if self.current_revision(db, event["id"], as_of) != event["revision"]:
                 return None
             result = db.execute("""
@@ -503,7 +517,7 @@ class ScanMarket:
 class LiveMonitor:
     def __init__(self, public_session, private_session, journal, options, publisher=None, *,
                  all_pairs=False, manual_replies=False, collect_market_evidence=False, daily_risk_cap=None,
-                 technical_fee_rate=None):
+                 technical_fee_rate=None, sessions: SessionJournal | None = None):
         self.public_session = public_session
         self.private_session = private_session
         self.journal = journal
@@ -517,6 +531,7 @@ class LiveMonitor:
         self.manual_replies = manual_replies
         self.daily_risk_cap = daily_risk_cap
         self.technical_fee_rate = technical_fee_rate
+        self.sessions = sessions
         self.market_cursor = 0
         self.catalog_size = len(options.symbols)
         self.liquid_pairs = ()
@@ -745,6 +760,9 @@ class LiveMonitor:
         publisher, fee_rate = self.publisher, self.technical_fee_rate
         if not candidates or publisher is None or fee_rate is None:
             return
+        session = self.sessions.active(publisher.route, as_of=time.time()) if self.sessions is not None else None
+        if self.sessions is not None and session is None:
+            return
         eligible = [(event, symbol, draft) for event, symbol, draft in candidates
                     if not self.review_blocker(event)
                     and not self.journal.has_setup(event["id"], self.options.venue, symbol)]
@@ -774,10 +792,11 @@ class LiveMonitor:
             alert = self.journal.issue_setup(
                 event, self.options.venue, symbol, plan, as_of=time.time(), telegram_route=publisher.route,
                 details={"reaction_pct": market.get("reaction_pct"), "btc_reaction_pct": market.get("btc_reaction_pct")},
+                session=session, chart_bars=market.get("bars_5m"),
             )
             if alert is not None:
                 issued += 1
-                emit(alert)
+                emit({field: value for field, value in alert.items() if field not in {"chart_bars", "session_id"}})
         if issued:
             await publisher.flush()
 
@@ -956,10 +975,19 @@ class LiveMonitor:
 async def run_monitor(options, journal, publisher=None):
     async with aiohttp.ClientSession(trust_env=True) as public, aiohttp.ClientSession() as private:
         technical_fee = options.setup_fee_rate if getattr(options, "technical_signals", False) else None
+        assistant = None
+        if getattr(options, "session_assistant", False):
+            if publisher is None:
+                raise ValueError("Для аналитической сессии нужен Telegram.")
+            sessions = SessionJournal(journal.connect)
+            fills = OkxFills.from_environment(private)
+            assistant = SessionAssistant(sessions, publisher.route, fills, journal.telegram.count_session_sent)
+            emit({"type": "session_assistant", "okx_fills_configured": fills is not None})
         monitor = LiveMonitor(public, private, journal, options, publisher=publisher,
                               all_pairs=options.all_pairs, manual_replies=options.manual_replies,
                               collect_market_evidence=options.collect_market_evidence,
-                              daily_risk_cap=options.daily_risk_cap, technical_fee_rate=technical_fee)
+                              daily_risk_cap=options.daily_risk_cap, technical_fee_rate=technical_fee,
+                              sessions=assistant.journal if assistant is not None else None)
         if options.once:
             await monitor.scan_once()
             if monitor.sampler is not None:
@@ -980,6 +1008,11 @@ async def run_monitor(options, journal, publisher=None):
                         publisher.bot, publisher.chat_id, publisher.route, journal.slots, wake,
                         edit_lock=publisher.edit_lock,
                     ))
+                elif assistant is not None:
+                    tasks.create_task(run_replies(
+                        publisher.bot, publisher.chat_id, publisher.route, None, wake, assistant=assistant,
+                    ))
+                    tasks.create_task(run_session_notices(publisher.bot, publisher.chat_id, assistant))
                 elif technical_fee is not None:
                     tasks.create_task(run_replies(publisher.bot, publisher.chat_id, publisher.route, None, wake))
             while True:
@@ -1012,8 +1045,11 @@ async def run(options, journal):
                     if status != "ready":
                         return False
                 route = key("telegram", bot.id, options.telegram_chat_id)
-                publisher = TelegramPublisher(bot, options.telegram_chat_id, route, journal.telegram,
-                                              slots=journal.slots if options.manual_replies else None)
+                publisher = TelegramPublisher(
+                    bot, options.telegram_chat_id, route, journal.telegram,
+                    slots=journal.slots if options.manual_replies else None,
+                    session_only=getattr(options, "session_assistant", False),
+                )
                 await run_monitor(options, journal, publisher)
     except InvalidToken:
         emit({"type": "telegram_check", "status": "token_invalid"})
@@ -1052,6 +1088,8 @@ def main():
                         help="Собирать публичные котировки кандидатов для последующей оценки")
     parser.add_argument("--technical-signals", action="store_true",
                         help="Отправлять технические карточки с уровнями и расчётными издержками")
+    parser.add_argument("--session-assistant", action="store_true",
+                        help="Настраивать сессии, отправлять графики и считать PnL в личном Telegram")
     parser.add_argument("--setup-fee-rate", type=float, default=0.001,
                         help="Оценка комиссии за сторону для технической карточки, доля")
     parser.add_argument("--concurrency", type=int, choices=range(1, 51), default=10, metavar="N")
@@ -1069,6 +1107,8 @@ def main():
         except ValueError:
             parser.error("Для Telegram задайте числовой BOT_OWNER_ID личного чата.")
     if not (options.report or options.telegram_check):
+        if options.session_assistant and (not options.technical_signals or options.venue != "okx"):
+            parser.error("Помощнику для сессии нужен технический режим на OKX.")
         if options.technical_signals and (not options.telegram or options.team or options.manual_replies):
             parser.error("Техническим карточкам нужен --telegram и отдельный запуск без проверки командой.")
         if options.technical_signals and not 0 <= options.setup_fee_rate < 0.05:

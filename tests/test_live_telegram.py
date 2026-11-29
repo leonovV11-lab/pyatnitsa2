@@ -73,6 +73,24 @@ class LiveTelegramTests(unittest.IsolatedAsyncioTestCase):
         self.clock.start()
         self.addCleanup(self.clock.stop)
 
+    async def test_session_chart_is_sent_as_one_photo_and_updated_as_caption(self):
+        alert = technical_setup()
+        alert["chart_bars"] = [{"time": "fixture"}]
+        self.bot.send_photo.return_value = SimpleNamespace(message_id=35, chat=chat())
+        self.bot.edit_message_caption.return_value = SimpleNamespace(message_id=35, chat=chat())
+        with patch("live_telegram.render_signal_chart", return_value=b"fixture chart"):
+            sent = await send_signal(self.bot, CHAT_ID, alert)
+        self.assertEqual(sent.message_id, 35)
+        self.assertTrue(sent.photo)
+        self.bot.send_message.assert_not_awaited()
+        assert self.bot.send_photo.await_args is not None
+        self.assertIn("BTC/USDT", self.bot.send_photo.await_args.kwargs["caption"])
+        self.assertIn("https://example.org/release", self.bot.send_photo.await_args.kwargs["caption"])
+        alert["_telegram_photo"] = sent.photo
+        self.assertEqual((await edit_signal(self.bot, CHAT_ID, 35, alert, "alert_expired")).status, "sent")
+        self.bot.edit_message_caption.assert_awaited_once()
+        self.bot.edit_message_text.assert_not_awaited()
+
     def test_parses_only_positive_private_ids(self):
         self.assertEqual(parse_chat_id(CHAT_ID), CHAT_ID)
         self.assertEqual(parse_chat_id(f"  {CHAT_ID} "), CHAT_ID)
