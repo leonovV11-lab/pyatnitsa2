@@ -24,8 +24,8 @@ def callback(update_id, code, *, user=CHAT_ID, target=None, message_id=MESSAGE_I
     return SimpleNamespace(update_id=update_id, callback_query=query, message=None)
 
 
-def command(update_id, *, user=CHAT_ID, target=None):
-    message = SimpleNamespace(text="/skip_pending", chat=target or chat(), from_user=chat(user))
+def command(update_id, text="/skip_pending", *, user=CHAT_ID, target=None):
+    message = SimpleNamespace(text=text, chat=target or chat(), from_user=chat(user))
     return SimpleNamespace(update_id=update_id, callback_query=None, message=message)
 
 
@@ -103,6 +103,44 @@ class LiveReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await check_reply_transport(self.bot), "telegram_unavailable")
         self.bot.delete_webhook.assert_not_awaited()
         self.bot.get_updates.assert_not_awaited()
+
+    async def test_technical_mode_answers_private_commands_without_processing_trade_replies(self):
+        self.bot.get_webhook_info.return_value = SimpleNamespace(url="")
+        self.bot.get_updates.side_effect = [
+            [
+                command(1, "/start", user=CHAT_ID + 1),
+                command(2, "/start", target=chat(chat_type=ChatType.GROUP)),
+                command(3, "/start details"),
+                command(4, "/status"),
+                command(5, "/help"),
+                command(6, "/skip_pending"),
+                callback(7, "e"),
+                command(8, "/unknown"),
+            ],
+            Conflict("sensitive transport detail"),
+        ]
+        with patch("live_reply_worker.emit") as log:
+            await run_replies(self.bot, CHAT_ID, ROUTE, None, self.wake)
+        sends = [item.kwargs for item in self.bot.send_message.await_args_list]
+        self.assertEqual(len(sends), 3)
+        self.assertIn("Пятница 2", sends[0]["text"])
+        self.assertIn("технических сигналов", sends[1]["text"])
+        self.assertIn("/status", sends[2]["text"])
+        self.assertTrue(all(item["chat_id"] == CHAT_ID and not item["allow_paid_broadcast"] for item in sends))
+        self.assertEqual(self.bot.get_updates.await_args_list[-1].kwargs["offset"], 9)
+        self.assertEqual(self.bot.get_updates.await_args_list[-1].kwargs["allowed_updates"], (Update.MESSAGE,))
+        self.assertFalse(self.wake.is_set())
+        self.bot.answer_callback_query.assert_not_awaited()
+        self.bot.delete_webhook.assert_not_awaited()
+        self.assertNotIn("sensitive transport detail", str(log.call_args_list))
+
+    async def test_technical_commands_leave_an_existing_webhook_alone(self):
+        self.bot.get_webhook_info.return_value = SimpleNamespace(url="https://example.com/hook")
+        self.bot.get_updates.side_effect = Conflict("existing webhook")
+        with patch("live_reply_worker.emit"):
+            await run_replies(self.bot, CHAT_ID, ROUTE, None, self.wake)
+        self.bot.get_updates.assert_not_awaited()
+        self.bot.delete_webhook.assert_not_awaited()
 
     async def test_polling_retries_failures_without_leaking_details(self):
         self.bot.get_updates.side_effect = [TimedOut("secret"), RetryAfter(8), Conflict("secret")]

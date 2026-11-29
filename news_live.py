@@ -980,6 +980,8 @@ async def run_monitor(options, journal, publisher=None):
                         publisher.bot, publisher.chat_id, publisher.route, journal.slots, wake,
                         edit_lock=publisher.edit_lock,
                     ))
+                elif technical_fee is not None:
+                    tasks.create_task(run_replies(publisher.bot, publisher.chat_id, publisher.route, None, wake))
             while True:
                 await monitor.scan_once(background_reviews=options.team)
                 try:

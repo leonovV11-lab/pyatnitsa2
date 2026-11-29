@@ -343,6 +343,30 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
                 service.cancel()
                 await asyncio.gather(service, return_exceptions=True)
 
+    async def test_technical_mode_starts_commands_alongside_scanner_without_trade_slots(self):
+        options = SimpleNamespace(venue="okx", symbols=["BTC/USDT"], team=False, once=False, all_pairs=False,
+                                  manual_replies=False, collect_market_evidence=False, daily_risk_cap=None,
+                                  technical_signals=True, setup_fee_rate=0.001, interval=0.01)
+        monitor = SimpleNamespace(sampler=None, scan_once=AsyncMock())
+        publisher = SimpleNamespace(bot=object(), chat_id=1234, route="owner", run=AsyncMock())
+        commands_started = asyncio.Event()
+
+        async def commands(*args):
+            self.assertEqual(args[:4], (publisher.bot, publisher.chat_id, publisher.route, None))
+            commands_started.set()
+
+        with (
+            patch("news_live.LiveMonitor", return_value=monitor),
+            patch("news_live.run_replies", new=AsyncMock(side_effect=commands)),
+        ):
+            service = asyncio.create_task(run_monitor(options, None, publisher))
+            try:
+                await asyncio.wait_for(commands_started.wait(), timeout=1)
+                monitor.scan_once.assert_awaited()
+            finally:
+                service.cancel()
+                await asyncio.gather(service, return_exceptions=True)
+
     async def test_background_review_keeps_only_latest_waiting_batch(self):
         started = asyncio.Event()
         allow_first_to_finish = asyncio.Event()

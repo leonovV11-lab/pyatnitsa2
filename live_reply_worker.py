@@ -1,4 +1,4 @@
-"""Receive manual execution confirmations from the configured Telegram owner."""
+"""Receive commands and manual execution confirmations from the Telegram owner."""
 
 import asyncio
 from datetime import timedelta
@@ -22,6 +22,11 @@ from news_journal import emit
 
 _POLL_TIMEOUT = 20
 _POLL_TYPES = (Update.CALLBACK_QUERY, Update.MESSAGE)
+_TECHNICAL_COMMANDS = {
+    "/start": "Пятница 2 на связи. /status — режим работы, /help — список команд.",
+    "/help": "/start — проверить связь.\n/status — посмотреть режим работы.\n/help — список команд.",
+    "/status": "Пятница 2 на связи. Режим технических сигналов. Карточка придёт при подходящей новости и котировке.",
+}
 _ACTION_RESULTS = {
     "entered": "Ручной вход отмечен.",
     "skipped": "Карточка пропущена.",
@@ -76,6 +81,15 @@ async def _answer(bot: Bot, query_id: str, text: str) -> None:
         await bot.answer_callback_query(callback_query_id=query_id, text=text, **TIMEOUTS)
     except (TelegramError, OSError):
         _log("acknowledgment_unavailable")
+
+
+async def _send_owner_text(bot: Bot, chat_id: int, text: str) -> bool:
+    try:
+        await bot.send_message(chat_id=chat_id, text=text, allow_paid_broadcast=False, **TIMEOUTS)
+    except (TelegramError, OSError):
+        _log("acknowledgment_unavailable")
+        return False
+    return True
 
 
 async def _edit_buttons(bot: Bot, chat_id: int, message_id: int, signal_id: str, state: str | None) -> None:
@@ -133,29 +147,37 @@ async def _skip_pending(bot: Bot, chat_id: int, route: str, slots: ReplySlots, w
     else:
         status, text = "no_pending_delivery", "Нет неподтверждённой доставки для пропуска."
     _log(status)
-    try:
-        await bot.send_message(chat_id=chat_id, text=text, allow_paid_broadcast=False, **TIMEOUTS)
-    except (TelegramError, OSError):
-        _log("acknowledgment_unavailable")
+    await _send_owner_text(bot, chat_id, text)
 
 
 async def run_replies(
-    bot: Bot, chat_id: int, route: str, slots: ReplySlots, wake: asyncio.Event, *,
+    bot: Bot, chat_id: int, route: str, slots: ReplySlots | None, wake: asyncio.Event, *,
     edit_lock: asyncio.Lock | None = None,
 ) -> None:
-    """Poll callbacks for the one configured owner without modifying webhook settings."""
+    """Poll private owner commands or manual replies without modifying webhook settings."""
     chat_id = parse_chat_id(chat_id)
     lock = edit_lock if edit_lock is not None else asyncio.Lock()
+    allowed_updates = _POLL_TYPES if slots is not None else (Update.MESSAGE,)
+    if slots is None:
+        status = await check_reply_transport(bot)
+        emit({"type": "telegram_commands_check", "status": status})
+        if status != "ready":
+            return
     offset = None
     delay = 1
     while True:
         try:
-            updates = await bot.get_updates(offset=offset, timeout=_POLL_TIMEOUT, allowed_updates=_POLL_TYPES, **TIMEOUTS)
+            updates = await bot.get_updates(offset=offset, timeout=_POLL_TIMEOUT, allowed_updates=allowed_updates,
+                                            **TIMEOUTS)
         except Conflict:
             _log("telegram_polling_conflict")
+            if slots is None:
+                return
             raise RuntimeError("telegram_polling_conflict") from None
         except (InvalidToken, Forbidden, BadRequest):
             _log("telegram_polling_rejected")
+            if slots is None:
+                return
             raise RuntimeError("telegram_polling_rejected") from None
         except RetryAfter as error:
             _log("telegram_polling_rate_limited")
@@ -170,14 +192,18 @@ async def run_replies(
         delay = 1
         for update in updates:
             try:
-                if update.callback_query is not None:
+                if update.callback_query is not None and slots is not None:
                     await _callback(bot, update.callback_query, chat_id, route, slots, wake, lock)
                 elif (
                     (message := update.message) is not None
-                    and message.text == "/skip_pending"
                     and _private_owner(message.chat, message.from_user, chat_id)
                 ):
-                    await _skip_pending(bot, chat_id, route, slots, wake)
+                    if slots is None:
+                        command = (message.text or "").strip().partition(" ")[0].casefold()
+                        if (text := _TECHNICAL_COMMANDS.get(command)) and await _send_owner_text(bot, chat_id, text):
+                            _log("command_replied")
+                    elif message.text == "/skip_pending":
+                        await _skip_pending(bot, chat_id, route, slots, wake)
             except OperationalError:
                 _log("telegram_reply_storage_unavailable")
                 await asyncio.sleep(delay)
