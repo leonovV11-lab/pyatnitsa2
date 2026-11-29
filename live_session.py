@@ -12,10 +12,21 @@ from typing import Literal
 _MOSCOW_TIME = timezone(timedelta(hours=3))
 _UPDATE_RETENTION = 48 * 60 * 60
 _BALANCE = re.compile(r"([0-9]{1,12}(?:[.,][0-9]{1,8})?)\s*(?:usdt)?", re.IGNORECASE)
-_DURATION = re.compile(r"([0-9]{1,4})\s*(?:(ч|час(?:а|ов)?|h)|м|мин(?:ут(?:а|ы)?)?|m|min)?", re.IGNORECASE)
+_HOUR_UNIT = r"ч|час(?:а|ов)?|h"
+_MINUTE_UNIT = r"м|мин(?:ут(?:а|ы)?)?|m|min"
+_DURATION = re.compile(
+    rf"([0-9]{{1,4}})\s*(?:({_HOUR_UNIT})(?:\s*([0-9]{{1,2}})\s*(?:{_MINUTE_UNIT}))?|(?:{_MINUTE_UNIT}))?",
+    re.IGNORECASE,
+)
+_CLOCK_TIME = re.compile(r"(?:(завтра)\s+)?до\s+([0-9]{1,2}):([0-9]{2})", re.IGNORECASE)
 
 _BALANCE_PROMPT = "Пятница на связи. Какой баланс в USDT выделяешь на эту сессию? Например, 100 или 25,50."
-_DURATION_PROMPT = "Сколько работаем? Напиши число минут или длительность, например 30м или 2ч."
+CUSTOM_TIME_BUTTON = "Своё время"
+_DURATION_PROMPT = "Сколько работаем? Выбери готовый вариант или нажми «Своё время»."
+_CUSTOM_TIME_PROMPT = (
+    "Напиши длительность, например 90 или 1ч 25м, либо время окончания по Москве, например «до 19:30».\n"
+    "Чтобы закончить после полуночи, напиши «завтра до 00:30». Сессия начнётся сразу."
+)
 _HELP = "/start — начать или продолжить настройку.\n/status — состояние сессии.\n/stop — завершить сессию."
 
 SessionPhase = Literal["balance", "duration", "active", "ended"]
@@ -65,11 +76,25 @@ def _budget(text: str) -> Decimal | None:
     return amount if amount > 0 else None
 
 
-def _duration(text: str) -> int | None:
-    if not (match := _DURATION.fullmatch(text)):
+def _deadline(text: str, as_of: float) -> float | None:
+    if match := _CLOCK_TIME.fullmatch(text):
+        hour, minute = int(match[2]), int(match[3])
+        if hour >= 24 or minute >= 60:
+            return None
+        local_now = datetime.fromtimestamp(as_of, _MOSCOW_TIME)
+        local_end = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if match[1]:
+            local_end += timedelta(days=1)
+        deadline = local_end.timestamp()
+    elif match := _DURATION.fullmatch(text):
+        extra_minutes = int(match[3] or 0)
+        if extra_minutes >= 60:
+            return None
+        minutes = int(match[1]) * (60 if match[2] else 1) + extra_minutes
+        deadline = as_of + minutes * 60
+    else:
         return None
-    minutes = int(match[1]) * (60 if match[2] else 1)
-    return minutes if 1 <= minutes <= 1440 else None
+    return deadline if 60 <= deadline - as_of <= 86400 else None
 
 
 def _describe(session: Session | None) -> str:
@@ -176,9 +201,10 @@ class SessionJournal:
             db.execute("UPDATE live_sessions SET phase='duration', budget=? WHERE id=?", (str(amount), session.id))
             return SessionReply(_DURATION_PROMPT, replace(session, phase="duration", budget=amount))
         if session.phase == "duration":
-            if (minutes := _duration(text)) is None:
-                return SessionReply("Укажи время от 1 минуты до 24 часов. Например, 30м или 2ч.", session)
-            deadline = as_of + minutes * 60
+            if text.casefold().replace("ё", "е") == "свое время":
+                return SessionReply(_CUSTOM_TIME_PROMPT, session)
+            if (deadline := _deadline(text, as_of)) is None:
+                return SessionReply(f"Сессия может длиться от 1 минуты до 24 часов.\n{_CUSTOM_TIME_PROMPT}", session)
             db.execute(
                 "UPDATE live_sessions SET phase='active', started_at=?, ends_at=? WHERE id=?",
                 (as_of, deadline, session.id),

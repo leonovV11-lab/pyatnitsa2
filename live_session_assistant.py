@@ -6,11 +6,11 @@ from decimal import Decimal
 
 from telegram import ReplyKeyboardMarkup
 
-from live_session import Session, SessionJournal
+from live_session import CUSTOM_TIME_BUTTON, Session, SessionJournal
 from live_session_pnl import FillHistoryUnavailable, OkxFills
 
 _SESSION_KEYS = {
-    "duration": (("30м", "1ч", "2ч"), ("/stop",)),
+    "duration": (("30м", "1ч", "2ч"), (CUSTOM_TIME_BUTTON, "/stop")),
     "active": (("/status", "/pnl"), ("/stop",)),
     "ended": (("/start", "/pnl"),),
 }

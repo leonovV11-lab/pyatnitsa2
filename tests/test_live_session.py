@@ -1,5 +1,6 @@
 import sqlite3
 import unittest
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -89,6 +90,45 @@ class SessionJournalTests(unittest.TestCase):
         for update_id, invalid in enumerate(("0", "-1ч", "NaN", "25ч", "1e3", "две"), 12):
             self.assertEqual(self.state(update_id, invalid).phase, "duration")
         self.assertEqual(self.state(18, "45").ends_at, START + 45 * 60)
+
+    def test_custom_time_button_keeps_draft_and_accepts_combined_duration(self):
+        self.handle(1, "/start")
+        draft = self.state(2, "25")
+        prompt = self.reply(3, "Своё время")
+        self.assertEqual(prompt.session, draft)
+        self.assertIn("до 19:30", prompt.text)
+        self.assertIsNone(prompt.event)
+        for index, invalid in enumerate(("1ч 60м", "24ч 1м", "0ч 0м"), 4):
+            self.assertEqual(self.state(index, invalid).phase, "duration")
+        started = self.state(7, "1ч 25м", offset=4)
+        self.assertEqual(started.ends_at, START + 4 + 85 * 60)
+
+    def test_moscow_clock_time_ends_today_without_preserving_seconds(self):
+        now = int(datetime(2026, 11, 29, 14, 0, 10, tzinfo=UTC).timestamp())
+        offset = now - START
+        self.handle(1, "/start", offset=offset)
+        self.handle(2, "50", offset=offset)
+        for index, invalid in enumerate(("до 17:00", "до 17:01", "до 24:00", "завтра до 19:30"), 3):
+            self.assertEqual(self.state(index, invalid, offset=offset).phase, "duration")
+        started = self.reply(7, "до 19:30", offset=offset)
+        deadline = datetime(2026, 11, 29, 16, 30, tzinfo=UTC).timestamp()
+        self.assertEqual(required(started.session).ends_at, deadline)
+        self.assertIn("29.11 19:30 МСК", started.text)
+        self.journal = SessionJournal(self.connect)
+        self.assertIsNotNone(self.journal.active(ROUTE, as_of=deadline - 1))
+        self.assertIsNone(self.journal.active(ROUTE, as_of=deadline))
+
+    def test_overnight_deadline_requires_explicit_tomorrow(self):
+        now = int(datetime(2026, 11, 29, 20, 45, 10, tzinfo=UTC).timestamp())
+        offset = now - START
+        self.handle(1, "/start", offset=offset)
+        self.handle(2, "50", offset=offset)
+        past = self.state(3, "до 00:30", offset=offset)
+        self.assertEqual(past.phase, "duration")
+        overnight = self.reply(4, "завтра до 00:30", offset=offset)
+        deadline = datetime(2026, 11, 29, 21, 30, tzinfo=UTC).timestamp()
+        self.assertEqual(required(overnight.session).ends_at, deadline)
+        self.assertIn("30.11 00:30 МСК", overnight.text)
 
     def test_stop_records_end_and_keeps_completed_session_until_new_start(self):
         self.handle(1, "/start")

@@ -53,11 +53,15 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
             quotes.assert_not_awaited()
             opening = await assistant.handle(1, "/start", as_of=STAMP)
             duration = await assistant.handle(2, "75 USDT", as_of=STAMP)
-            ready = await assistant.handle(3, "30м", as_of=STAMP)
-            assert opening is not None and duration is not None and ready is not None
+            custom = await assistant.handle(3, "Своё время", as_of=STAMP)
+            ready = await assistant.handle(4, "1ч 25м", as_of=STAMP)
+            assert opening is not None and duration is not None and custom is not None and ready is not None
             self.assertIn("Пятница на связи", opening.text)
             self.assertIn("Сколько работаем", duration.text)
             self.assertEqual(duration.keyboard.keyboard[0][0].text, "30м")
+            self.assertEqual(duration.keyboard.keyboard[1][0].text, "Своё время")
+            self.assertIn("1ч 25м", custom.text)
+            self.assertFalse(custom.wake)
             self.assertTrue(ready.wake)
 
             await monitor.publish_technical_setups(batch)
@@ -72,7 +76,7 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
                 event, "okx", "ETH/USDT", technical_plan(STAMP), as_of=STAMP, telegram_route=ROUTE, session=active,
             )
             self.assertIsNotNone(pending)
-            stopped = await assistant.handle(4, "/stop", as_of=STAMP + 1)
+            stopped = await assistant.handle(5, "/stop", as_of=STAMP + 1)
             assert stopped is not None
             self.assertIn("+3.5000 USDT (+4.67%", stopped.text)
             self.assertIn("непроданных покупок 7.0000 USDT", stopped.text)
