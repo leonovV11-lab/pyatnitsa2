@@ -35,7 +35,7 @@ from live_reply_worker import check_reply_transport, run_replies
 from live_slots import SlotJournal
 from live_telegram import MOSCOW_TIME, parse_chat_id, verify_chat
 from market import DEFAULT_QUOTE_MAX_AGE, SUPPORTED_EXCHANGES, Market, MarketError
-from market_evidence import MarketSampler, QuoteEvidenceJournal
+from market_evidence import MarketSampler, QuoteEvidenceJournal, load_fresh_quotes
 from news_agent_team import ROLE_GROUPS, analyze_team
 from news_journal import (
     DISCOVERY_WINDOW,
@@ -745,18 +745,29 @@ class LiveMonitor:
         publisher, fee_rate = self.publisher, self.technical_fee_rate
         if not candidates or publisher is None or fee_rate is None:
             return
-        candidates.sort(key=lambda row: (-row[2]["setup"].get("score", 0), row[1], row[0]["id"]))
-        checked = issued = 0
-        for event, symbol, draft in candidates:
-            if checked >= MAX_SYMBOLS or issued >= MAX_TECHNICAL_SETUPS_PER_SCAN:
-                break
-            if self.review_blocker(event) or self.journal.has_setup(event["id"], self.options.venue, symbol):
+        eligible = [(event, symbol, draft) for event, symbol, draft in candidates
+                    if not self.review_blocker(event)
+                    and not self.journal.has_setup(event["id"], self.options.venue, symbol)]
+        if not eligible:
+            return
+        eligible.sort(key=lambda row: (-row[2]["setup"].get("score", 0), row[1], row[0]["id"]))
+        books = await load_fresh_quotes(self.market, (symbol for _, symbol, _ in eligible))
+        priced = []
+        for event, symbol, draft in eligible:
+            if (book := books.get(symbol)) is None:
+                self.watch(event, symbol, "quote_unavailable")
                 continue
-            checked += 1
-            plan, reason = await refresh_technical_setup(self.market, draft["setup"], fee_rate)
+            plan, reason = await refresh_technical_setup(self.market, draft["setup"], fee_rate, quote=book)
             if plan is None:
                 self.watch(event, symbol, reason)
                 continue
+            priced.append((plan, event, symbol, draft))
+        priced.sort(key=lambda row: (-row[0]["stressed_ratio"], -row[3]["setup"].get("score", 0),
+                                     row[2], row[1]["id"]))
+        issued = 0
+        for plan, event, symbol, draft in priced:
+            if issued >= MAX_TECHNICAL_SETUPS_PER_SCAN:
+                break
             if self.review_blocker(event):
                 continue
             market = draft["market"]

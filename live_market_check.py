@@ -95,14 +95,19 @@ async def refresh_plan(market, setup, budget, fee_rate) -> tuple[dict | None, st
     }, ""
 
 
-async def refresh_technical_setup(market, setup, fee_rate) -> tuple[dict | None, str]:
+async def refresh_technical_setup(market, setup, fee_rate, *, quote: Quote | None = None) -> tuple[dict | None, str]:
     """Price technical levels with stressed costs, independent of any position size."""
     stressed_fee_rate = fee_rate + EXTRA_COST_PER_SIDE
     if not math.isfinite(stressed_fee_rate) or not 0 <= fee_rate < 1 - EXTRA_COST_PER_SIDE:
         return None, "Комиссия с запасом должна быть долей от 0 до 1"
-    quote, reason = await _refresh_quote(market, setup)
     if quote is None:
+        quote, reason = await _refresh_quote(market, setup)
+        if quote is None:
+            return None, reason
+    elif reason := _setup_expiry_reason(setup, time.time()):
         return None, reason
+    if quote.symbol != setup["symbol"] or quote.exchange != market.exchange:
+        return None, "Котировка относится к другой паре или бирже"
     levels, reason = build_levels(setup, quote, stressed_fee_rate)
     if levels is None:
         return None, reason

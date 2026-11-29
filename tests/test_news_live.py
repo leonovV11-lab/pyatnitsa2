@@ -13,7 +13,7 @@ import pandas as pd
 
 from live_delivery import TelegramPublisher
 from live_telegram import DeliveryResult
-from market import MarketError
+from market import MarketError, Quote
 from news_agent_team import ROLE_GROUPS
 from news_live import (
     LiveJournal,
@@ -249,6 +249,9 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
                 patch("news_live.observe_reaction", new=AsyncMock(return_value=(reaction(), ""))),
                 patch("news_live.prepare_candidate",
                       new=AsyncMock(return_value=({"setup": {"score": 85}, "market": reaction()}, ""))),
+                patch("news_live.load_fresh_quotes", new=AsyncMock(return_value={
+                    "BTC/USDT": Quote("BTC/USDT", "okx", 99.99, 100, 10, 10, now),
+                }), create=True),
                 patch("news_live.refresh_technical_setup",
                       new=AsyncMock(return_value=(technical_plan(now), "")), create=True) as levels,
                 patch("news_live.analyze_team", new=AsyncMock()) as team,
@@ -268,6 +271,41 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(report["signals"], {})
             self.assertEqual(report["technical_setups"], {"active": 1})
             self.assertEqual(report["telegram_deliveries"], {"sent": 1})
+
+    async def test_technical_cards_rank_beyond_the_first_sixteen_using_one_batch(self):
+        now = time.time()
+        symbols = [f"ASSET{i:02}/USDT" for i in range(18)]
+        books = {symbol: Quote(symbol, "okx", 99.99, 100, 10, 10, now) for symbol in symbols}
+        options = SimpleNamespace(venue="okx", symbols=symbols)
+        with TemporaryDirectory() as root:
+            journal = LiveJournal(Path(root) / "live.sqlite3")
+            event = journal.observe(release(now))
+            assert event is not None
+            publisher = SimpleNamespace(route="owner", flush=AsyncMock())
+            monitor = LiveMonitor(None, None, journal, options, publisher=publisher, technical_fee_rate=0.001)
+            monitor.listed_news = {(event["id"], event["revision"])}
+            candidates = [
+                (event, symbol, {"setup": {"symbol": symbol, "score": 100 - i}, "market": {}})
+                for i, symbol in enumerate(symbols)
+            ]
+
+            async def price(_market, setup, _fee, *, quote=None):
+                symbol = setup["symbol"]
+                self.assertIs(quote, books[symbol])
+                return {**technical_plan(now), "stressed_ratio": 1 + symbols.index(symbol) / 10}, ""
+
+            with (
+                patch("news_live.load_fresh_quotes", new=AsyncMock(return_value=books), create=True) as batch,
+                patch("news_live.refresh_technical_setup", new=AsyncMock(side_effect=price)),
+                patch("news_live.emit") as output,
+            ):
+                await monitor.publish_technical_setups(candidates)
+            batch.assert_awaited_once()
+            assert batch.await_args is not None
+            self.assertEqual(tuple(batch.await_args.args[1]), tuple(symbols))
+            self.assertEqual([call.args[0]["symbol"] for call in output.call_args_list], symbols[-4:][::-1])
+            self.assertEqual(journal.report()["technical_setups"], {"active": 4})
+            publisher.flush.assert_awaited_once()
 
     async def test_continuous_scanner_runs_again_while_review_is_waiting(self):
         review_started = asyncio.Event()

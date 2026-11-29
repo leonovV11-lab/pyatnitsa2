@@ -23,6 +23,34 @@ def _current(quote: Quote, as_of: float) -> bool:
     )
 
 
+async def _single_quote(market, symbol) -> Quote | None:
+    try:
+        return await market.quote(symbol)
+    except MarketError:
+        return None
+
+
+async def load_fresh_quotes(market, symbols) -> dict[str, Quote]:
+    """Read the requested books in one batch, then retry up to four missing symbols."""
+    requested = tuple(dict.fromkeys(symbols))
+    if not requested:
+        return {}
+    try:
+        batch = await market.quotes(requested)
+    except MarketError:
+        batch = {}
+    now = time.time()
+    available = {symbol: book for symbol, book in batch.items()
+                 if symbol in requested and book.symbol == symbol and book.exchange == market.exchange
+                 and _current(book, now)}
+    missing = [symbol for symbol in requested if symbol not in available][:MAX_SINGLE_QUOTES]
+    fallback = await asyncio.gather(*(_single_quote(market, symbol) for symbol in missing))
+    now = time.time()
+    available.update({symbol: book for symbol, book in zip(missing, fallback, strict=True)
+                      if book is not None and book.symbol == symbol and book.exchange == market.exchange})
+    return {symbol: book for symbol, book in available.items() if _current(book, now)}
+
+
 class QuoteEvidenceJournal:
     def __init__(self, connect):
         self.connect = connect
@@ -135,40 +163,21 @@ class MarketSampler:
         self.market = market
         self.journal = journal
 
-    async def _single(self, symbol) -> Quote | None:
-        try:
-            return await self.market.quote(symbol)
-        except MarketError:
-            return None
-
-    async def _quotes(self, symbols) -> list[Quote]:
-        if not symbols:
-            return []
-        try:
-            books = await self.market.quotes(symbols)
-        except MarketError:
-            books = {}
-        now = time.time()
-        available = {symbol: book for symbol, book in books.items() if _current(book, now)}
-        missing = [symbol for symbol in symbols if symbol not in available][:MAX_SINGLE_QUOTES]
-        fallback = await asyncio.gather(*(self._single(symbol) for symbol in missing))
-        return [book for book in (*available.values(), *fallback) if book is not None]
-
     async def collect(self, event, family, symbols) -> int:
         pending = [symbol for symbol in dict.fromkeys(symbols)
                    if not self.journal.has_capture(event["id"], self.market.exchange, symbol)]
-        books = await self._quotes(pending)
+        books = await load_fresh_quotes(self.market, pending)
         now = time.time()
-        recorded = sum(self.journal.record(event, family, book, as_of=now) for book in books)
+        recorded = sum(self.journal.record(event, family, book, as_of=now) for book in books.values())
         if recorded:
             emit({"type": "market_quote_evidence", "samples_added": recorded})
         return recorded
 
     async def sample_due(self) -> int:
         symbols = self.journal.due_symbols(self.market.exchange, as_of=time.time())
-        books = await self._quotes(symbols)
+        books = await load_fresh_quotes(self.market, symbols)
         now = time.time()
-        observed = sum(self.journal.observe(book, as_of=now) for book in books)
+        observed = sum(self.journal.observe(book, as_of=now) for book in books.values())
         if observed:
             emit({"type": "market_quote_evidence", "horizons_observed": observed})
         return observed

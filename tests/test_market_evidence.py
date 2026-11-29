@@ -1,10 +1,11 @@
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from market import MarketError, Quote
-from market_evidence import MarketSampler, QuoteEvidenceJournal
+from market_evidence import MarketSampler, QuoteEvidenceJournal, load_fresh_quotes
 from news_journal import HeadlineJournal
 
 BASE = 1_700_000_000.0
@@ -48,9 +49,6 @@ class QuoteEvidenceTests(unittest.TestCase):
 
 class MarketSamplerTests(unittest.IsolatedAsyncioTestCase):
     async def test_reads_initial_and_due_quotes_with_single_quote_fallback(self):
-        from types import SimpleNamespace
-        from unittest.mock import patch
-
         directory = self.enterContext(TemporaryDirectory())
         journal = QuoteEvidenceJournal(HeadlineJournal(Path(directory) / "marks.sqlite3").connect)
         market = SimpleNamespace(exchange="okx", quotes=AsyncMock(side_effect=MarketError("unavailable")),
@@ -64,3 +62,23 @@ class MarketSamplerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await sampler.sample_due(), 1)
         self.assertEqual(journal.report()["horizons"]["900"]["negative_moves"], 1)
         self.assertEqual(market.quote.await_count, 2)
+
+    async def test_rechecks_batch_freshness_after_four_missing_book_requests(self):
+        symbols = ("BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "ADA/USDT", "LTC/USDT")
+        wrong_venue = Quote("ETH/USDT", "binance", 99, 100, 1, 1, BASE)
+        market = SimpleNamespace(
+            exchange="okx",
+            quotes=AsyncMock(return_value={"BTC/USDT": quote(BASE), "ETH/USDT": wrong_venue}),
+            quote=AsyncMock(),
+        )
+        with patch("market_evidence.time.time", return_value=BASE) as clock:
+            async def fetch(symbol):
+                clock.return_value = BASE + 6
+                return Quote(symbol, "okx", 99, 100, 1, 1, BASE + 6)
+
+            market.quote.side_effect = fetch
+            books = await load_fresh_quotes(market, (*symbols, symbols[0]))
+
+        market.quotes.assert_awaited_once_with(symbols)
+        self.assertEqual([args.args[0] for args in market.quote.await_args_list], list(symbols[1:5]))
+        self.assertEqual(tuple(books), symbols[1:5])
