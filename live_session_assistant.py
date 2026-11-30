@@ -11,6 +11,8 @@ from live_session import (
     CUSTOM_TIME_BUTTON,
     EDIT_BUTTON,
     EDIT_FIELDS,
+    HOLDINGS_NONE_BUTTON,
+    HOLDINGS_SKIP_BUTTON,
     START_BUTTON,
     Session,
     SessionJournal,
@@ -21,6 +23,7 @@ from live_session_pnl import FillHistoryUnavailable, SessionPnl
 _SESSION_KEYS = {
     "balance": (("/stop",),),
     "duration": (("30м", "1ч", "2ч"), (CUSTOM_TIME_BUTTON, "/stop")),
+    "holdings": ((HOLDINGS_NONE_BUTTON, HOLDINGS_SKIP_BUTTON), ("/stop",)),
     "confirm": ((START_BUTTON, EDIT_BUTTON), ("/stop",)),
     "active": (("/status", "/pnl"), ("/stop",)),
     "ended": (("/start", "/pnl"),),

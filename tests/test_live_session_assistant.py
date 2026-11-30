@@ -55,10 +55,14 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
             chosen = await assistant.handle(6, "OKX", as_of=STAMP)
             duration = await assistant.handle(2, "75 USDT", as_of=STAMP)
             custom = await assistant.handle(3, "Своё время", as_of=STAMP)
-            pending_start = await assistant.handle(4, "1ч 25м", as_of=STAMP)
+            holdings = await assistant.handle(4, "1ч 25м", as_of=STAMP)
+            pending_start = await assistant.handle(8, "Нет активов", as_of=STAMP)
             ready = await assistant.handle(7, "Начать", as_of=STAMP)
             assert opening is not None and duration is not None and custom is not None
             assert chosen is not None and pending_start is not None and ready is not None
+            assert holdings is not None
+            self.assertIn("Какая крипта", holdings.text)
+            self.assertEqual(holdings.keyboard.keyboard[0][0].text, "Нет активов")
             self.assertIn("Пятница на связи", opening.text)
             self.assertEqual(opening.keyboard.keyboard[0][0].text, "OKX")
             self.assertIn("Сколько работаем", duration.text)
@@ -96,7 +100,7 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
             journal = LiveJournal(Path(root) / "live.sqlite3")
             sessions = SessionJournal(journal.connect)
             assistant = SessionAssistant(sessions, ROUTE, None, journal.telegram.count_session_sent)
-            for index, text in enumerate(("/start", "OKX", "25,50", "1", "Начать"), 1):
+            for index, text in enumerate(("/start", "OKX", "25,50", "1", "Нет", "Начать"), 1):
                 await assistant.handle(index, text, as_of=STAMP)
             self.assertIsNone(await assistant.finished(as_of=STAMP + 59))
             result = await assistant.finished(as_of=STAMP + 60)
@@ -119,9 +123,9 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
                 sessions, ROUTE, {"okx": okx, "binance": binance}, journal.telegram.count_session_sent,
                 position_report=lambda session: f"Открытые позиции {session.venue}",
             )
-            for index, text in enumerate(("/start", "Binance, 75 USDT, 1", "Начать"), 1):
+            for index, text in enumerate(("/start", "Binance, 75 USDT, 1", "Нет", "Начать"), 1):
                 await assistant.handle(index, text, as_of=STAMP)
-            for index, text in enumerate(("/start", "OKX, 75 USDT, 2", "Начать"), 4):
+            for index, text in enumerate(("/start", "OKX, 75 USDT, 2", "Нет", "Начать"), 5):
                 await assistant.handle(index, text, as_of=STAMP + 60)
             report = await assistant.finished(as_of=STAMP + 61)
             assert report is not None

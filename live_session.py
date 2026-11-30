@@ -1,5 +1,6 @@
 """Persist the owner's Telegram onboarding and trading session deadlines."""
 
+import json
 import re
 from collections.abc import Callable
 from contextlib import closing
@@ -14,6 +15,8 @@ _UPDATE_RETENTION = 48 * 60 * 60
 _AMOUNT = r"[0-9]{1,12}(?:[.,][0-9]{1,8})?"
 _BALANCE = re.compile(rf"({_AMOUNT})\s*(?:usdt)?", re.IGNORECASE)
 _BUDGET_AND_TIME = re.compile(rf"({_AMOUNT}\s*(?:usdt)?)\s*(?:,\s*(.+))?", re.IGNORECASE)
+_HOLDING = re.compile(r"([^\W_]{1,32})(?:[ \t]+([0-9]{1,20}(?:[.,][0-9]{1,24})?))?")
+_HOLDING_SEPARATOR = re.compile(r"(?<![0-9]),|,(?![0-9])|[;\n]")
 _HOUR_UNIT = r"ч|час(?:а|ов)?|h"
 _MINUTE_UNIT = r"м|мин(?:ут(?:а|ы)?)?|m|min"
 _DURATION = re.compile(
@@ -29,7 +32,10 @@ _BALANCE_PROMPT = "Сколько USDT выделяешь на эту сесси
 CUSTOM_TIME_BUTTON = "Своё время"
 START_BUTTON = "Начать"
 EDIT_BUTTON = "Изменить"
-EDIT_FIELDS = ("Биржа", "Бюджет", "Время")
+HOLDINGS_NONE_BUTTON = "Нет активов"
+HOLDINGS_SKIP_BUTTON = "Пропустить"
+_HOLDINGS_FIELD = "Стартовые активы"
+EDIT_FIELDS = ("Биржа", "Бюджет", "Время", _HOLDINGS_FIELD)
 _DURATION_PROMPT = "Сколько работаем? Выбери готовый вариант или нажми «Своё время»."
 _CUSTOM_TIME_PROMPT = (
     "Напиши длительность, например 90 или 1ч 25м, либо время окончания по Москве, например «до 19:30».\n"
@@ -37,9 +43,10 @@ _CUSTOM_TIME_PROMPT = (
 )
 _HELP = "/start — начать или продолжить настройку.\n/status — состояние сессии.\n/stop — завершить сессию."
 
-SessionPhase = Literal["venue", "balance", "duration", "confirm", "active", "ended"]
+SessionPhase = Literal["venue", "balance", "duration", "holdings", "confirm", "active", "ended"]
 SessionEvent = Literal["started", "stopped"]
-_SESSION_COLUMNS = "id, phase, budget, started_at, ends_at, venue, duration_seconds"
+Holdings = tuple[tuple[str, Decimal | None], ...]
+_SESSION_COLUMNS = "id, phase, budget, started_at, ends_at, venue, duration_seconds, starting_holdings"
 
 
 @dataclass(frozen=True)
@@ -51,6 +58,8 @@ class Session:
     ends_at: float | None = None
     venue: str | None = None
     duration_seconds: int | None = None
+    starting_holdings: Holdings | None = None
+    holdings_answered: bool = False
 
 
 @dataclass(frozen=True)
@@ -78,13 +87,20 @@ def _draft_phase(session: Session) -> SessionPhase:
         return "balance"
     if session.duration_seconds is None and session.ends_at is None:
         return "duration"
+    if not session.holdings_answered:
+        return "holdings"
     return "confirm"
 
 
 def _restore(row, as_of: float) -> Session:
-    session_id, phase, budget, started_at, ends_at, venue, duration_seconds = row
+    session_id, phase, budget, started_at, ends_at, venue, duration_seconds, stored_holdings = row
+    data = json.loads(stored_holdings) if stored_holdings is not None else None
+    holdings = (
+        tuple((asset, Decimal(amount) if amount is not None else None) for asset, amount in data)
+        if data is not None else None
+    )
     session = Session(session_id, phase, Decimal(budget) if budget is not None else None,
-                      started_at, ends_at, venue, duration_seconds)
+                      started_at, ends_at, venue, duration_seconds, holdings, stored_holdings is not None)
     if phase == "active" and ends_at <= as_of:
         return replace(session, phase="ended")
     if phase in {"balance", "duration"}:
@@ -112,6 +128,42 @@ def _budget(text: str) -> Decimal | None:
         return None
     amount = Decimal(match[1].replace(",", "."))
     return amount if amount > 0 else None
+
+
+def _parse_holdings(text: str) -> Holdings:
+    text = re.sub(r"^(?:у меня (?:уже )?есть|(?:сейчас )?держу|в наличии)\s+", "", text, flags=re.IGNORECASE)
+    if text.casefold() in {"нет", "пусто", "ничего", HOLDINGS_NONE_BUTTON.casefold()}:
+        return ()
+    if text.casefold() in {START_BUTTON.casefold(), EDIT_BUTTON.casefold()}:
+        raise ValueError("Expected starting assets")
+    parts = _HOLDING_SEPARATOR.split(text)
+    if len(parts) == 1 and all(token.isalnum() and any(char.isalpha() for char in token) for token in text.split()):
+        parts = text.split()
+    holdings: dict[str, Decimal | None] = {}
+    for part in parts:
+        match = _HOLDING.fullmatch(part.strip())
+        if match is None or not any(char.isalpha() for char in match[1]):
+            raise ValueError("Invalid starting asset")
+        asset = match[1].upper()
+        quantity = Decimal(match[2].replace(",", ".")) if match[2] is not None else None
+        if asset in {"NAN", "INF", "INFINITY"} or asset in holdings or (quantity is not None and quantity <= 0):
+            raise ValueError("Repeated asset or invalid quantity")
+        holdings[asset] = quantity
+    return tuple(holdings.items())
+
+
+def _holdings_text(session: Session) -> str:
+    if session.starting_holdings is None:
+        return "Стартовые активы пока неизвестны."
+    if not session.starting_holdings:
+        return "Ты указал, что стартовых активов нет."
+    names = [
+        f"{asset} {amount:f}" if amount is not None else asset
+        for asset, amount in session.starting_holdings[:8]
+    ]
+    extra = len(session.starting_holdings) - len(names)
+    suffix = f" и ещё {extra}" if extra else ""
+    return f"Стартовые активы · {', '.join(names)}{suffix}."
 
 
 def _time_limit(text: str, as_of: float) -> tuple[int | None, float | None] | None:
@@ -143,6 +195,10 @@ def _describe(session: Session | None) -> str:
         return _BALANCE_PROMPT
     if session.phase == "duration":
         return _DURATION_PROMPT
+    if session.phase == "holdings":
+        assert session.venue is not None
+        return (f"Какая крипта у тебя уже есть на {venue_name(session.venue)}? "
+                "Напиши, например, BTC 0,002, ETH 0.15 или просто BTC, ETH.")
     if session.phase == "ended":
         return "Сессия завершена. Для новой сессии отправь /start."
     assert session.venue is not None and session.budget is not None
@@ -155,11 +211,11 @@ def _describe(session: Session | None) -> str:
             assert session.ends_at is not None
             target = datetime.fromtimestamp(session.ends_at, _MOSCOW_TIME)
             timing = f"до {target:%d.%m %H:%M} МСК"
-        return f"{label} · спот · {balance} USDT · {timing}. Начинаем?"
+        return f"{label} · спот · {balance} USDT · {timing}.\n{_holdings_text(session)} Начинаем?"
     assert session.ends_at is not None and session.budget is not None
     deadline = datetime.fromtimestamp(session.ends_at, _MOSCOW_TIME)
     return (f"Сессия на {label} активна до {deadline:%d.%m %H:%M} МСК. "
-            f"Бюджет {balance} USDT. Завершить можно командой /stop.")
+            f"Бюджет {balance} USDT. {_holdings_text(session)} Завершить можно командой /stop.")
 
 
 class SessionJournal:
@@ -174,7 +230,7 @@ class SessionJournal:
                     id INTEGER PRIMARY KEY, route TEXT NOT NULL,
                     phase TEXT NOT NULL CHECK (phase IN ('balance', 'duration', 'active', 'ended')),
                     budget TEXT, started_at REAL, ends_at REAL,
-                    venue TEXT, duration_seconds INTEGER
+                    venue TEXT, duration_seconds INTEGER, starting_holdings TEXT
                 );
                 CREATE INDEX IF NOT EXISTS live_sessions_route_id ON live_sessions(route, id DESC);
                 CREATE INDEX IF NOT EXISTS live_sessions_due ON live_sessions(route, ends_at)
@@ -191,6 +247,8 @@ class SessionJournal:
                 db.execute("UPDATE live_sessions SET venue='okx' WHERE started_at IS NOT NULL")
             if "duration_seconds" not in columns:
                 db.execute("ALTER TABLE live_sessions ADD COLUMN duration_seconds INTEGER")
+            if "starting_holdings" not in columns:
+                db.execute("ALTER TABLE live_sessions ADD COLUMN starting_holdings TEXT")
 
     def get(self, route: str, *, as_of: float) -> Session | None:
         """Return the latest session on this route with its effective phase."""
@@ -289,10 +347,17 @@ class SessionJournal:
     def _save(self, db: Connection, route: str, session: Session) -> SessionReply:
         # Keep the original SQLite phase constraint. Draft steps follow from their saved inputs.
         phase = "balance" if session.budget is None else "duration"
+        holdings = session.starting_holdings
+        snapshot = (
+            [(asset, str(amount) if amount is not None else None) for asset, amount in holdings]
+            if holdings is not None else None
+        )
         db.execute(
-            "UPDATE live_sessions SET phase=?, venue=?, budget=?, duration_seconds=?, ends_at=? WHERE id=?",
+            "UPDATE live_sessions SET phase=?, venue=?, budget=?, duration_seconds=?, ends_at=?, "
+            "starting_holdings=? WHERE id=?",
             (phase, session.venue, str(session.budget) if session.budget is not None else None,
-             session.duration_seconds, session.ends_at, session.id),
+             session.duration_seconds, session.ends_at,
+             json.dumps(snapshot, ensure_ascii=False) if session.holdings_answered else None, session.id),
         )
         return self._reply(db, route, replace(session, phase=_draft_phase(session)))
 
@@ -304,16 +369,20 @@ class SessionJournal:
             if token == EDIT_BUTTON.casefold():
                 return SessionReply("Что поменяем?", session, edit_options=True)
             if token == "биржа":
-                return self._save(db, route, replace(session, venue=None))
+                return self._save(db, route, replace(session, venue=None, starting_holdings=None, holdings_answered=False))
             if token == "бюджет":
                 return self._save(db, route, replace(session, budget=None))
             if token == "время":
                 return self._save(db, route, replace(session, ends_at=None, duration_seconds=None))
+            if token == _HOLDINGS_FIELD.casefold():
+                return self._save(db, route, replace(session, starting_holdings=None, holdings_answered=False))
 
         venue_text, separator, remainder = text.partition(",")
         chosen = _venue(venue_text)
         if chosen in self.venues:
             settings = replace(session, venue=chosen)
+            if chosen != session.venue:
+                settings = replace(settings, starting_holdings=None, holdings_answered=False)
             if separator:
                 more = remainder.strip()
                 if match := _BUDGET_AND_TIME.fullmatch(more):
@@ -334,6 +403,12 @@ class SessionJournal:
             if (timing := _time_limit(text, as_of)) is not None:
                 return self._save(db, route, replace(session, duration_seconds=timing[0], ends_at=timing[1]))
             return self._reply(db, route, session, f"Сессия может длиться от 1 минуты до 24 часов.\n{_CUSTOM_TIME_PROMPT}")
+        if session.phase == "holdings":
+            try:
+                holdings = None if token == HOLDINGS_SKIP_BUTTON.casefold() else _parse_holdings(text)
+            except ValueError:
+                return self._reply(db, route, session, "Укажи каждый актив один раз. Например, BTC 0,002, ETH 0.15.")
+            return self._save(db, route, replace(session, starting_holdings=holdings, holdings_answered=True))
         if session.phase == "venue":
             return self._reply(
                 db, route, session, "Выбери площадку из списка. Можешь сразу написать биржу, бюджет и время через запятую.",

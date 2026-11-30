@@ -210,6 +210,13 @@ class PositionOperations:
             return "Вход по этой карточке истёк. Пятница продолжает искать свежие сигналы в активной сессии."
         market = self.markets[venue]
         rules = await market.instrument_rules(symbol)
+        initial = dict(active.starting_holdings or ())
+        ownership = ""
+        if rules.base in initial:
+            quantity = initial[rules.base]
+            amount = f" {_fixed(quantity)}" if quantity is not None else ""
+            ownership = (f"\nВ начале сессии ты указал {rules.base}{amount}. "
+                         "Если этот остаток ещё есть, покупка увеличит долю актива.")
         reader = self.readers.get(venue)
         if reader is None:
             depth = await market.depth(symbol)
@@ -217,7 +224,7 @@ class PositionOperations:
             if not self.is_current(card, time.time()) or not _decimal(plan["entry_min"]) <= ask <= _decimal(plan["entry_max"]):
                 return "Текущая цена вышла за условия входа."
             return (f"{symbol} · {venue.upper()} · текущая цена покупки {_fixed(ask)} {rules.quote}. "
-                    "Для расчёта объёма нужен Read.")
+                    f"Для расчёта объёма нужен Read.{ownership}")
         positions = self.ledger.open_positions(self.route)
         if len(positions) >= MAX_OPEN_POSITIONS:
             return "Уже веду 16 открытых позиций. Новый объём рассчитаю после освобождения места."
@@ -253,7 +260,7 @@ class PositionOperations:
         text += f"\nПо шагу биржи · стоп {_fixed(stop)} · цели {_fixed(tp1)} и {_fixed(tp2)} {rules.quote}."
         if correlated:
             text += f"\nОткрытых позиций по тому же событию {correlated}."
-        return text
+        return text + ownership
 
     def _reserve(self, card, session, budget, rules, depth, balance, conversion, committed, open_risk):
         plan = card["plan"]

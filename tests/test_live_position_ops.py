@@ -17,10 +17,11 @@ from market import InstrumentRules, Market, MarketError, OrderBook
 from news_live import LiveJournal, LiveMonitor
 
 
-def start_session(journal, venue, first, now):
+def start_session(journal, venue, first, now, *, holdings="Нет активов"):
     journal.handle("owner", first, "/start", as_of=now)
     journal.handle("owner", first + 1, f"{venue}, 100 USDT, 20м", as_of=now)
-    journal.handle("owner", first + 2, "Начать", as_of=now)
+    journal.handle("owner", first + 2, holdings, as_of=now)
+    journal.handle("owner", first + 3, "Начать", as_of=now)
     active = journal.active("owner", as_of=now)
     assert active is not None
     return active
@@ -60,8 +61,8 @@ class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Исполнение связано", confirmed.text)
             self.assertEqual(len(ledger.open_positions("owner")), 1)
 
-            sessions.handle("owner", 4, "/stop", as_of=now + 2)
-            following = start_session(sessions, "OKX", 5, now + 3)
+            sessions.handle("owner", 5, "/stop", as_of=now + 2)
+            following = start_session(sessions, "OKX", 6, now + 3)
             sell_choice = await ops.callback(f"ps:s:{signal}", 9)
             assert sell_choice is not None
             closed = await ops.callback(sell_choice.choices[0][1], 11)
@@ -97,13 +98,43 @@ class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
             ):
                 await monitor.scan_once()
                 for index, venue in enumerate(("OKX", "Binance", "OKX")):
-                    first = index * 4 + 1
+                    first = index * 5 + 1
                     start_session(sessions, venue, first, now)
                     await monitor.scan_once()
-                    sessions.handle("owner", first + 3, "/stop", as_of=now)
+                    sessions.handle("owner", first + 4, "/stop", as_of=now)
 
             self.assertEqual([venue for venue, _, _ in records], ["okx", "binance", "okx"])
             self.assertTrue(all(market is markets[venue] is cache_market for venue, market, cache_market in records))
+
+    async def test_recheck_highlights_starting_holdings_without_creating_an_execution(self):
+        now = time.time()
+        with TemporaryDirectory() as folder:
+            live = LiveJournal(Path(folder) / "live.sqlite3")
+            sessions = SessionJournal(live.connect)
+            active = start_session(sessions, "OKX", 1, now, holdings="BTC 0,002, ETH")
+            event = live.observe(release(now))
+            assert event is not None
+            card = live.issue_setup(
+                event, "okx", "BTC/USDT", technical_plan(now), as_of=now, telegram_route="owner", session=active,
+            )
+            assert card is not None
+            live.telegram.claim_send("owner", now)
+            live.telegram.finish_send(card["id"], DeliveryResult("sent", message_id=9), now)
+            market = Market(None, "okx")
+            rules = InstrumentRules("okx", "BTC/USDT", "BTC-USDT", "BTC", "USDT", Decimal("0.01"),
+                                    Decimal("0.001"), Decimal("0.001"), None)
+            book = OrderBook("BTC/USDT", "okx", ((Decimal("99.99"), Decimal(3)),),
+                             ((Decimal(str(card["plan"]["entry_max"])), Decimal(3)),), now, now)
+            ledger = ExecutionLedger(live.connect)
+            ops = PositionOperations(ledger, sessions, "owner", {"okx": market}, {}, live.setup_current)
+            with (
+                patch.object(market, "instrument_rules", new=AsyncMock(return_value=rules)),
+                patch.object(market, "depth", new=AsyncMock(return_value=book)),
+            ):
+                reply = await ops.callback(f"ps:r:{card['id']}", 9)
+            assert reply is not None
+            self.assertIn("ты указал BTC 0.002", reply.text)
+            self.assertEqual(ledger.positions("owner"), [])
 
     def test_order_plan_respects_tick_minimum_and_actual_depth(self):
         rules = InstrumentRules("okx", "BTC/USDT", "BTC-USDT", "BTC", "USDT", Decimal("0.5"),
