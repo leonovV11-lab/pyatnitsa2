@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 _ZERO = Decimal(0)
 MAX_OPEN_POSITIONS = 16
+EXECUTION_SYNC_MAX_AGE = 90
 _IDENTITY = re.compile(r"[0-9]{1,24}")
 _STABLE_ACCOUNT = re.compile(r"uid:[a-f0-9]{64}")
 
@@ -290,14 +291,15 @@ class ExecutionLedger:
             return self._position(db, row) if row is not None else None
 
     def positions(self, route: str, *, venue: str | None = None, session: int | None = None,
-                  db: Connection | None = None) -> list[Position]:
+                  closed_since: float | None = None, db: Connection | None = None) -> list[Position]:
         if db is None:
             with closing(self.connect()) as connection:
-                return self.positions(route, venue=venue, session=session, db=connection)
+                return self.positions(route, venue=venue, session=session, closed_since=closed_since, db=connection)
         rows = db.execute("""
             SELECT * FROM signal_positions WHERE route=?
             AND (? IS NULL OR venue=?) AND (? IS NULL OR session=?)
-        """, (route, venue, venue, session, session))
+            AND (? IS NULL OR closed_at IS NULL OR closed_at>=?)
+        """, (route, venue, venue, session, session, closed_since, closed_since))
         return [self._position(db, row) for row in rows]
 
     def open_positions(self, route: str) -> list[Position]:

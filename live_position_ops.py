@@ -20,6 +20,7 @@ from live_account_risk import (
 )
 from live_checked_plan import CheckedPlan, checked_plan
 from live_execution_ledger import (
+    EXECUTION_SYNC_MAX_AGE,
     MAX_OPEN_POSITIONS,
     ExecutionLedger,
     Fill,
@@ -28,7 +29,7 @@ from live_execution_ledger import (
     PositionError,
 )
 from live_fx import FxConverter
-from live_position_report import position_statistics
+from live_position_report import daily_target_report, position_statistics
 from live_session import Session, SessionJournal
 from live_session_pnl import FillHistoryUnavailable
 from live_trade_notices import TradeNotices
@@ -45,7 +46,6 @@ from market_evidence import load_fresh_quotes
 _ACTION = re.compile(r"ps:([rbski]):([a-f0-9]{32})(?::([0-9]{1,24}))?")
 _ZERO = Decimal(0)
 _ONE = Decimal(1)
-_SYNC_MAX_AGE = 90
 
 
 @dataclass(frozen=True)
@@ -250,13 +250,20 @@ class PositionOperations:
                 choices.extend(((f"{venue.upper()} {symbol} · №{order} к {signal[:6]}", f"ps:s:{signal}:{order}"),
                                 (f"№{order} · другая сделка", f"ps:i:{signal}:{order}")))
             return PositionReply(text + ("\nЕсть продажи, требующие привязки." if choices else ""), tuple(choices))
-        if command == "/stats":
+        if command in {"/stats", "/day"}:
+            if len(words) > 2:
+                return PositionReply(f"Формат {command} OKX или {command} Binance.")
+            now = time.time()
             venue = words[1].casefold() if len(words) == 2 else None
             if venue is None:
-                session = self.sessions.reportable(self.route, as_of=time.time())
+                session = self.sessions.reportable(self.route, as_of=now)
                 venue = session.venue if session is not None else None
             if venue is None or venue not in self.markets:
-                return PositionReply("Укажи площадку. Например, /stats OKX.")
+                return PositionReply(f"Укажи площадку. Например, {command} OKX.")
+            if command == "/day":
+                return PositionReply(daily_target_report(
+                    self.ledger, self.route, venue=venue, as_of=now, read_configured=venue in self.readers,
+                ))
             return PositionReply(f"📊 {venue.upper()}\n" + self._statistics(venue=venue))
         if command in {"/buy_id", "/sell_id"}:
             if len(words) != 3:
@@ -394,7 +401,7 @@ class PositionOperations:
             sync = db.execute("""
                 SELECT last_success,matched,total FROM execution_sync WHERE route=? AND venue=? AND account=?
             """, identity).fetchone()
-            if (sync is None or sync["last_success"] is None or now - sync["last_success"] > _SYNC_MAX_AGE
+            if (sync is None or sync["last_success"] is None or now - sync["last_success"] > EXECUTION_SYNC_MAX_AGE
                     or sync["matched"] != sync["total"]):
                 raise PositionError("Сверка открытых позиций неполна. Объём временно недоступен.")
             unmatched = db.execute("""
@@ -430,7 +437,7 @@ class PositionOperations:
         for link in pending:
             if (link.venue, link.account) != (scope.venue, scope.account):
                 continue
-            if (link.observed_at is None or now - link.observed_at > _SYNC_MAX_AGE
+            if (link.observed_at is None or now - link.observed_at > EXECUTION_SYNC_MAX_AGE
                     or link.executed != link.recorded_quantity or link.remaining is None):
                 raise PositionError("Сверка ордеров устарела или неполна. Объём временно недоступен.")
             if link.side != "buy" or not link.remaining:

@@ -266,3 +266,21 @@ class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
             reply = await ops.callback(notice.payload["choices"][1][1], 9)
             assert reply is not None
             self.assertIn("относится к другой сделке", reply.text)
+
+    async def test_day_uses_selected_venue_or_most_recent_session(self):
+        now = time.time()
+        with TemporaryDirectory() as folder:
+            live = LiveJournal(Path(folder) / "live.sqlite3")
+            sessions = SessionJournal(live.connect)
+            start_session(sessions, "Binance", 1, now)
+            markets = {venue: Market(None, venue) for venue in ("okx", "binance")}
+            ops = PositionOperations(ExecutionLedger(live.connect), sessions, "owner", markets, {}, live.setup_current)
+            default = await ops.command("/day")
+            selected = await ops.command("/day OKX")
+            invalid = await ops.command("/day unlisted")
+            assert default is not None and selected is not None and invalid is not None
+            self.assertIn("BINANCE", default.text)
+            self.assertIn("ориентир 5% = 5 USDT", default.text)
+            self.assertIn("OKX", selected.text)
+            self.assertIn("нужен бюджет первой подтверждённой сессии", selected.text)
+            self.assertIn("Укажи площадку", invalid.text)

@@ -5,11 +5,12 @@ from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from live_account_risk import AccountRiskBook
+from live_account_risk import AccountRiskBook, moscow_day_start
 from live_execution_ledger import ExecutionLedger, Fill
 from live_fx import FxLeg, HistoricalRate
-from live_position_report import position_statistics
-from live_session import Session
+from live_position_ops import PositionOperations
+from live_position_report import daily_target_report, position_statistics
+from live_session import Session, SessionJournal
 from news_live import LiveJournal
 
 
@@ -107,6 +108,7 @@ class PositionReportTests(unittest.TestCase):
             db.execute("UPDATE signal_order_links SET reconciled=1 WHERE signal='model'")
         result = self.report()
         self.assertIn("Сопоставимых закрытых карточек 1 · средний сценарий 2.00 R · факт +3.50 R", result)
+        self.assertIn("Из них с чистой прибылью 1/1", result)
         self.assertNotIn("99.00 R", result)
 
     def test_fee_conversion_is_estimate_and_never_mixed_into_exact_drawdown(self):
@@ -130,3 +132,66 @@ class PositionReportTests(unittest.TestCase):
         result = self.report()
         self.assertIn("Медиана от публикации · до котировки 1.0 с (1) · до доставки 3.0 с (1) "
                       "· до покупки 11.0 с (1)", result)
+
+    def prepare_day(self) -> float:
+        day = moscow_day_start(1800000000)
+        sessions = SessionJournal(self.journal.connect)
+        PositionOperations(self.ledger, sessions, "owner", {}, {}, self.journal.setup_current)
+        with closing(self.journal.connect()) as db, db:
+            for venue, offset, budget in (("okx", -50, "500"), ("okx", 1, "100"),
+                                          ("okx", 15, "300"), ("binance", 4, "999")):
+                db.execute("""
+                    INSERT INTO live_sessions(route,phase,budget,venue,started_at,ends_at)
+                    VALUES('owner','ended',?,?,?,?)
+                """, (budget, venue, day + offset, day + offset + 5))
+            db.execute("INSERT INTO execution_sync VALUES('owner','okx','acct',?,?,0,0)",
+                       (day + 30, day + 30))
+        return day
+
+    def test_day_counts_carryover_sales_after_fees_and_keeps_first_budget(self):
+        day = self.prepare_day()
+        self.trade("carry", [(day - 120, "buy", 3, 100), (day - 1, "sell", 1, 120),
+                             (day, "sell", 1, 108), (day + 50, "sell", 1, 500)])
+        loss = Fill("100", "100", "buy", Decimal(1), Decimal(100), Decimal(-1), "USDT", day + 2)
+        sale = Fill("101", "101", "sell", Decimal(1), Decimal(100), Decimal(-1), "USDT", day + 20)
+        self.ledger.bind("owner", "loss", 2, "okx", "BTC/USDT", "acct", "buy", [loss])
+        self.ledger.bind("owner", "loss", 2, "okx", "BTC/USDT", "acct", "sell", [sale])
+        with closing(self.journal.connect()) as db, db:
+            db.execute("UPDATE signal_order_links SET reconciled=1")
+        result = daily_target_report(self.ledger, "owner", venue="okx", as_of=day + 30, read_configured=True)
+        self.assertIn("Бюджет первой сессии 100 USDT", result)
+        self.assertIn("ориентир 5% = 5 USDT", result)
+        self.assertIn("Чистый итог привязанных продаж +6 USDT", result)
+        self.assertIn("+6.00% от бюджета", result)
+        self.assertIn("Ориентир достигнут", result)
+
+    def test_day_marks_missing_fees_stale_sync_and_foreign_quote_as_partial(self):
+        day = self.prepare_day()
+        self.trade("known", [(day - 10, "buy", 1, 100), (day + 4, "sell", 1, 120)])
+        self.trade("fee", [(day - 8, "buy", 1, 100), (day + 5, "sell", 1, 120)], other_fee=True)
+        for fill in (Fill("100", "100", "buy", Decimal(1), Decimal(100), Decimal(0), "", day + 2),
+                     Fill("101", "101", "sell", Decimal(1), Decimal(104), Decimal(0), "", day + 20)):
+            self.ledger.bind("owner", "eur", 2, "okx", "BTC/EUR", "acct", fill.side, [fill])
+        result = daily_target_report(self.ledger, "owner", venue="okx", as_of=day + 150, read_configured=True)
+        self.assertIn("Чистый итог известных продаж +20 USDT", result)
+        self.assertIn("Без оценки комиссий", result)
+        self.assertIn("В других валютах", result)
+        self.assertIn("Сверка исполнений неполная или устарела", result)
+        self.assertNotIn("Ориентир достигнут", result)
+
+    def test_day_without_linked_sales_distinguishes_missing_read_from_zero_result(self):
+        day = self.prepare_day()
+        result = daily_target_report(self.ledger, "owner", venue="okx", as_of=day + 30, read_configured=False)
+        self.assertIn("Привязанных продаж за сегодня пока нет", result)
+        self.assertIn("Подключи Read", result)
+        self.assertNotIn("0.00%", result)
+
+    def test_day_waits_for_reconciliation_after_most_recent_sale(self):
+        day = self.prepare_day()
+        self.trade("new", [(day + 4, "buy", 1, 100), (day + 33, "sell", 1, 110)])
+        with closing(self.journal.connect()) as db, db:
+            db.execute("UPDATE signal_order_links SET reconciled=1")
+        result = daily_target_report(self.ledger, "owner", venue="okx", as_of=day + 34, read_configured=True)
+        self.assertIn("Чистый итог известных продаж +10 USDT", result)
+        self.assertIn("Сверка исполнений неполная или устарела", result)
+        self.assertNotIn("Ориентир достигнут", result)

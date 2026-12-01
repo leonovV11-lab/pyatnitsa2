@@ -6,17 +6,26 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from sqlite3 import Connection, Row
 from statistics import median
 
-from live_execution_ledger import ExecutionLedger, Fill, Position, PositionValuation
-from live_session import Session
+from live_account_risk import moscow_day_start
+from live_execution_ledger import (
+    EXECUTION_SYNC_MAX_AGE,
+    ExecutionLedger,
+    Fill,
+    Position,
+    PositionValuation,
+)
+from live_session import _MOSCOW_TIME, Session, SessionJournal
 from live_session_pnl import RealizedFlow
 from market import DEFAULT_QUOTE_MAX_AGE
 
 _ZERO = Decimal(0)
 _REPORT_GROUPS = 6
+_DAILY_TARGET = Decimal("0.05")
 
 
 def _plain(value: Decimal, *, signed: bool = False) -> str:
@@ -224,6 +233,8 @@ def _currency_lines(group: _Group, venue: str, quote: str, *, session_cutoff: bo
         average_real = sum(realized, _ZERO) / len(realized)
         lines.append(f"Сопоставимых закрытых карточек {len(expected)} · средний сценарий {average_model:.2f} R "
                      f"· факт {average_real:+.2f} R.")
+        winners = sum(value > 0 for value in realized)
+        lines.append(f"Из них с чистой прибылью {winners}/{len(realized)}.")
     return lines
 
 
@@ -277,4 +288,97 @@ def position_statistics(
         lines.extend(_currency_lines(group, exchange, quote, session_cutoff=session_cutoff))
     if len(groups) > _REPORT_GROUPS:
         lines.append(f"Остальных групп площадка/валюта {len(groups) - _REPORT_GROUPS}.")
+    return "\n".join(lines)
+
+
+def _daily_sync_current(
+    db: Connection, route: str, venue: str, account: str, *, as_of: float, latest_sale: float,
+) -> bool:
+    sync = db.execute("""
+        SELECT account,last_success,matched,total FROM execution_sync
+        WHERE route=? AND venue=? AND checked_at<=? ORDER BY checked_at DESC LIMIT 1
+    """, (route, venue, as_of)).fetchone()
+    if (sync is None or sync["account"] != account or sync["last_success"] is None
+            or sync["last_success"] < latest_sale
+            or not 0 <= as_of - sync["last_success"] <= EXECUTION_SYNC_MAX_AGE or sync["matched"] != sync["total"]):
+        return False
+    unresolved = db.execute("""
+        SELECT 1 FROM unlinked_sales sale WHERE route=? AND venue=? AND account=? AND state='pending'
+        AND NOT EXISTS (
+            SELECT 1 FROM signal_order_links link WHERE link.venue=sale.venue AND link.account=sale.account
+            AND link.symbol=sale.symbol AND link.order_id=sale.order_id
+        ) LIMIT 1
+    """, (route, venue, account)).fetchone()
+    return unresolved is None
+
+
+def daily_target_report(
+    ledger: ExecutionLedger, route: str, *, venue: str, as_of: float, read_configured: bool,
+) -> str:
+    """Compare confirmed, linked sales against 5% of the first venue session's budget."""
+    day = moscow_day_start(as_of)
+    date = datetime.fromtimestamp(day, _MOSCOW_TIME).strftime("%d.%m.%Y")
+    lines = [f"📊 {venue.upper()} · {date} МСК"]
+    accounts: set[str] = set()
+    exact: list[RealizedFlow] = []
+    estimated: list[RealizedFlow] = []
+    missing = other_quotes = sold = 0
+    latest_sale = day
+    with closing(ledger.connect()) as db, db:
+        db.execute("BEGIN")
+        budget = SessionJournal.first_budget(db, route, venue, start=day, end=as_of)
+        goal = budget * _DAILY_TARGET if budget else None
+        for position in ledger.positions(route, venue=venue, closed_since=day, db=db):
+            fills = [Fill.from_record(row) for row in ledger.records(route, position.signal, db=db)]
+            fills = [fill for fill in fills if fill.stamp <= as_of]
+            sales = [fill.stamp for fill in fills if fill.side == "sell" and fill.stamp >= day]
+            if not sales:
+                continue
+            count = len(sales)
+            latest_sale = max(latest_sale, max(sales))
+            sold += count
+            accounts.add(position.account)
+            base, quote = position.symbol.split("/")
+            if quote != "USDT":
+                other_quotes += count
+                continue
+            value = ledger.valuation(route, position, db=db, end=as_of)
+            if value.realized is None:
+                missing += count
+                continue
+            bucket = estimated if _foreign_fee(fills, base, quote) else exact
+            bucket.extend(flow for flow in value.flows if day <= flow.stamp <= as_of)
+        current = len(accounts) == 1 and _daily_sync_current(
+            db, route, venue, next(iter(accounts)), as_of=as_of, latest_sale=latest_sale,
+        )
+
+    if goal is not None and budget is not None:
+        lines.append(f"Бюджет первой сессии {_plain(budget)} USDT · ориентир 5% = {_plain(goal)} USDT.")
+    else:
+        lines.append("Для ориентира нужен бюджет первой подтверждённой сессии за сегодня.")
+    if not read_configured:
+        lines.append("Подключи Read выбранной биржи для проверки исполнений.")
+    if not sold:
+        return "\n".join((*lines, "Привязанных продаж за сегодня пока нет."))
+    if len(accounts) != 1:
+        return "\n".join((*lines, "Продажи относятся к разным аккаунтам. Нужен отдельный итог по каждому."))
+    complete = current and read_configured and not (missing or estimated or other_quotes) and len(exact) == sold
+    if exact:
+        net = sum((flow.amount for flow in exact), _ZERO)
+        label = "привязанных" if complete else "известных"
+        lines.append(f"Чистый итог {label} продаж {_plain(net, signed=True)} USDT · {len(exact)} из {sold} исп.")
+        if complete and goal is not None and budget is not None:
+            lines.append(f"{net / budget * 100:+.2f}% от бюджета первой сессии.")
+            lines.append("Ориентир достигнут по привязанным продажам." if net >= goal
+                         else f"До ориентира {_plain(goal - net)} USDT чистого результата.")
+    if estimated:
+        lines.append(f"Продажи с оценкой комиссии ≈{_plain(sum((f.amount for f in estimated), _ZERO), signed=True)} USDT.")
+    if missing:
+        lines.append(f"Без оценки комиссий или себестоимости {missing} исп.")
+    if other_quotes:
+        lines.append(f"В других валютах котировки {other_quotes} исп.")
+    if not current:
+        lines.append("Сверка исполнений неполная или устарела.")
+    if not complete:
+        lines.append("Для вывода о достижении ориентира нужны полные данные.")
     return "\n".join(lines)
