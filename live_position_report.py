@@ -13,11 +13,11 @@ from statistics import median
 
 from live_account_risk import moscow_day_start
 from live_execution_ledger import (
-    EXECUTION_SYNC_MAX_AGE,
     ExecutionLedger,
     Fill,
     Position,
     PositionValuation,
+    execution_sync_is_fresh,
 )
 from live_session import _MOSCOW_TIME, Session, SessionJournal
 from live_session_pnl import RealizedFlow
@@ -298,9 +298,9 @@ def _daily_sync_current(
         SELECT account,last_success,matched,total FROM execution_sync
         WHERE route=? AND venue=? AND checked_at<=? ORDER BY checked_at DESC LIMIT 1
     """, (route, venue, as_of)).fetchone()
-    if (sync is None or sync["account"] != account or sync["last_success"] is None
+    if (sync is None or sync["account"] != account or not execution_sync_is_fresh(sync["last_success"], as_of=as_of)
             or sync["last_success"] < latest_sale
-            or not 0 <= as_of - sync["last_success"] <= EXECUTION_SYNC_MAX_AGE or sync["matched"] != sync["total"]):
+            or sync["matched"] != sync["total"]):
         return False
     unresolved = db.execute("""
         SELECT 1 FROM unlinked_sales sale WHERE route=? AND venue=? AND account=? AND state='pending'

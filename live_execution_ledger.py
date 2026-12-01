@@ -23,6 +23,10 @@ _IDENTITY = re.compile(r"[0-9]{1,24}")
 _STABLE_ACCOUNT = re.compile(r"uid:[a-f0-9]{64}")
 
 
+def execution_sync_is_fresh(observed_at: float | None, *, as_of: float) -> bool:
+    return observed_at is not None and 0 <= as_of - observed_at <= EXECUTION_SYNC_MAX_AGE
+
+
 class PositionError(ValueError):
     pass
 

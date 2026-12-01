@@ -20,13 +20,13 @@ from live_account_risk import (
 )
 from live_checked_plan import CheckedPlan, checked_plan
 from live_execution_ledger import (
-    EXECUTION_SYNC_MAX_AGE,
     MAX_OPEN_POSITIONS,
     ExecutionLedger,
     Fill,
     OrderLink,
     Position,
     PositionError,
+    execution_sync_is_fresh,
 )
 from live_fx import FxConverter
 from live_position_report import daily_target_report, position_statistics
@@ -401,7 +401,7 @@ class PositionOperations:
             sync = db.execute("""
                 SELECT last_success,matched,total FROM execution_sync WHERE route=? AND venue=? AND account=?
             """, identity).fetchone()
-            if (sync is None or sync["last_success"] is None or now - sync["last_success"] > EXECUTION_SYNC_MAX_AGE
+            if (sync is None or not execution_sync_is_fresh(sync["last_success"], as_of=now)
                     or sync["matched"] != sync["total"]):
                 raise PositionError("Сверка открытых позиций неполна. Объём временно недоступен.")
             unmatched = db.execute("""
@@ -437,7 +437,7 @@ class PositionOperations:
         for link in pending:
             if (link.venue, link.account) != (scope.venue, scope.account):
                 continue
-            if (link.observed_at is None or now - link.observed_at > EXECUTION_SYNC_MAX_AGE
+            if (not execution_sync_is_fresh(link.observed_at, as_of=now)
                     or link.executed != link.recorded_quantity or link.remaining is None):
                 raise PositionError("Сверка ордеров устарела или неполна. Объём временно недоступен.")
             if link.side != "buy" or not link.remaining:

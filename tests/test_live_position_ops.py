@@ -225,6 +225,20 @@ class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
             with closing(ledger.connect()) as db, db:
                 db.execute("INSERT INTO execution_sync VALUES(?,?,?,?,?,?,?)",
                            ("owner", "okx", scope.account, now, now, 2, 2))
+            future = now + 3600
+            for sync_stamp, order_stamp, reason in (
+                (future, now, "Сверка открытых позиций неполна"),
+                (now, future, "Сверка ордеров устарела или неполна"),
+                (now, float("inf"), "Сверка ордеров устарела или неполна"),
+            ):
+                with self.subTest(sync_stamp=sync_stamp, order_stamp=order_stamp):
+                    with closing(ledger.connect()) as db, db:
+                        db.execute("UPDATE execution_sync SET last_success=?", (sync_stamp,))
+                        db.execute("UPDATE signal_order_links SET order_observed_at=?", (order_stamp,))
+                    with self.assertRaisesRegex(PositionError, reason):
+                        ops._reserve(second, *args)
+            with closing(ledger.connect()) as db, db:
+                db.execute("UPDATE signal_order_links SET order_observed_at=?", (now,))
             with self.assertRaises(MarketError):
                 ops._reserve(second, *args)
             link, = ledger.linked_orders("owner", "first")
