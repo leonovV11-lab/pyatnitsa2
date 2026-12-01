@@ -1,0 +1,280 @@
+"""Report actual trade outcomes and durable signal-delivery evidence."""
+
+import json
+import math
+from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
+from contextlib import closing
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from sqlite3 import Connection, Row
+from statistics import median
+
+from live_execution_ledger import ExecutionLedger, Fill, Position, PositionValuation
+from live_session import Session
+from live_session_pnl import RealizedFlow
+from market import DEFAULT_QUOTE_MAX_AGE
+
+_ZERO = Decimal(0)
+_REPORT_GROUPS = 6
+
+
+def _plain(value: Decimal, *, signed: bool = False) -> str:
+    text = f"{value:+.8g}" if signed else f"{value:.8g}"
+    return text.rstrip("0").rstrip(".") if "." in text and "e" not in text else text
+
+
+@dataclass
+class _Period:
+    exact: list[RealizedFlow] = field(default_factory=list)
+    estimated: list[RealizedFlow] = field(default_factory=list)
+    covered: int = 0
+    missing: int = 0
+
+    def add(self, value: PositionValuation, *, estimate: bool, later_than: float | None = None) -> None:
+        if value.realized is None:
+            self.missing += 1
+            return
+        self.covered += 1
+        (self.estimated if estimate else self.exact).extend(
+            flow for flow in value.flows if later_than is None or flow.stamp > later_than
+        )
+
+
+@dataclass
+class _Group:
+    period: _Period = field(default_factory=_Period)
+    after: _Period = field(default_factory=_Period)
+    missing_fees: int = 0
+    open_positions: int = 0
+    marks: list[Decimal] = field(default_factory=list)
+    comparable: list[tuple[Decimal, Decimal]] = field(default_factory=list)
+
+
+def _foreign_fee(fills: Sequence[Fill], base: str, quote: str) -> bool:
+    return any(fill.fee and fill.fee_currency not in (base, quote) for fill in fills)
+
+
+def _known_drawdown(flows: Sequence[RealizedFlow]) -> Decimal:
+    # Concurrent fills on different instruments have no common within-timestamp sequence.
+    by_stamp: dict[float, Decimal] = defaultdict(Decimal)
+    for flow in flows:
+        by_stamp[flow.stamp] += flow.amount
+    balance = peak = drawdown = _ZERO
+    for stamp in sorted(by_stamp):
+        balance += by_stamp[stamp]
+        peak = max(peak, balance)
+        drawdown = max(drawdown, peak - balance)
+    return drawdown
+
+
+def _cards(db: Connection, route: str, venue: str | None, session_id: int | None, as_of: float) -> list[Row]:
+    return list(db.execute("""
+        SELECT s.id,s.venue,s.issued_at,s.expires_at,s.status,d.state,d.sent_at,k.stamp AS skip_at,
+               json_extract(s.payload,'$.published_at') AS published_at,
+               json_extract(s.payload,'$.plan.quote_observed_at') AS quote_at
+        FROM live_setups s JOIN telegram_deliveries d ON d.signal_id=s.id
+        LEFT JOIN signal_owner_skips k ON k.signal=s.id AND k.route=d.route AND k.stamp<=?
+        WHERE d.route=? AND s.issued_at<=? AND json_extract(s.payload,'$.session_id') IS NOT NULL
+        AND (? IS NULL OR s.venue=?) AND (? IS NULL OR json_extract(s.payload,'$.session_id')=?)
+        ORDER BY s.issued_at,s.id
+    """, (as_of, route, as_of, venue, venue, session_id, session_id)))
+
+
+def _delivery(cards: Sequence[Row], first_buys: Mapping[str, float], as_of: float) -> list[str]:
+    counts: Counter[str] = Counter()
+    send_delays, entry_delays = [], []
+    news_quote, news_sent, news_buy = [], [], []
+    for card in cards:
+        published, quote_at = card["published_at"], card["quote_at"]
+        valid_publication = isinstance(published, (float, int)) and 0 < published <= card["issued_at"]
+        if published is not None and valid_publication and isinstance(quote_at, (float, int)) and (
+            published <= quote_at <= card["issued_at"]
+        ):
+            news_quote.append(quote_at - published)
+        sent = card["sent_at"]
+        if card["state"] != "sent" or (sent is not None and sent > as_of):
+            state = card["state"]
+            bucket = {"rejected": "undelivered", "skipped": "undelivered", "unconfirmed": "unknown"}.get(
+                state, "queued",
+            )
+            counts[bucket] += 1
+            continue
+        counts["sent"] += 1
+        trusted_time = sent is not None and card["issued_at"] <= sent <= as_of
+        if sent is not None and trusted_time:
+            send_delays.append(sent - card["issued_at"])
+            if published is not None and valid_publication:
+                news_sent.append(sent - published)
+        first = first_buys.get(card["id"])
+        if first is not None:
+            counts["bound"] += 1
+            if first >= card["expires_at"]:
+                counts["late"] += 1
+            if sent is not None and trusted_time and first >= sent:
+                entry_delays.append(first - sent)
+                if published is not None and valid_publication:
+                    news_buy.append(first - published)
+        elif card["skip_at"] is not None:
+            counts["owner_skip"] += 1
+        elif card["status"] == "cancelled":
+            counts["cancelled"] += 1
+        elif card["expires_at"] <= as_of:
+            counts["expired"] += 1
+        else:
+            counts["valid"] += 1
+    lines = [
+        f"Карточек {len(cards)} · доставлено {counts['sent']} · привязано {counts['bound']}.",
+        (
+            f"Пропущено владельцем {counts['owner_skip']} · истекло без связи {counts['expired']} "
+            f"· отменено {counts['cancelled']} · ещё действуют {counts['valid']}."
+        ),
+        (
+            f"Не доставлено {counts['undelivered']} · доставка не подтверждена {counts['unknown']} "
+            f"· в очереди {counts['queued']}."
+        ),
+    ]
+    if counts["late"]:
+        lines.append(f"Покупок после срока карточки {counts['late']}.")
+    if send_delays:
+        lines.append(f"Медиана от выпуска до доставки {median(send_delays):.1f} с ({len(send_delays)} карт.).")
+    if entry_delays:
+        lines.append(f"Медиана от доставки до первой покупки {median(entry_delays):.1f} с ({len(entry_delays)} вх.).")
+    publication_delays = [
+        f"{name} {median(samples):.1f} с ({len(samples)})"
+        for name, samples in (("до котировки", news_quote), ("до доставки", news_sent), ("до покупки", news_buy))
+        if samples
+    ]
+    if publication_delays:
+        lines.append("Медиана от публикации · " + " · ".join(publication_delays) + ".")
+    return lines
+
+
+def _paired_outcome(
+    db: Connection, ledger: ExecutionLedger, route: str, position: Position, card: Row,
+    fills: Sequence[Fill], value: PositionValuation, cutoff: float,
+) -> tuple[Decimal, Decimal] | None:
+    realized = value.realized
+    if (position.closed_at is None or position.closed_at > cutoff or realized is None or card["state"] != "sent"
+            or card["status"] == "cancelled"
+            or _foreign_fee(fills, position.symbol.split("/")[0], value.currency)):
+        return None
+    buys = [fill for fill in fills if fill.side == "buy"]
+    if not buys or max(fill.stamp for fill in buys) >= card["expires_at"]:
+        return None
+    first = min(fill.stamp for fill in buys)
+    if card["sent_at"] is None or first < card["sent_at"] or first < card["issued_at"]:
+        return None
+    linked = ledger.linked_orders(route, position.signal, db=db)
+    if not linked or any(not link.reconciled for link in linked):
+        return None
+    row = db.execute("""
+        SELECT payload FROM signal_checked_plans WHERE route=? AND signal=? AND shown_at IS NOT NULL AND shown_at<=?
+        ORDER BY shown_at DESC,created_at DESC,version DESC LIMIT 1
+    """, (route, position.signal, first)).fetchone()
+    if row is None:
+        return None
+    try:
+        payload = json.loads(row["payload"])
+        price, quantity, risk, modeled = (Decimal(payload[field]) for field in
+                                         ("price", "quantity", "stressed_loss", "stressed_ratio"))
+    except (InvalidOperation, KeyError, TypeError, ValueError):
+        return None
+    if not all(value.is_finite() and value > 0 for value in (price, quantity, risk, modeled)):
+        return None
+    if sum((fill.quantity for fill in buys), _ZERO) != quantity or any(fill.price > price for fill in buys):
+        return None
+    return modeled, realized / risk
+
+
+def _period_lines(period: _Period, label: str, quote: str) -> list[str]:
+    lines = []
+    if period.exact:
+        pnl = sum((flow.amount for flow in period.exact), _ZERO)
+        lines.append(f"{label} · реализовано {_plain(pnl, signed=True)} {quote}.")
+    if period.estimated:
+        pnl = sum((flow.amount for flow in period.estimated), _ZERO)
+        lines.append(f"{label} · сделки с оценкой комиссий ≈{_plain(pnl, signed=True)} {quote}.")
+    if period.covered and not (period.exact or period.estimated):
+        lines.append(f"{label} · по позициям с оценкой продаж пока нет.")
+    if period.missing:
+        lines.append(f"{label} · полная оценка {period.covered}/{period.covered + period.missing} поз.")
+    return lines
+
+
+def _currency_lines(group: _Group, venue: str, quote: str, *, session_cutoff: bool) -> list[str]:
+    label = "До конца сессии" if session_cutoff else "За отчётный период"
+    lines = [f"{venue.upper()} · {quote}", *_period_lines(group.period, label, quote)]
+    if session_cutoff and (group.after.exact or group.after.estimated or group.after.missing):
+        lines.extend(_period_lines(group.after, "После срока сессии", quote))
+    if group.period.exact:
+        estimate = _plain(_known_drawdown(group.period.exact))
+        lines.append(f"Просадка по подтверждённым продажам {estimate} {quote} (учтены потоки с точными комиссиями).")
+    if group.missing_fees:
+        lines.append(f"Без оценки комиссий {group.missing_fees} исп.")
+    if group.marks:
+        pnl = sum(group.marks, _ZERO)
+        lines.append(f"Оценка открытого PnL {_plain(pnl, signed=True)} {quote} · "
+                     f"{len(group.marks)}/{group.open_positions}.")
+    elif group.open_positions:
+        lines.append(f"Свежие оценки открытых позиций 0/{group.open_positions}.")
+    if group.comparable:
+        expected, realized = zip(*group.comparable, strict=True)
+        average_model = sum(expected, _ZERO) / len(expected)
+        average_real = sum(realized, _ZERO) / len(realized)
+        lines.append(f"Сопоставимых закрытых карточек {len(expected)} · средний сценарий {average_model:.2f} R "
+                     f"· факт {average_real:+.2f} R.")
+    return lines
+
+
+def position_statistics(
+    ledger: ExecutionLedger, route: str, *, venue: str | None, session: Session | None, as_of: float,
+    marks: Mapping[str, tuple[float, Decimal]],
+) -> str:
+    """Summarize one consistent local snapshot with provenance labels and a hard time cutoff."""
+    session_id = session.id if session is not None else None
+    session_cutoff = session is not None and session.ends_at is not None and session.ends_at <= as_of
+    cutoff = min(as_of, session.ends_at) if session is not None and session.ends_at is not None else as_of
+    groups: dict[tuple[str, str], _Group] = defaultdict(_Group)
+    first_buys: dict[str, float] = {}
+    with closing(ledger.connect()) as db, db:
+        db.execute("BEGIN")
+        cards = _cards(db, route, venue, session_id, as_of)
+        by_signal = {card["id"]: card for card in cards}
+        for position in ledger.positions(route, venue=venue, session=session_id, db=db):
+            card = by_signal.get(position.signal)
+            if card is None:
+                continue
+            fills = [Fill.from_record(row) for row in ledger.records(route, position.signal, db=db)]
+            fills = [fill for fill in fills if fill.stamp <= as_of]
+            if not (buys := [fill.stamp for fill in fills if fill.side == "buy"]):
+                continue
+            first_buys[position.signal] = min(buys)
+            asset, quote = position.symbol.split("/")
+            group = groups[position.venue, quote]
+            current = ledger.valuation(route, position, db=db, end=as_of)
+            group.missing_fees += len(current.missing_fees)
+            period_fills = [fill for fill in fills if fill.stamp <= cutoff]
+            value = ledger.valuation(route, position, db=db, end=cutoff) if session_cutoff else current
+            if period_fills:
+                group.period.add(value, estimate=_foreign_fee(period_fills, asset, quote))
+            if session_cutoff and any(fill.side == "sell" and fill.stamp > cutoff for fill in fills):
+                group.after.add(current, estimate=_foreign_fee(fills, asset, quote), later_than=cutoff)
+            if pair := _paired_outcome(db, ledger, route, position, card, period_fills, value, cutoff):
+                group.comparable.append(pair)
+            size = sum(((fill.quantity if fill.side == "buy" else -fill.quantity)
+                        + (fill.fee if fill.fee_currency == asset else _ZERO) for fill in fills), _ZERO)
+            if size > 0:
+                group.open_positions += 1
+                if (mark := marks.get(position.signal)) is not None:
+                    stamp, amount = mark
+                    if (current.open_cost is not None and math.isfinite(stamp) and amount.is_finite()
+                            and max(fill.stamp for fill in fills) <= stamp <= as_of
+                            and as_of - stamp <= DEFAULT_QUOTE_MAX_AGE):
+                        group.marks.append(amount)
+    lines = _delivery(cards, first_buys, as_of)
+    for (exchange, quote), group in sorted(groups.items())[:_REPORT_GROUPS]:
+        lines.extend(_currency_lines(group, exchange, quote, session_cutoff=session_cutoff))
+    if len(groups) > _REPORT_GROUPS:
+        lines.append(f"Остальных групп площадка/валюта {len(groups) - _REPORT_GROUPS}.")
+    return "\n".join(lines)

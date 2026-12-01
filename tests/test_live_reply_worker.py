@@ -1,5 +1,8 @@
 import asyncio
 import unittest
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 
@@ -7,7 +10,11 @@ from telegram import Bot, Update
 from telegram.constants import ChatType
 from telegram.error import Conflict, RetryAfter, TimedOut
 
-from live_reply_worker import check_reply_transport, run_replies
+from live_reply_worker import check_reply_transport, run_replies, run_trade_notices
+from live_session import SessionJournal
+from live_session_assistant import SessionAssistant
+from live_trade_notices import TradeNotices
+from news_live import LiveJournal
 
 CHAT_ID = 1234567
 MESSAGE_ID = 35
@@ -103,6 +110,27 @@ class LiveReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await check_reply_transport(self.bot), "telegram_unavailable")
         self.bot.delete_webhook.assert_not_awaited()
         self.bot.get_updates.assert_not_awaited()
+
+    async def test_expired_session_report_records_telegram_ack_after_restart(self):
+        with TemporaryDirectory() as folder:
+            live = LiveJournal(Path(folder) / "live.sqlite3")
+            journal = SessionJournal(live.connect)
+            journal.handle(ROUTE, 1, "/start", as_of=1)
+            journal.handle(ROUTE, 2, "OKX, 100 USDT, 1м", as_of=2)
+            journal.handle(ROUTE, 3, "Нет активов", as_of=3)
+            journal.handle(ROUTE, 4, "Начать", as_of=4)
+            assistant = SessionAssistant(journal, ROUTE, None, live.telegram.count_session_sent)
+            self.bot.send_message.return_value = SimpleNamespace(chat=chat(), message_id=42)
+            with (
+                patch("live_reply_worker.asyncio.sleep", new=AsyncMock(side_effect=asyncio.CancelledError)),
+                patch("live_reply_worker.emit"),
+                self.assertRaises(asyncio.CancelledError),
+            ):
+                await run_trade_notices(self.bot, CHAT_ID, assistant, TradeNotices(live.connect))
+            self.assertIn("Сессия завершена", self.bot.send_message.await_args.kwargs["text"])
+            with closing(live.connect()) as db:
+                self.assertEqual(db.execute("SELECT phase FROM live_sessions").fetchone()[0], "ended")
+            self.assertEqual(TradeNotices(live.connect).health(ROUTE), {"sent": 1})
 
     async def test_technical_mode_answers_private_commands_without_processing_trade_replies(self):
         self.bot.get_webhook_info.return_value = SimpleNamespace(url="")

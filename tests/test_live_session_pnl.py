@@ -10,6 +10,7 @@ from live_session_pnl import (
     QuotePnl,
     calculate_pnl,
     read_okx_fills,
+    realized_flows,
 )
 
 
@@ -55,6 +56,24 @@ class SessionPnlTests(unittest.IsolatedAsyncioTestCase):
         result = calculate_pnl(fills, start=10, end=20)
         self.assertEqual(result.realized, 0)
         self.assertEqual(result.other_quotes, (QuotePnl("EUR", Decimal("1.8"), Decimal(0), 1),))
+
+    def test_realized_flows_use_each_partial_exit_time_and_fee_conversion_as_of_that_fill(self):
+        buy = fill(1, 8, "buy", "2", "100", "-0.02", "BNB")
+        first = fill(2, 11, "sell", "1", "90", "-0.01", "BNB")
+        second = fill(3, 13, "sell", "1", "120", "-0.02", "BNB")
+        rates = {
+            ("BNB", "USDT", 8): Decimal(100),
+            ("BNB", "USDT", 11): Decimal(110),
+            ("BNB", "USDT", 13): Decimal(120),
+        }
+        flows = realized_flows([second, first, buy, first], start=10, end=13, fee_rates=rates)
+        self.assertEqual(
+            [(flow.stamp, flow.currency, flow.symbol, flow.fill_id, flow.amount) for flow in flows],
+            [(11, "USDT", "BTC/USDT", "2", Decimal("-12.1")), (13, "USDT", "BTC/USDT", "3", Decimal("16.6"))],
+        )
+        self.assertEqual(realized_flows([first, buy, second], end=11, fee_rates=rates), flows[:1])
+        with self.assertRaises(FillHistoryUnavailable):
+            realized_flows([first, buy, second], end=12, fee_rates={("BNB", "USDT", 8): Decimal(100)})
 
     async def test_okx_reads_multiple_pages_and_uses_bill_id_cursor(self):
         first = [fill(bill, 11, "buy", "1", "10", "0") for bill in range(101, 1, -1)]

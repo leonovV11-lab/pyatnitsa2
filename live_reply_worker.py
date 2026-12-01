@@ -3,7 +3,7 @@
 import asyncio
 import time
 from datetime import timedelta
-from sqlite3 import OperationalError
+from sqlite3 import Connection, OperationalError
 from typing import Protocol
 
 from telegram import (
@@ -26,8 +26,16 @@ from telegram.error import (
 )
 
 from live_position_ops import PositionOperations
+from live_session import Session
 from live_session_assistant import SessionAssistant
-from live_telegram import TIMEOUTS, parse_chat_id, parse_reply_callback, reply_markup
+from live_telegram import (
+    TIMEOUTS,
+    _message_result,
+    parse_chat_id,
+    parse_reply_callback,
+    reply_markup,
+)
+from live_trade_notices import TradeNotices
 from news_journal import emit
 
 _POLL_TIMEOUT = 20
@@ -167,25 +175,65 @@ async def _skip_pending(bot: Bot, chat_id: int, route: str, slots: ReplySlots, w
     await _send_owner_text(bot, chat_id, text)
 
 
-async def run_session_notices(bot: Bot, chat_id: int, assistant: SessionAssistant) -> None:
+def _choices_keyboard(choices: tuple[tuple[str, str], ...]) -> InlineKeyboardMarkup | None:
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=data)]
+                                 for label, data in choices]) if choices else None
+
+
+async def _send_confirmed(bot: Bot, chat_id: int, text: str, *, keyboard=None,
+                          reply_to: int | None = None) -> tuple[str, int]:
+    try:
+        message = await bot.send_message(
+            chat_id=chat_id, text=text, allow_paid_broadcast=False, reply_markup=keyboard,
+            reply_parameters=ReplyParameters(reply_to, allow_sending_without_reply=True) if reply_to else None,
+            **TIMEOUTS,
+        )
+    except RetryAfter as error:
+        return "rate_limited", int(_retry_seconds(error)) + 1
+    except (BadRequest, Forbidden, InvalidToken):
+        return "rejected", 1
+    except (OSError, TelegramError):
+        return "unconfirmed", 1
+    return _message_result(message, chat_id).status, 1
+
+
+async def run_trade_notices(bot: Bot, chat_id: int, assistant: SessionAssistant, notices: TradeNotices) -> None:
+    route = assistant.route
+
+    def enqueue(db: Connection, session: Session) -> None:
+        notices.enqueue(route, f"session:{session.id}:end", {"session_id": session.id},
+                        as_of=time.time(), db=db)
+
     while True:
         try:
-            if reply := await assistant.finished(as_of=time.time()):
-                await _send_owner_text(bot, chat_id, reply.text, keyboard=reply.keyboard)
+            assistant.journal.claim_finished(route, as_of=time.time(), enqueue=enqueue)
+            notice = notices.claim(route, as_of=time.time())
+            if notice is not None:
+                payload = notice.payload
+                try:
+                    async with asyncio.timeout(15):
+                        if session_id := payload.get("session_id"):
+                            now = time.time()
+                            session = assistant.journal.reportable(route, as_of=now, session_id=session_id)
+                            text = await assistant.report(session, as_of=now)
+                            keyboard = assistant._keyboard(assistant.journal.get(route, as_of=now))
+                        else:
+                            text = payload["text"]
+                            keyboard = _choices_keyboard(tuple(payload.get("choices", ())))
+                except TimeoutError:
+                    notices.complete(route, notice, "rate_limited", as_of=time.time(), delay=10)
+                else:
+                    if not notices.mark_sending(route, notice, as_of=time.time()):
+                        continue
+                    state, delay = await _send_confirmed(
+                        bot, chat_id, text[:4000], keyboard=keyboard, reply_to=payload.get("reply_to"),
+                    )
+                    notices.complete(route, notice, state, as_of=time.time(), delay=delay)
+                    _log(f"trade_notice_{state}")
+                continue
         except OperationalError:
             _log("telegram_reply_storage_unavailable")
-        await asyncio.sleep(5)
-
-async def run_position_notices(bot: Bot, chat_id: int, positions: PositionOperations) -> None:
-    async def notify(text, message_id):
-        return await _send_owner_text(bot, chat_id, text, reply_to=message_id)
-
-    while True:
-        try:
-            await positions.watch(notify)
-        except OperationalError:
-            _log("telegram_reply_storage_unavailable")
-            await asyncio.sleep(5)
+        await asyncio.sleep(3)
 
 
 async def run_replies(
@@ -243,10 +291,14 @@ async def run_replies(
                         await _answer(bot, query.id, "Сверяю данные.")
                         action = await positions.callback(query.data, query.message.message_id)
                         if action:
-                            keyboard = InlineKeyboardMarkup([
-                                [InlineKeyboardButton(label, callback_data=data)] for label, data in action.choices
-                            ]) if action.choices else None
-                            await _send_owner_text(bot, chat_id, action.text, keyboard=keyboard, reply_to=action.reply_to)
+                            keyboard = _choices_keyboard(action.choices)
+                            state, _ = await _send_confirmed(
+                                bot, chat_id, action.text, keyboard=keyboard, reply_to=action.reply_to,
+                            )
+                            if state == "sent":
+                                positions.confirm_shown(action, as_of=time.time())
+                            else:
+                                _log(f"position_reply_{state}")
                 elif (
                     (message := update.message) is not None
                     and _private_owner(message.chat, message.from_user, chat_id)
@@ -259,7 +311,8 @@ async def run_replies(
                             if action is None else None
                         )
                         if action is not None:
-                            await _send_owner_text(bot, chat_id, action.text, reply_to=action.reply_to)
+                            await _send_owner_text(bot, chat_id, action.text, reply_to=action.reply_to,
+                                                   keyboard=_choices_keyboard(action.choices))
                         if reply is not None:
                             if reply.wake:
                                 wake.set()

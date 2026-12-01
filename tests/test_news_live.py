@@ -489,6 +489,47 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await monitor.scan_symbols(), ("ETH/USDT", "OTHER/USDT"))
                 self.assertEqual(await monitor.scan_symbols(), ())
 
+    async def test_scan_prioritizes_verified_related_pairs_and_reports_catalog_and_reaction_coverage(self):
+        now = time.time()
+        events = [
+            {"id": "fed", "revision": "v1", "title": "FOMC statement", "source": "fed",
+             "url": "https://www.federalreserve.gov/newsevents/pressreleases/example.htm",
+             "published_at": now - 360, "known_at": now - 350},
+            {"id": "un", "revision": "v1", "title": "UN ceasefire statement mentions Bitcoin", "source": "unpress",
+             "url": "https://press.un.org/en/2026/sc16518.doc.htm",
+             "published_at": now - 350, "known_at": now - 350},
+        ]
+        related = ("ETH/USDC", "BTC/EUR")
+        catalog = ("BTC/USDT", "ETH/USDT", *(f"A{number}/USDT" for number in range(70)), *related)
+        with TemporaryDirectory() as root:
+            journal = LiveJournal(Path(root) / "live.sqlite3")
+            options = SimpleNamespace(venue="okx", symbols=["BTC/USDT"], history_file=None, team=False, budget=None)
+            monitor = LiveMonitor(None, None, journal, options, all_pairs=True)
+            available = {("fed", "v1")}
+            transport = {"fed": {"transport": "primary_rss", "verification_age_seconds": 1}}
+            with (
+                patch.object(monitor, "refresh_sources", new=AsyncMock(return_value=([], {"fed": "ok"}, available))),
+                patch("news_live.fetch_discovery_news", new=AsyncMock(return_value=([], {}))),
+                patch("news_live.source_transport_status", return_value=transport, create=True),
+                patch.object(journal, "current_news", return_value=events),
+                patch.object(monitor.market, "spot_symbols", new=AsyncMock(return_value=catalog)),
+                patch.object(monitor.market, "universe", new=AsyncMock(return_value=[])),
+                patch("news_live.observe_reaction", new=AsyncMock(return_value=(None, "benchmark_unavailable"))) as observe,
+                patch("news_live.emit") as output,
+            ):
+                await monitor.scan_once()
+            checked = tuple(call.args[1] for call in observe.await_args_list)
+            self.assertEqual(checked[:4], ("BTC/USDT", "ETH/USDT", *related))
+            scan = next(call.args[0] for call in output.call_args_list if call.args[0]["type"] == "scan")
+            self.assertEqual(scan["source_transports"], transport)
+            self.assertEqual(scan["catalog_coverage"]["checked"], 64)
+            self.assertEqual(scan["catalog_coverage"]["available"], len(catalog))
+            self.assertEqual(scan["catalog_coverage"]["verified_events"], 1)
+            coverage = next(call.args[0] for call in output.call_args_list
+                            if call.args[0]["type"] == "scan_market_coverage")
+            self.assertEqual(coverage["checked"], 64)
+            self.assertEqual(coverage["unavailable"], {"benchmark_unavailable": 64})
+
     async def test_closed_candle_cache_reloads_at_boundary_and_retries_stale_and_failed_frames(self):
         close = 1_800_000_000
 
@@ -628,7 +669,8 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_history_does_not_call_agents(self):
         steps, output, _ = await self.verify_flow(history_supported=False)
         self.assertEqual(steps, ["source", "chart", "math"])
-        self.assertEqual(output[-1]["type"], "watch")
+        self.assertEqual([row["type"] for row in output if row["type"] not in {"scan", "scan_market_coverage"}],
+                         ["market_reaction", "watch"])
 
     async def test_reviewed_signal_is_delivered_to_telegram(self):
         _, _, report = await self.verify_flow(telegram=True)

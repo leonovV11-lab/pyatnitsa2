@@ -343,6 +343,7 @@ def _setup_buttons(signal: dict, caption: str) -> InlineKeyboardMarkup | None:
             [InlineKeyboardButton("Проверить вход сейчас", callback_data=f"ps:r:{identity}")],
             [InlineKeyboardButton("Привязать покупку", callback_data=f"ps:b:{identity}"),
              InlineKeyboardButton("Привязать продажу", callback_data=f"ps:s:{identity}")],
+            [InlineKeyboardButton("Пропустить", callback_data=f"ps:k:{identity}")],
         ])
     return InlineKeyboardMarkup(rows) if rows else None
 

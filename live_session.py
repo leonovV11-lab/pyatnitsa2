@@ -255,9 +255,17 @@ class SessionJournal:
         with closing(self.connect()) as db:
             return _latest(db, route, as_of)
 
-    def active(self, route: str, *, as_of: float) -> Session | None:
-        session = self.get(route, as_of=as_of)
+    def active(self, route: str, *, as_of: float, db: Connection | None = None) -> Session | None:
+        session = _latest(db, route, as_of) if db is not None else self.get(route, as_of=as_of)
         return session if session is not None and session.phase == "active" else None
+
+    @staticmethod
+    def first_budget(db: Connection, route: str, venue: str, *, start: float, end: float) -> Decimal | None:
+        row = db.execute("""
+            SELECT budget FROM live_sessions WHERE route=? AND venue=? AND started_at BETWEEN ? AND ?
+            AND budget IS NOT NULL ORDER BY started_at,id LIMIT 1
+        """, (route, venue, start, end)).fetchone()
+        return Decimal(row[0]) if row is not None else None
 
     def reportable(self, route: str, *, as_of: float, session_id: int | None = None) -> Session | None:
         """Find a started session without letting a new draft hide previous history."""
@@ -274,8 +282,10 @@ class SessionJournal:
                 ).fetchone()
         return _restore(row, as_of) if row is not None else None
 
-    def claim_finished(self, route: str, *, as_of: float) -> Session | None:
-        """Claim one naturally elapsed session for an at-most-once notice."""
+    def claim_finished(
+        self, route: str, *, as_of: float, enqueue: Callable[[Connection, Session], None] | None = None,
+    ) -> Session | None:
+        """Claim one naturally elapsed session and persist its notice in the same transaction."""
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
@@ -287,6 +297,8 @@ class SessionJournal:
                 return None
             session = _restore(row, as_of)
             db.execute("UPDATE live_sessions SET phase='ended' WHERE id=?", (session.id,))
+            if enqueue is not None:
+                enqueue(db, session)
             return session
 
     def handle(self, route: str, update_id: int, text: str, *, as_of: float) -> SessionReply | None:

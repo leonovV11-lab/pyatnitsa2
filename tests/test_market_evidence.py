@@ -1,11 +1,18 @@
 import unittest
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from market import MarketError, Quote
-from market_evidence import MarketSampler, QuoteEvidenceJournal, load_fresh_quotes
+from market_evidence import (
+    MarketSampler,
+    QuoteEvidenceJournal,
+    compare_prospective_policies,
+    load_fresh_quotes,
+)
 from news_journal import HeadlineJournal
 
 BASE = 1_700_000_000.0
@@ -45,6 +52,77 @@ class QuoteEvidenceTests(unittest.TestCase):
         self.assertEqual(status["provenance"], "public_market_quotes")
         self.assertEqual(status["horizons"]["300"]["missed"], 1)
         self.assertEqual(status["horizons"]["900"]["pending"], 1)
+
+    def test_cohorts_keep_revisions_venues_and_families_separate(self):
+        revised = {**EVENT, "revision": "corrected", "known_at": BASE + 1}
+        self.assertTrue(self.journal.record(EVENT, "macro", quote(BASE), as_of=BASE))
+        self.assertTrue(self.journal.record(revised, "macro", quote(BASE + 1), as_of=BASE + 1))
+        self.assertTrue(self.journal.record({**EVENT, "id": "event-2"}, "energy",
+                                           replace(quote(BASE), exchange="binance"), as_of=BASE))
+        self.assertEqual(self.journal.observe(quote(BASE + 301, bid=102, ask=103), as_of=BASE + 301), 2)
+        result = self.journal.report()
+        cohorts = {(row["venue"], row["family"], row["revision"]): row for row in result["cohorts"]}
+        self.assertEqual(set(cohorts), {("okx", "macro", "unique"), ("okx", "macro", "corrected"),
+                                        ("binance", "energy", "unique")})
+        self.assertEqual(cohorts["okx", "macro", "unique"]["horizons"]["300"]["observed"], 1)
+        later = self.journal.report(start=BASE + 1, end=BASE + 400)
+        self.assertEqual(later["samples"], 1)
+        self.assertEqual(later["cohorts"][0]["revision"], "corrected")
+
+    def test_legacy_database_preserves_checks_and_foreign_key_integrity(self):
+        with closing(self.journal.connect()) as db, db:
+            db.executescript("""
+                DROP TABLE market_quote_samples;
+                CREATE TABLE market_quote_samples (
+                    id INTEGER PRIMARY KEY, event_id TEXT NOT NULL, revision TEXT NOT NULL,
+                    family TEXT NOT NULL, venue TEXT NOT NULL, symbol TEXT NOT NULL,
+                    observed_at REAL NOT NULL, bid REAL NOT NULL, ask REAL NOT NULL,
+                    bid_size REAL NOT NULL, ask_size REAL NOT NULL,
+                    UNIQUE(event_id, venue, symbol)
+                );
+            """)
+        self.assertTrue(self.journal.record(EVENT, "macro", quote(BASE), as_of=BASE))
+        self.assertEqual(self.journal.observe(quote(BASE + 300), as_of=BASE + 300), 1)
+
+        def enforcing_connection():
+            db = self.journal.connect()
+            db.execute("PRAGMA foreign_keys=ON")
+            return db
+
+        migrated = QuoteEvidenceJournal(enforcing_connection)
+        self.assertTrue(migrated.has_capture(EVENT["id"], "okx", "BTC/USDT", revision="unique"))
+        self.assertTrue(migrated.record({**EVENT, "revision": "revised"}, "macro",
+                                        quote(BASE + 301), as_of=BASE + 301))
+        with closing(enforcing_connection()) as db:
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        self.assertEqual(migrated.report()["horizons"]["300"]["observed"], 1)
+
+
+class ProspectiveComparisonTests(unittest.TestCase):
+    def test_pairing_counts_explicit_abstention_and_excludes_pre_freeze_tuning(self):
+        common = {"event_id": "event-1", "venue": "okx", "family": "macro", "revision": "r1",
+                  "observed_at": BASE + 30, "available_at": BASE + 35,
+                  "provenance": "paper_replay", "net_pnl_usdt": 0.0}
+        prior = {**common, "event_id": "earlier", "observed_at": BASE - 20, "available_at": BASE - 10}
+        result = compare_prospective_policies(
+            [prior, {**common, "net_pnl_usdt": -2.0}], [common],
+            frozen_at=BASE, start=BASE + 10, end=BASE + 40, as_of=BASE + 50,
+        )
+        self.assertEqual((result["status"], result["matched_events"], result["net_delta_usdt"]),
+                         ("complete", 1, 2.0))
+
+    def test_tuning_overlap_and_incomplete_coverage_do_not_produce_net_delta(self):
+        outcome = {"event_id": "event-1", "venue": "okx", "family": "macro", "revision": "r1",
+                   "observed_at": BASE + 30, "available_at": BASE + 50,
+                   "provenance": "paper_replay", "net_pnl_usdt": 3.0}
+        for window in (
+            {"frozen_at": BASE + 15, "start": BASE + 10, "end": BASE + 40, "as_of": BASE + 55},
+            {"frozen_at": BASE, "start": BASE + 10, "end": BASE + 40, "as_of": BASE + 45},
+        ):
+            with self.subTest(window=window):
+                result = compare_prospective_policies([outcome], [outcome], **window)
+                self.assertNotEqual(result["status"], "complete")
+                self.assertIsNone(result["net_delta_usdt"])
 
 
 class MarketSamplerTests(unittest.IsolatedAsyncioTestCase):

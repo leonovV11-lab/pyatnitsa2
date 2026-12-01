@@ -1,4 +1,4 @@
-"""Point-in-time USDT spot observations and plans for verified news."""
+"""Point-in-time spot observations and plans for verified news."""
 
 import asyncio
 import math
@@ -141,18 +141,36 @@ def _reaction_direction(move):
     return "flat"
 
 
+async def _candle_pair(market, symbol) -> tuple[DataFrame, DataFrame] | None:
+    try:
+        five, fifteen = await asyncio.gather(
+            *(market.candles(symbol, timeframe, HISTORY_LENGTH) for timeframe in ("5m", "15m"))
+        )
+    except MarketError:
+        return None
+    return five, fifteen
+
+
 async def _prepare_reaction(market, symbol, event_known_at) -> tuple[tuple[dict, DataFrame, DataFrame] | None, str]:
     if not math.isfinite(event_known_at) or not 0 <= time.time() - event_known_at < MAX_EVENT_AGE:
         return None, "Время подтверждения события вне окна рыночного наблюдения"
 
-    requests = [market.candles(symbol, tf, HISTORY_LENGTH) for tf in ("5m", "15m")]
-    if symbol != "BTC/USDT":
-        requests.extend(market.candles("BTC/USDT", tf, HISTORY_LENGTH) for tf in ("5m", "15m"))
-    try:
-        five, fifteen, *benchmark = await asyncio.gather(*requests)
-    except MarketError:
+    base, separator, quote_asset = symbol.partition("/")
+    if not base or not separator or not quote_asset or "/" in quote_asset:
+        return None, "Некорректный инструмент для сравнения с BTC"
+    if quote_asset == "BTC":
+        return None, "Сопоставимый контрольный инструмент BTC/BTC недоступен"
+    benchmark_symbol = f"BTC/{quote_asset}"
+    if symbol == benchmark_symbol:
+        frames = benchmark = await _candle_pair(market, symbol)
+    else:
+        frames, benchmark = await asyncio.gather(_candle_pair(market, symbol), _candle_pair(market, benchmark_symbol))
+    if frames is None:
         return None, "Биржа не вернула непрерывный ряд свежих закрытых свечей"
-    btc_five, btc_fifteen = benchmark or (five, fifteen)
+    if benchmark is None:
+        return None, f"Нет сопоставимых свечей {benchmark_symbol} на бирже {market.exchange}"
+    five, fifteen = frames
+    btc_five, btc_fifteen = benchmark
 
     now = time.time()
     if now - event_known_at >= MAX_EVENT_AGE:
@@ -161,7 +179,7 @@ async def _prepare_reaction(market, symbol, event_known_at) -> tuple[tuple[dict,
         return None, "Недостаточно свежих закрытых свечей инструмента"
     if not (_has_latest_candle(btc_five, now, FIVE_MINUTES)
             and _has_latest_candle(btc_fifteen, now, FIFTEEN_MINUTES)):
-        return None, "Недостаточно свежих закрытых свечей BTC"
+        return None, f"Недостаточно свежих закрытых свечей {benchmark_symbol}"
 
     before, after = _event_bars(five, event_known_at)
     if before.empty or after.empty:
@@ -182,6 +200,8 @@ async def _prepare_reaction(market, symbol, event_known_at) -> tuple[tuple[dict,
     observation = {
         "symbol": symbol,
         "venue": market.exchange,
+        "benchmark_symbol": benchmark_symbol,
+        "quote_asset": quote_asset,
         "observed_at": now,
         "event_known_at": event_known_at,
         "baseline_close": baseline_close,

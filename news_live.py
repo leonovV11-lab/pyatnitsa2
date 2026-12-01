@@ -35,9 +35,8 @@ from live_position_ops import PositionOperations
 from live_readiness import readiness_report
 from live_reply_worker import (
     check_reply_transport,
-    run_position_notices,
     run_replies,
-    run_session_notices,
+    run_trade_notices,
 )
 from live_session import Session, SessionJournal, has_active_session
 from live_session_assistant import SessionAssistant
@@ -55,7 +54,7 @@ from news_journal import (
     emit,
     key,
 )
-from official_news import NewsSource, fetch_official_news
+from official_news import NewsSource, fetch_official_news, source_transport_status
 from strategies import (
     BASELINE,
     EXTRA_COST_PER_SIDE,
@@ -122,6 +121,20 @@ def classify_live_event(source, title):
     return "uncatalogued", False
 
 
+def event_priority_assets(events):
+    """Prioritize the monitored crypto bases for verified releases linked to them."""
+    assets = set()
+    for event in events:
+        if classify_live_event(event["source"], event["title"])[1]:
+            assets.update(("BTC", "ETH"))
+        elif event["source"] == "sec":
+            if re.search(r"\b(?:bitcoin|BTC)\b", event["title"], re.IGNORECASE):
+                assets.add("BTC")
+            if re.search(r"\b(?:ether(?:eum)?|ETH)\b", event["title"], re.IGNORECASE):
+                assets.add("ETH")
+    return assets
+
+
 async def fetch_discovery_news(session):
     return await fetch_official_news(session, sources=DISCOVERY_SOURCES)
 
@@ -176,6 +189,8 @@ class LiveJournal(HeadlineJournal):
             "direction", "reaction_pct", "btc_reaction_pct", "baseline_closed_at", "first_post_event_open",
             "latest_closed_at",
         )}
+        metrics.update({field: observation[field] for field in ("benchmark_symbol", "quote_asset")
+                        if field in observation})
         metrics["vs_btc_percentage_points"] = metrics["reaction_pct"] - metrics["btc_reaction_pct"]
         payload = {"type": "market_reaction", "event_id": item["id"], "revision": item["revision"],
                    "source": item["source"], "headline": item["title"], "url": item["url"],
@@ -294,7 +309,8 @@ class LiveJournal(HeadlineJournal):
             "type": "technical_setup", "status": "active", "id": setup_id, "event_id": event["id"],
             "source": event["source"], "revision": event["revision"], "headline": event["title"],
             "url": event["url"], "venue": venue, "symbol": symbol, "side": "buy",
-            "known_at": event["known_at"], "issued_at": as_of, "expires_at": expiry,
+            "published_at": event["published_at"], "known_at": event["known_at"],
+            "issued_at": as_of, "expires_at": expiry,
             "plan": plan, "evidence": details or {},
         }
         if session is not None:
@@ -580,7 +596,7 @@ class LiveMonitor:
             self.candidate_cache.clear()
         return True
 
-    async def scan_symbols(self):
+    async def scan_symbols(self, priority_assets=()):
         if not self.all_pairs:
             return tuple(self.options.symbols)
         symbols = await self.market.spot_symbols()
@@ -594,17 +610,24 @@ class LiveMonitor:
             else:
                 self.liquidity_refresh_at = time.monotonic() + CATALOG_VOLUME_TTL
         active = set(symbols)
-        priorities = dict.fromkeys(symbol for symbol in (*CATALOG_REFERENCE_PAIRS, *self.liquid_pairs)
+        related = (symbol for symbol in symbols if symbol.partition("/")[0] in priority_assets)
+        priorities = dict.fromkeys(symbol for symbol in (*CATALOG_REFERENCE_PAIRS, *related, *self.liquid_pairs)
                                   if symbol in active)
         priority = tuple(priorities)[:CATALOG_PRIORITY_LIMIT]
-        rotating = tuple(symbol for symbol in symbols if symbol not in priority)
+        # Release-linked priorities change independently of the catalog rotation.
+        rotating = tuple(symbol for symbol in symbols if symbol not in CATALOG_REFERENCE_PAIRS)
         if not rotating:
             self.market_cursor = 0
             return priority
         current = self.market_cursor % len(rotating)
-        batch = rotating[current:current + PAIRS_PER_CATALOG_SCAN - len(priority)]
-        self.market_cursor = (current + len(batch)) % len(rotating)
-        return priority + batch
+        batch = []
+        for next_cursor, symbol in enumerate(rotating[current:], start=current + 1):
+            if symbol not in priority:
+                batch.append(symbol)
+                if len(batch) == PAIRS_PER_CATALOG_SCAN - len(priority):
+                    break
+        self.market_cursor = next_cursor % len(rotating)
+        return (*priority, *batch)
 
     def watch(self, event, symbol, reason, **details):
         identity = event["id"], symbol
@@ -748,7 +771,7 @@ class LiveMonitor:
             self.journal.finish_review(review_id, {**review_result, "reason": reason, "signal_id": None})
             self.watch(event, symbol, reason, pnl=stats)
 
-    async def scan_event(self, market, event, history, symbols, *, technical_setups=None):
+    async def scan_event(self, market, event, history, symbols, *, technical_setups=None, coverage=None):
         options = self.options
         family, eligible = classify_live_event(event["source"], event["title"])
         observations = await asyncio.gather(*(
@@ -757,6 +780,8 @@ class LiveMonitor:
         candidates = []
         evidence_symbols = []
         for symbol, (observation, reason) in zip(symbols, observations, strict=True):
+            if coverage is not None:
+                coverage["observed" if observation is not None else reason] += 1
             if observation is None:
                 self.watch(event, symbol, reason, family=family)
                 continue
@@ -950,9 +975,11 @@ class LiveMonitor:
             self.refresh_sources(), fetch_discovery_news(self.public_session),
         )
         now = time.time()
+        source_transports = source_transport_status(self.public_session, as_of=now)
         discovered = self.journal.record_discoveries(discovery, now)
         events = [event for event in self.journal.current_news(now)
                   if now - event["published_at"] < REACTION_WINDOW]
+        verified_events = [event for event in events if (event["id"], event["revision"]) in listed]
         visible = {event["id"] for event in events}
         self.last_decisions = {identity: state for identity, state in self.last_decisions.items()
                                if identity[0] in visible}
@@ -966,23 +993,30 @@ class LiveMonitor:
             if selected_session is None or selected_session.venue is None or not self.select_session_venue(
                 selected_session.venue,
             ):
-                emit({"type": "scan_idle", "source_health": health, "reason": "no_confirmed_venue_session"})
+                emit({"type": "scan_idle", "source_health": health, "source_transports": source_transports,
+                      "reason": "no_confirmed_venue_session"})
                 return
         try:
-            symbols = await self.scan_symbols()
+            priority_assets = event_priority_assets(verified_events) if self.all_pairs else set()
+            symbols = await (self.scan_symbols(priority_assets) if priority_assets else self.scan_symbols())
         except MarketError:
             if self.position_ops is not None:
                 self.position_ops.catalog_health[self.venue] = "недоступен"
-            emit({"type": "catalog_unavailable", "venue": self.venue})
+            emit({"type": "catalog_unavailable", "venue": self.venue, "source_health": health,
+                  "source_transports": source_transports})
             if background_reviews:
                 self.schedule_reviews([])
             return
         if self.position_ops is not None:
             self.position_ops.catalog_health[self.venue] = "доступен"
         emit({"type": "scan", "venue": self.venue, "source_health": health, "received": len(items), "recent": len(events),
+              "source_transports": source_transports,
               "discovery_health": discovery_health, "discovery_candidates": discovered,
               "history_rows": len(history), "sizing_configured": options.budget is not None,
               "team_enabled": options.team, "symbols": len(symbols), "catalog_size": self.catalog_size,
+              "catalog_coverage": {"checked": len(symbols), "available": self.catalog_size,
+                                   "verified_events": len(verified_events),
+                                   "priority_assets": sorted(priority_assets), "all_pairs": self.all_pairs},
               "collecting_market_evidence": self.sampler is not None,
               "technical_signals_enabled": self.technical_fee_rate is not None,
               "daily_risk_configured": self.daily_risk_cap is not None})
@@ -990,14 +1024,18 @@ class LiveMonitor:
             self.scan_market = ScanMarket(self.market)
         self.scan_market.begin_scan()
         candidates = []
+        coverage = Counter()
         technical_setups = [] if self.technical_fee_rate is not None else None
         for event in events:
             if (event["id"], event["revision"]) not in listed:
                 self.watch(event, None, "official_release_unavailable")
                 continue
             candidates.extend(await self.scan_event(
-                self.scan_market, event, history, symbols, technical_setups=technical_setups,
+                self.scan_market, event, history, symbols, technical_setups=technical_setups, coverage=coverage,
             ))
+        observed = coverage.pop("observed", 0)
+        emit({"type": "scan_market_coverage", "venue": self.venue, "verified_events": len(verified_events),
+              "checked": observed + sum(coverage.values()), "observed": observed, "unavailable": dict(coverage)})
         await self.publish_technical_setups(technical_setups, selected_session=selected_session)
         if self.all_pairs:
             chart_close = int(time.time() // CHART_MINUTES_SECONDS) * CHART_MINUTES_SECONDS
@@ -1077,9 +1115,12 @@ async def run_monitor(options, journal, publisher=None):
                         publisher.bot, publisher.chat_id, publisher.route, None, wake, assistant=assistant,
                         positions=positions,
                     ))
-                    tasks.create_task(run_session_notices(publisher.bot, publisher.chat_id, assistant))
                     if positions is not None:
-                        tasks.create_task(run_position_notices(publisher.bot, publisher.chat_id, positions))
+                        tasks.create_task(run_trade_notices(
+                            publisher.bot, publisher.chat_id, assistant, positions.notices,
+                        ))
+                        tasks.create_task(positions.watch_prices())
+                        tasks.create_task(positions.reconcile_forever())
                 elif technical_fee is not None:
                     tasks.create_task(run_replies(publisher.bot, publisher.chat_id, publisher.route, None, wake))
             while True:

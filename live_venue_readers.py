@@ -13,33 +13,46 @@ from urllib.parse import urlencode
 
 import aiohttp
 
-from live_execution_ledger import Fill
+from live_execution_ledger import Fill, OrderLink, OrderState, VerifiedAccount
 from live_session_pnl import FillHistoryUnavailable, OkxFills, _number, read_okx_fills
+from market import MarketError, SpotIdentity, spot_identity, valid_asset_code
 
-_ASSET = re.compile(r"[A-Z0-9]{1,24}")
-_INSTRUMENT = re.compile(r"[A-Z0-9]{1,24}/[A-Z0-9]{1,24}")
 _ID = re.compile(r"[0-9]{1,24}")
 _BINANCE_HOST = "api.binance.com"
 _BINANCE_FILLS = "/api/v3/myTrades"
 _BINANCE_BALANCE = "/api/v3/account"
+_BINANCE_ORDER = "/api/v3/order"
+_BINANCE_FEES = "/api/v3/account/commission"
+_OKX_ORDER = "/api/v5/trade/order"
+_OKX_ACCOUNT = "/api/v5/account/config"
+_OKX_FEES = "/api/v5/account/trade-fee"
 _BINANCE_PAGE_SIZE = 1000
 _PAGE_LIMIT = 10
 _COVERAGE_SECONDS = 89 * 86400
+_IDENTITY_TTL = 300
+_ZERO = Decimal(0)
 
 
 def _account(venue: str, host: str, key: str) -> str:
     return hashlib.sha256(f"{venue}\0{host}\0{key}".encode()).hexdigest()
 
 
-def _inputs(symbol: str, start: float, order: str | None) -> float:
-    now = time.time()
-    if not _INSTRUMENT.fullmatch(symbol) or len(set(symbol.split("/"))) != 2:
-        raise FillHistoryUnavailable("Invalid spot instrument")
+def _instrument(venue: str, symbol: str, order: str | None = None) -> SpotIdentity:
     if order is not None and not _ID.fullmatch(order):
         raise FillHistoryUnavailable("Invalid order identity")
-    if not math.isfinite(start) or not now - _COVERAGE_SECONDS <= start <= now:
+    try:
+        return spot_identity(venue, symbol)
+    except MarketError:
+        raise FillHistoryUnavailable("Invalid spot instrument") from None
+
+
+def _history_window(start: float, end: float | None, order: str | None) -> tuple[float, float]:
+    now = time.time()
+    cutoff = now if end is None else end
+    if (not math.isfinite(start) or not math.isfinite(cutoff) or not 0 <= start <= cutoff <= now
+            or (order is None and start < now - _COVERAGE_SECONDS) or (order is not None and end is not None)):
         raise FillHistoryUnavailable("Execution time outside supported window")
-    return now
+    return now, cutoff
 
 
 def _identity(value) -> str:
@@ -49,13 +62,52 @@ def _identity(value) -> str:
     return value
 
 
+def _verified_identity(venue: str, credential: str, uid) -> VerifiedAccount:
+    try:
+        uid = _identity(uid)
+        if int(uid) <= 0:
+            raise ValueError("Invalid account identity")
+    except ValueError:
+        raise FillHistoryUnavailable("Exchange account identity is unavailable") from None
+    digest = hashlib.sha256(f"pyatnitsa2:spot-account:v1\0{venue}\0{uid}".encode()).hexdigest()
+    return VerifiedAccount(venue, credential, "uid:" + digest)
+
+
+def _order_state(order: str, side: object, state: object, quantity, filled, created, *,
+                 open_states: frozenset[str], terminal_states: frozenset[str],
+                 limit_price) -> OrderState:
+    if not isinstance(side, str) or side not in {"buy", "sell"}:
+        raise ValueError("Unknown order side")
+    if not isinstance(state, str) or state not in open_states | terminal_states:
+        raise ValueError("Unknown order status or side")
+    total = _number(quantity) if quantity is not None else None
+    executed = _number(filled)
+    if executed < 0 or (total is not None and (total <= 0 or executed > total)):
+        raise ValueError("Invalid order size")
+    observed = time.time()
+    stamp = int(_identity(created)) / 1000
+    if not 0 < stamp <= observed + 2:
+        raise ValueError("Invalid order creation time")
+    terminal = state in terminal_states
+    remaining = _ZERO if terminal else (total - executed if total is not None else None)
+    price = None
+    if limit_price not in (None, ""):
+        try:
+            value = _number(limit_price)
+            if value > 0:
+                price = value
+        except ValueError:
+            pass
+    return OrderState(order, side, remaining, terminal, observed, executed, stamp, price)
+
+
 def _fill(identity, order, side, quantity, price, fee: Decimal, fee_asset, time_ms, *, quote_quantity=None) -> Fill:
     quantity, price = _number(quantity), _number(price)
     if quantity <= 0 or price <= 0 or side not in {"buy", "sell"}:
         raise ValueError("Invalid execution")
     if fee_asset in (None, "") and not fee:
         fee_asset = ""
-    elif not isinstance(fee_asset, str) or not _ASSET.fullmatch(fee_asset):
+    elif not valid_asset_code(fee_asset):
         raise ValueError("Invalid commission currency")
     stamp = int(_identity(time_ms)) / 1000
     if not 0 < stamp <= time.time() + 2.0:
@@ -66,7 +118,8 @@ def _fill(identity, order, side, quantity, price, fee: Decimal, fee_asset, time_
     return Fill(_identity(identity), _identity(order), side, quantity, price, fee, fee_asset, stamp, amount)
 
 
-def _collect(rows, decode: Callable[[dict], Fill], *, start: float, order: str | None) -> list[Fill]:
+def _collect(rows, decode: Callable[[dict], Fill], *, start: float, end: float | None,
+             order: str | None) -> list[Fill]:
     fills: dict[str, Fill] = {}
     try:
         for row in rows:
@@ -80,7 +133,8 @@ def _collect(rows, decode: Callable[[dict], Fill], *, start: float, order: str |
             fills[fill.id] = fill
     except (TypeError, ValueError):
         raise FillHistoryUnavailable("Invalid or unexpected exchange execution") from None
-    return sorted((fill for fill in fills.values() if fill.stamp >= start), key=lambda row: (row.stamp, int(row.id)))
+    return sorted((fill for fill in fills.values() if fill.stamp >= start and (end is None or fill.stamp <= end)),
+                  key=lambda row: (row.stamp, int(row.id)))
 
 
 def _balance_row(rows, asset: str, *, asset_field: str, quantity_field: str) -> tuple[Decimal, dict]:
@@ -101,19 +155,21 @@ def _balance_row(rows, asset: str, *, asset_field: str, quantity_field: str) -> 
 
 
 class OkxVenueReader(OkxFills):
+    _verified: tuple[float, VerifiedAccount] | None = None
+
     @property
     def account(self) -> str:
         return _account("okx", self._host, self._key)
 
-    async def read(self, symbol: str, *, start: float, order: str | None = None) -> list[Fill]:
-        _inputs(symbol, start, order)
-        native_symbol = symbol.replace("/", "-")
-        quote_asset = symbol.split("/")[1]
+    async def read(self, symbol: str, *, start: float, order: str | None = None,
+                   end: float | None = None) -> list[Fill]:
+        identity = _instrument("okx", symbol, order)
+        now, _ = _history_window(start, end, order)
 
         def decode(row: dict) -> Fill:
-            if row.get("instType") != "SPOT" or row.get("instId") != native_symbol:
+            if row.get("instType") != "SPOT" or row.get("instId") != identity.native_id:
                 raise ValueError("Wrong instrument")
-            if row.get("tradeQuoteCcy") not in ("", None, quote_asset):
+            if row.get("tradeQuoteCcy") not in ("", None, identity.quote):
                 raise ValueError("Wrong settlement currency")
             return _fill(
                 row.get("billId"), row.get("ordId"), row.get("side"), row.get("fillSz"), row.get("fillPx"),
@@ -122,13 +178,78 @@ class OkxVenueReader(OkxFills):
 
         try:
             async with asyncio.timeout(8):
-                fills = await read_okx_fills(self._request, start=start, instrument=native_symbol, order=order)
+                # Exact historical orders may have new executions even when the original timestamp predates retention.
+                history_start = max(start, now - _COVERAGE_SECONDS)
+                fills = await read_okx_fills(
+                    self._request, start=history_start, end=end, instrument=identity.native_id, order=order,
+                )
         except TimeoutError:
             raise FillHistoryUnavailable("Execution history request timed out") from None
-        return _collect(fills, decode, start=start, order=order)
+        return _collect(fills, decode, start=history_start, end=end, order=order)
+
+    async def read_link(self, link: OrderLink, *, start: float | None = None,
+                        incremental: bool = True) -> list[Fill]:
+        boundary = max(link.start or 0.0, start or 0.0)
+        if link.venue != "okx":
+            raise FillHistoryUnavailable("Execution link uses another venue")
+        if incremental and link.latest_fill_at is not None:
+            boundary = max(boundary, link.latest_fill_at)
+        return await self.read(link.symbol, start=boundary, order=link.order)
+
+    async def order_state(self, symbol: str, order: str) -> OrderState:
+        identity = _instrument("okx", symbol, order)
+        native = identity.native_id
+        rows = await self._read_private(_OKX_ORDER, {"instId": native, "ordId": order})
+        try:
+            if not isinstance(rows, list) or len(rows) != 1 or not isinstance(row := rows[0], dict):
+                raise ValueError("Invalid order details")
+            if row.get("instType") != "SPOT" or row.get("instId") != native or _identity(row.get("ordId")) != order:
+                raise ValueError("Unexpected order details")
+            if row.get("tradeQuoteCcy") not in (None, "", identity.quote):
+                raise ValueError("Unexpected settlement currency")
+            native_type = row.get("ordType")
+            quantity = row.get("sz")
+            if native_type == "market":
+                target = row.get("tgtCcy") or ("quote_ccy" if row.get("side") == "buy" else "base_ccy")
+                if target not in {"base_ccy", "quote_ccy"}:
+                    raise ValueError("Unknown size currency")
+                if target == "quote_ccy":
+                    quantity = None
+            if quantity is None and native_type != "market":
+                raise ValueError("Missing order size")
+            return _order_state(
+                order, row.get("side"), row.get("state"), quantity, row.get("accFillSz"), row.get("cTime"),
+                open_states=frozenset({"live", "partially_filled"}),
+                terminal_states=frozenset({"filled", "canceled", "mmp_canceled"}),
+                limit_price=row.get("px") if native_type in ("limit", "post_only", "fok", "ioc", "rpi") else None,
+            )
+        except (TypeError, ValueError):
+            raise FillHistoryUnavailable("Invalid or unexpected exchange order") from None
+
+    async def verified_account(self) -> VerifiedAccount:
+        if self._verified is not None and time.monotonic() - self._verified[0] < _IDENTITY_TTL:
+            return self._verified[1]
+        rows = await self._read_private(_OKX_ACCOUNT, {})
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(row := rows[0], dict):
+            raise FillHistoryUnavailable("Exchange account identity is unavailable")
+        identity = _verified_identity("okx", self.account, row.get("uid"))
+        self._verified = (time.monotonic(), identity)
+        return identity
+
+    async def fee_rate(self, symbol: str) -> Decimal:
+        native = _instrument("okx", symbol).native_id
+        rows = await self._read_private(_OKX_FEES, {"instType": "SPOT", "instId": native})
+        try:
+            if not isinstance(rows, list) or len(rows) != 1 or not isinstance(row := rows[0], dict):
+                raise ValueError("Invalid fee rates")
+            if row.get("instType") != "SPOT" or row.get("instId") not in (None, "", native):
+                raise ValueError("Unexpected fee rates")
+            return max(_ZERO, -_number(row.get("maker")), -_number(row.get("taker")))
+        except (TypeError, ValueError):
+            raise FillHistoryUnavailable("Spot fee rates are unavailable") from None
 
     async def balance(self, asset: str) -> Decimal:
-        if not _ASSET.fullmatch(asset):
+        if not valid_asset_code(asset):
             raise FillHistoryUnavailable("Invalid balance currency")
         accounts = await self._read_private("/api/v5/account/balance", {"ccy": asset})
         if not isinstance(accounts, list) or len(accounts) != 1 or not isinstance(accounts[0], dict):
@@ -151,13 +272,14 @@ class BinanceVenueReader:
         self._session = session
         self._key = key
         self._secret = secret
+        self._verified: tuple[float, VerifiedAccount] | None = None
 
     @property
     def account(self) -> str:
         return _account("binance", _BINANCE_HOST, self._key)
 
     async def _read_private(self, endpoint: str, params: dict[str, int | str]):
-        if endpoint not in {_BINANCE_FILLS, _BINANCE_BALANCE}:
+        if endpoint not in {_BINANCE_FILLS, _BINANCE_BALANCE, _BINANCE_ORDER, _BINANCE_FEES}:
             raise ValueError("Unsupported private read endpoint")
         query = urlencode({**params, "recvWindow": 5000, "timestamp": int(time.time() * 1000)})
         signature = hmac.digest(self._secret.encode(), query.encode(), "sha256").hex()
@@ -173,9 +295,12 @@ class BinanceVenueReader:
         except (aiohttp.ClientError, OSError, TimeoutError, ValueError):
             raise FillHistoryUnavailable("Account read unavailable") from None
 
-    async def read(self, symbol: str, *, start: float, order: str | None = None) -> list[Fill]:
-        now = _inputs(symbol, start, order)
-        native_symbol = symbol.replace("/", "")
+    async def read(self, symbol: str, *, start: float, order: str | None = None,
+                   end: float | None = None, from_id: str | None = None) -> list[Fill]:
+        native_symbol = _instrument("binance", symbol, order).native_id
+        _, cutoff = _history_window(start, end, order)
+        if from_id is not None and (order is None or not _ID.fullmatch(from_id)):
+            raise FillHistoryUnavailable("Invalid execution cursor")
 
         def decode(row: dict) -> Fill:
             if row.get("symbol") != native_symbol or type(row.get("isBuyer")) is not bool:
@@ -190,18 +315,79 @@ class BinanceVenueReader:
 
         params: dict[str, str | int] = {"symbol": native_symbol, "limit": _BINANCE_PAGE_SIZE}
         if order is None:
-            if now - start > 86400:
-                raise FillHistoryUnavailable("For this date an exact Binance order identity is required")
-            params.update(startTime=int(start * 1000), endTime=int(now * 1000))
+            if cutoff - start > 86400:
+                raise FillHistoryUnavailable("Binance execution windows cannot exceed 24 hours")
+            params.update(startTime=int(start * 1000), endTime=int(cutoff * 1000))
         else:
             params["orderId"] = order
-            params["fromId"] = 0
+            params["fromId"] = int(from_id) if from_id is not None else 0
         try:
             async with asyncio.timeout(8):
                 rows = await self._pages(params, order=order)
         except TimeoutError:
             raise FillHistoryUnavailable("Execution history request timed out") from None
-        return _collect(rows, decode, start=start, order=order)
+        return _collect(rows, decode, start=start, end=cutoff if order is None else None, order=order)
+
+    async def read_link(self, link: OrderLink, *, start: float | None = None,
+                        incremental: bool = True) -> list[Fill]:
+        if link.venue != "binance":
+            raise FillHistoryUnavailable("Execution link uses another venue")
+        return await self.read(
+            link.symbol, start=max(link.start or 0.0, start or 0.0), order=link.order,
+            from_id=link.latest_fill_id if incremental else None,
+        )
+
+    async def order_state(self, symbol: str, order: str) -> OrderState:
+        native = _instrument("binance", symbol, order).native_id
+        row = await self._read_private(_BINANCE_ORDER, {"symbol": native, "orderId": order})
+        try:
+            if not isinstance(row, dict) or row.get("symbol") != native or _identity(row.get("orderId")) != order:
+                raise ValueError("Unexpected order details")
+            raw_side = row.get("side")
+            if raw_side not in {"BUY", "SELL"}:
+                raise ValueError("Unexpected order side")
+            quantity = row.get("origQty")
+            if _number(quantity) == 0 and _number(row.get("origQuoteOrderQty")) > 0:
+                quantity = None
+            return _order_state(
+                order, raw_side.lower(), row.get("status"), quantity, row.get("executedQty"), row.get("time"),
+                open_states=frozenset({"NEW", "PARTIALLY_FILLED", "PENDING_NEW", "PENDING_CANCEL"}),
+                terminal_states=frozenset({"FILLED", "CANCELED", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"}),
+                limit_price=row.get("price") if row.get("type") in (
+                    "LIMIT", "LIMIT_MAKER", "STOP_LOSS_LIMIT", "TAKE_PROFIT_LIMIT",
+                ) else None,
+            )
+        except (TypeError, ValueError):
+            raise FillHistoryUnavailable("Invalid or unexpected exchange order") from None
+
+    async def verified_account(self) -> VerifiedAccount:
+        if self._verified is not None and time.monotonic() - self._verified[0] < _IDENTITY_TTL:
+            return self._verified[1]
+        row = await self._read_private(_BINANCE_BALANCE, {"omitZeroBalances": "true"})
+        if not isinstance(row, dict):
+            raise FillHistoryUnavailable("Exchange account identity is unavailable")
+        identity = _verified_identity("binance", self.account, row.get("uid"))
+        self._verified = (time.monotonic(), identity)
+        return identity
+
+    async def fee_rate(self, symbol: str) -> Decimal:
+        native = _instrument("binance", symbol).native_id
+        row = await self._read_private(_BINANCE_FEES, {"symbol": native})
+        try:
+            if not isinstance(row, dict) or row.get("symbol") != native:
+                raise ValueError("Unexpected fee rates")
+            groups = [row.get(f"{name}Commission") for name in ("standard", "special", "tax")]
+            if not all(isinstance(group, dict) for group in groups):
+                raise ValueError("Incomplete fee rates")
+            totals = {}
+            for role in ("maker", "taker", "buyer", "seller"):
+                amounts = [_number(group.get(role)) for group in groups if isinstance(group, dict)]
+                if any(amount < 0 for amount in amounts):
+                    raise ValueError("Unexpected negative fee rate")
+                totals[role] = sum(amounts, _ZERO)
+            return max(totals["maker"], totals["taker"]) + max(totals["buyer"], totals["seller"])
+        except (TypeError, ValueError):
+            raise FillHistoryUnavailable("Spot fee rates are unavailable") from None
 
     async def _pages(self, params, *, order: str | None) -> list[dict]:
         rows: list[dict] = []
@@ -226,7 +412,7 @@ class BinanceVenueReader:
         raise FillHistoryUnavailable("Binance execution page limit reached")
 
     async def balance(self, asset: str) -> Decimal:
-        if not _ASSET.fullmatch(asset):
+        if not valid_asset_code(asset):
             raise FillHistoryUnavailable("Invalid balance currency")
         account = await self._read_private(_BINANCE_BALANCE, {})
         if not isinstance(account, dict):

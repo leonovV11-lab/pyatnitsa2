@@ -5,7 +5,7 @@ from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
-from live_execution_ledger import Fill
+from live_execution_ledger import Fill, OrderLink
 from live_session_pnl import FillHistoryUnavailable
 from live_venue_readers import BinanceVenueReader, OkxVenueReader, configured_readers
 
@@ -100,6 +100,109 @@ class VenueReaderTests(unittest.IsolatedAsyncioTestCase):
         self.response.json.return_value = {"balances": [{"asset": "USDT", "free": "NaN"}]}
         with self.assertRaises(FillHistoryUnavailable):
             await self.binance.balance("USDT")
+
+    async def test_order_details_read_once_on_native_get_with_remaining_and_terminal_status(self):
+        self.response.json.return_value = {
+            "symbol": "BTCUSDT", "orderId": 2, "origQty": "1.4", "executedQty": "1.1",
+            "status": "PARTIALLY_FILLED", "side": "BUY", "time": int((NOW - 40) * 1000),
+            "type": "LIMIT", "price": "123.4",
+        }
+        state = await self.binance.order_state("BTC/USDT", "2")
+        self.assertEqual((state.remaining, state.executed, state.terminal), (Decimal("0.3"), Decimal("1.1"), False))
+        self.assertEqual((state.created_at, state.observed_at), (NOW - 40, NOW))
+        self.assertEqual(state.limit_price, Decimal("123.4"))
+        self.assertEqual(urlsplit(self.http.get.call_args.args[0]).path, "/api/v3/order")
+        self.response.json.return_value["orderId"] = 123
+        with self.assertRaises(FillHistoryUnavailable):
+            await self.binance.order_state("BTC/USDT", "2")
+
+        self.response.json.return_value = {"code": "0", "data": [{
+            "instType": "SPOT", "instId": "BTC-USDT", "ordId": "2", "sz": "100",
+            "ordType": "market", "accFillSz": "0.002", "state": "partially_filled", "side": "buy",
+            "tradeQuoteCcy": "USDT", "tgtCcy": "quote_ccy", "cTime": str(int((NOW - 60) * 1000)),
+        }]}
+        state = await self.okx.order_state("BTC/USDT", "2")
+        self.assertEqual((state.remaining, state.executed, state.terminal), (None, Decimal("0.002"), False))
+        self.assertIsNone(state.limit_price)
+        self.assertEqual(urlsplit(self.http.get.call_args.args[0]).path, "/api/v5/trade/order")
+        self.response.json.return_value["data"][0]["state"] = "canceled"
+        state = await self.okx.order_state("BTC/USDT", "2")
+        self.assertEqual((state.remaining, state.executed, state.terminal), (Decimal(0), Decimal("0.002"), True))
+
+    async def test_exact_order_can_read_available_fills_beyond_card_retention_window(self):
+        start = NOW - 120 * 86400
+        self.response.json.return_value = {"code": "0", "data": [okx_trade()]}
+        fills = await self.okx.read("BTC/USDT", start=start, order="2")
+        self.assertEqual(len(fills), 1)
+        params = parse_qs(urlsplit(self.http.get.call_args.args[0]).query)
+        self.assertGreater(int(params["begin"][0]), int(start * 1000))
+        with self.assertRaises(FillHistoryUnavailable):
+            await self.okx.read("BTC/USDT", start=start)
+        self.response.json.return_value = [trade()]
+        self.assertEqual(len(await self.binance.read("BTC/USDT", start=start, order="2")), 1)
+
+    async def test_stable_id_uses_verified_account_uid_and_not_key_or_parent_uid(self):
+        self.response.json.return_value = {"code": "0", "data": [{"uid": "820", "mainUid": "819"}]}
+        first = await self.okx.verified_account()
+        self.assertEqual(urlsplit(self.http.get.call_args.args[0]).path, "/api/v5/account/config")
+        second_reader = OkxVenueReader(self.http, "openapi.okx.com", "new-fixture-key", "secret", "passphrase")
+        second = await second_reader.verified_account()
+        self.assertNotEqual(first.credential, second.credential)
+        self.assertEqual(first.stable, second.stable)
+        self.assertRegex(first.stable, r"^uid:[a-f0-9]{64}$")
+        await second_reader.verified_account()
+        self.assertEqual(self.http.get.call_count, 2)
+        self.response.json.return_value = {"code": "0", "data": [{"uid": "821", "mainUid": "819"}]}
+        different_reader = OkxVenueReader(self.http, "openapi.okx.com", "different-fixture-key", "secret", "passphrase")
+        self.assertNotEqual(first.stable, (await different_reader.verified_account()).stable)
+        self.response.json.return_value = {"uid": 820, "accountType": "SPOT"}
+        self.assertNotEqual(first.stable, (await self.binance.verified_account()).stable)
+
+    async def test_read_link_resumes_on_binance_native_id_and_can_rewind_to_recover_a_gap(self):
+        link = OrderLink(
+            "owner", "signal", 1, "binance", "BTC/USDT", self.binance.account, "2", "buy",
+            NOW - 45, NOW - 22, Decimal(1), False, NOW - 15, Decimal("0.4"), False,
+            latest_fill_id="6", recorded_quantity=Decimal("0.2"),
+        )
+        self.response.json.return_value = [trade(identity=7)]
+        self.assertEqual((await self.binance.read_link(link))[0].id, "7")
+        params = parse_qs(urlsplit(self.http.get.call_args.args[0]).query)
+        self.assertEqual(params["fromId"], ["6"])
+        self.response.json.return_value = [trade(identity=5, time=int((NOW - 35) * 1000)), trade(identity=7)]
+        self.assertEqual([fill.id for fill in await self.binance.read_link(link, incremental=False)], ["5", "7"])
+        params = parse_qs(urlsplit(self.http.get.call_args.args[0]).query)
+        self.assertEqual(params["fromId"], ["0"])
+
+    async def test_binance_reads_historical_window_using_canonical_unicode_instrument(self):
+        start = NOW - 3 * 86400
+        end = start + 23 * 3600
+        self.response.json.return_value = [
+            trade(symbol="币安人生USDC", commissionAsset="币安人生", time=int((start + 5) * 1000)),
+            trade(identity=4, symbol="币安人生USDC", time=int((end + 1) * 1000)),
+        ]
+        fills = await self.binance.read("币安人生/USDC", start=start, end=end)
+        self.assertEqual([(fill.id, fill.fee_currency) for fill in fills], [("3", "币安人生")])
+        params = parse_qs(urlsplit(self.http.get.call_args.args[0]).query)
+        self.assertEqual(params["symbol"], ["币安人生USDC"])
+        self.assertEqual((params["startTime"], params["endTime"]), ([str(int(start * 1000))], [str(int(end * 1000))]))
+        with self.assertRaises(FillHistoryUnavailable):
+            await self.binance.read("币安人生/USDC", start=start, end=end + 7200)
+        with self.assertRaises(FillHistoryUnavailable):
+            await self.binance.read("币安人生&/USDC", start=start, end=end)
+
+    async def test_fee_rate_includes_venue_fees_and_does_not_assume_discounts(self):
+        self.response.json.return_value = {"code": "0", "data": [
+            {"instType": "SPOT", "maker": "0.0001", "taker": "-0.001"},
+        ]}
+        self.assertEqual(await self.okx.fee_rate("BTC/USDT"), Decimal("0.001"))
+        self.response.json.return_value = {
+            "symbol": "BTCUSDT",
+            "standardCommission": {"maker": "0", "taker": "0.001", "buyer": "0", "seller": "0.0001"},
+            "specialCommission": {"maker": "0", "taker": "0.002", "buyer": "0.002", "seller": "0"},
+            "taxCommission": {"maker": "0", "taker": "0", "buyer": "0", "seller": "0"},
+            "discount": {"enabledForAccount": True, "enabledForSymbol": True, "discount": "0.75"},
+        }
+        self.assertEqual(await self.binance.fee_rate("BTC/USDT"), Decimal("0.005"))
 
     def test_configured_readers_do_not_substitute_credentials_across_venues(self):
         self.assertNotEqual(self.okx.account, self.binance.account)

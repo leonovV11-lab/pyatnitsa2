@@ -45,6 +45,11 @@ class Quote:
     bid_size: float
     ask_size: float
     observed_at: float
+    source_at: float | None = None
+
+    @property
+    def time_quality(self) -> str:
+        return "exchange" if self.source_at is not None else "request"
 
     def is_fresh(self, max_age=DEFAULT_QUOTE_MAX_AGE):
         return 0 <= time.time() - self.observed_at <= max_age
@@ -60,6 +65,24 @@ class MarketCapabilities:
     batch_quotes: bool = True
     depth: bool = True
     order_rules: bool = True
+    historical_close: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class SpotIdentity:
+    venue: str
+    symbol: str
+    native_id: str
+    base: str
+    quote: str
+
+
+@dataclass(frozen=True, slots=True)
+class CandleClose:
+    symbol: str
+    venue: str
+    price: Decimal
+    closed_at: float
 
 
 def _decimal(value: object, *, allow_zero: bool = False) -> Decimal:
@@ -134,6 +157,10 @@ class OrderBook:
     asks: tuple[tuple[Decimal, Decimal], ...]
     observed_at: float
     source_at: float | None
+
+    @property
+    def time_quality(self) -> str:
+        return "exchange" if self.source_at is not None else "request"
 
     def execution(self, quantity: object, *, side: str) -> DepthExecution:
         """Estimate an immediate base quantity fill from the verified snapshot."""
@@ -231,9 +258,31 @@ def _number(value):
     return number
 
 
-def _valid_asset(value: object) -> TypeGuard[str]:
+def valid_asset_code(value: object) -> TypeGuard[str]:
     # Binance lists some spot assets with Unicode names. Punctuation and control characters are not asset names.
     return isinstance(value, str) and 0 < len(value) <= 32 and value.isalnum() and value.upper() == value
+
+
+def spot_identity(venue: str, symbol: str) -> SpotIdentity:
+    """Construct the canonical spot symbol and native identity without claiming it is listed."""
+    if venue not in SUPPORTED_EXCHANGES or not isinstance(symbol, str):
+        raise MarketError("Unsupported spot market identity")
+    base, separator, quote = symbol.partition("/")
+    if not separator or not valid_asset_code(base) or not valid_asset_code(quote) or base == quote:
+        raise MarketError("Invalid spot instrument symbol")
+    native = f"{base}-{quote}" if venue == "okx" else f"{base}{quote}"
+    return SpotIdentity(venue, symbol, native, base, quote)
+
+
+def historical_minute_close(stamp: float) -> int:
+    """Return the last UTC minute boundary at or before a real past timestamp."""
+    try:
+        at = _number(stamp)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise MarketError("Invalid historical valuation time") from exc
+    if not 60 < at <= time.time():
+        raise MarketError("Historical valuation time is not available")
+    return int(at // 60) * 60
 
 
 class Market:
@@ -349,7 +398,7 @@ class Market:
             if not active:
                 continue
             base, quote, instrument = row.get(base_key), row.get(quote_key), row.get(symbol_key)
-            if (_valid_asset(base) and _valid_asset(quote) and base != quote and isinstance(instrument, str)
+            if (valid_asset_code(base) and valid_asset_code(quote) and base != quote and isinstance(instrument, str)
                     and instrument == f"{base}{separator}{quote}"):
                 symbol = f"{base}/{quote}"
                 if symbol in catalog:
@@ -389,8 +438,14 @@ class Market:
             raise MarketError(f"{self.exchange} {symbol}: verified order rules are unavailable")
         return rules
 
-    async def _instruments(self, symbols):
-        if not self._all_spot:
+    async def instrument_identity(self, symbol: str) -> SpotIdentity:
+        identity = spot_identity(self.exchange, symbol)
+        if (await self._spot_catalog()).get(symbol) != identity.native_id:
+            raise MarketError(f"{self.exchange} {symbol}: not in the active public spot catalog")
+        return identity
+
+    async def _instruments(self, symbols, *, require_catalog=False):
+        if not (self._all_spot or require_catalog):
             return {symbol: self._instrument(symbol) for symbol in symbols}
         requested = tuple(symbols)
         if not requested:
@@ -427,11 +482,13 @@ class Market:
         return sorted(volumes, key=lambda symbol: volumes[symbol], reverse=True)[:limit]
 
     def _read_quote(self, row, symbol, started):
+        source_at = None
         if self.exchange == "okx":
             market_time = _number(row.get("ts")) / 1000
             if market_time > time.time() + 1:
                 raise ValueError("Future exchange timestamp")
             observed_at = min(started, market_time)
+            source_at = market_time
             fields = ("bidPx", "askPx", "bidSz", "askSz")
         else:
             # Binance bookTicker omits source time. Age starts before the HTTP request.
@@ -440,7 +497,7 @@ class Market:
         bid, ask, bid_size, ask_size = (_number(row.get(field)) for field in fields)
         if not 0 < bid <= ask or min(bid_size, ask_size) <= 0:
             raise ValueError("Invalid order book quote")
-        quote = Quote(symbol, self.exchange, bid, ask, bid_size, ask_size, observed_at)
+        quote = Quote(symbol, self.exchange, bid, ask, bid_size, ask_size, observed_at, source_at)
         if not quote.is_fresh():
             raise ValueError("Stale order book quote")
         return quote
@@ -488,9 +545,9 @@ class Market:
             raise MarketError(f"{self.exchange} {symbol}: crossed order book")
         return OrderBook(symbol, self.exchange, bids, asks, stamp, source_at)
 
-    async def quotes(self, symbols):
+    async def quotes(self, symbols, *, require_catalog=False):
         """Get a batch of fresh quotes and omit instruments without a usable book."""
-        instruments = await self._instruments(symbols)
+        instruments = await self._instruments(symbols, require_catalog=require_catalog)
         if not instruments:
             return {}
         if self.exchange == "okx":
@@ -518,6 +575,38 @@ class Market:
             except (OverflowError, TypeError, ValueError):
                 _LOG.debug("Ignored unusable %s quote for %s", self.exchange, symbol)
         return quotes
+
+    async def historical_close(self, symbol: str, stamp: float) -> CandleClose:
+        """Read the last officially closed 1m candle before a trade-time valuation."""
+        boundary = historical_minute_close(stamp)
+        start_ms, end_ms = (boundary - 60) * 1000, boundary * 1000
+        identity = await self.instrument_identity(symbol)
+        if self.exchange == "okx":
+            body, _ = await self._get(
+                "/api/v5/market/history-candles", instId=identity.native_id, bar="1m", after=end_ms, limit=2,
+            )
+        else:
+            body, _ = await self._get(
+                "/api/v3/klines", symbol=identity.native_id, interval="1m",
+                startTime=start_ms, endTime=end_ms - 1, limit=1,
+            )
+        matches = []
+        for row in self._rows(body):
+            try:
+                if not isinstance(row, list) or str(row[0]) != str(start_ms):
+                    continue
+                if self.exchange == "okx" and str(row[8]) != "1":
+                    continue
+                if self.exchange == "binance" and str(row[6]) != str(end_ms - 1):
+                    continue
+                opening, high, low, close, volume = (_decimal(field) for field in row[1:6])
+                if low <= min(opening, close) <= max(opening, close) <= high and volume > 0:
+                    matches.append(close)
+            except (IndexError, MarketError, TypeError, ValueError, OverflowError):
+                continue
+        if len(matches) != 1:
+            raise MarketError(f"{self.exchange} {symbol}: verified historical close unavailable")
+        return CandleClose(symbol, self.exchange, matches[0], float(boundary))
 
     async def candles(self, symbol, tf, limit=100):
         """Return a continuous, up-to-date UTC sequence of closed candles only."""

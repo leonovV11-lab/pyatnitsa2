@@ -5,28 +5,47 @@ import json
 import re
 import time
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Callable, Mapping
 from contextlib import closing
 from dataclasses import dataclass, replace
 from decimal import Decimal, DecimalException
+from sqlite3 import Connection, OperationalError
 
+from live_account_risk import (
+    AccountRiskBook,
+    AccountScope,
+    RiskUsage,
+    envelope,
+    moscow_day_start,
+)
+from live_checked_plan import CheckedPlan, checked_plan
 from live_execution_ledger import (
     MAX_OPEN_POSITIONS,
     ExecutionLedger,
     Fill,
+    OrderLink,
     Position,
     PositionError,
 )
+from live_fx import FxConverter
+from live_position_report import position_statistics
 from live_session import Session, SessionJournal
 from live_session_pnl import FillHistoryUnavailable
+from live_trade_notices import TradeNotices
 from live_venue_readers import VenueReader
-from market import InstrumentRules, Market, MarketError, OrderBook
+from market import (
+    DEFAULT_QUOTE_MAX_AGE,
+    InstrumentRules,
+    Market,
+    MarketError,
+    OrderBook,
+)
 from market_evidence import load_fresh_quotes
-from strategies import MAX_POSITION_FRACTION, RISK_PER_TRADE
 
-_ACTION = re.compile(r"ps:([rbs]):([a-f0-9]{32})(?::([0-9]{1,24}))?")
+_ACTION = re.compile(r"ps:([rbski]):([a-f0-9]{32})(?::([0-9]{1,24}))?")
 _ZERO = Decimal(0)
 _ONE = Decimal(1)
+_SYNC_MAX_AGE = 90
 
 
 @dataclass(frozen=True)
@@ -34,6 +53,7 @@ class PositionReply:
     text: str
     choices: tuple[tuple[str, str], ...] = ()
     reply_to: int | None = None
+    plan_ref: tuple[str, str] | None = None
 
 
 def _decimal(value) -> Decimal:
@@ -49,45 +69,11 @@ def _fixed(value: Decimal) -> str:
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
-def _grid(price, rules: InstrumentRules) -> Decimal:
-    return (_decimal(price) // rules.tick_size) * rules.tick_size
-
-
 def _modeled_size(
     rules: InstrumentRules, depth: OrderBook, plan: dict, *, spendable: Decimal, risk: Decimal,
 ) -> tuple[Decimal, Decimal, Decimal]:
-    if (depth.venue, depth.symbol) != (rules.venue, rules.symbol) or not depth.asks:
-        raise MarketError("Order book market mismatch")
-    best = depth.asks[0][0]
-    ceiling = _decimal(plan["entry_max"])
-    if not _decimal(plan["entry_min"]) <= best <= ceiling:
-        raise MarketError("Current ask outside signal range")
-    fee = _decimal(plan["fee_rate"]) + _decimal(plan["extra_cost_per_side"])
-    limit = _grid(ceiling, rules)
-    stop, first_target, second_target = (_grid(plan[level], rules) for level in ("stop", "tp1", "tp2"))
-    if not stop < limit < first_target <= second_target:
-        raise MarketError("Limits collide after exchange rounding")
-    unit_cost = limit * (_ONE + fee)
-    unit_loss = unit_cost - stop * (_ONE - fee)
-    if min(unit_cost, unit_loss, spendable, risk) <= 0:
-        raise MarketError("Order sizing budget unavailable")
-    supply = sum((size for price, size in depth.asks if price <= limit), _ZERO)
-    sell_depth = sum((size for _, size in depth.bids), _ZERO)
-    quantity = min(spendable / unit_cost, risk / unit_loss, supply, sell_depth)
-    if rules.max_quantity is not None:
-        quantity = min(quantity, rules.max_quantity)
-    if rules.max_notional is not None:
-        quantity = min(quantity, rules.max_notional / limit)
-    limit, quantity = rules.align_limit(limit, quantity)
-    execution = depth.execution(quantity, side="buy")
-    depth.execution(quantity, side="sell")
-    if execution.worst_price > limit:
-        raise MarketError("Expected execution exceeds limit")
-    rules.align_limit(stop, quantity)
-    first_quantity = ((quantity / 2) // rules.quantity_step) * rules.quantity_step
-    rules.align_limit(first_target, first_quantity)
-    rules.align_limit(second_target, quantity - first_quantity)
-    return limit, quantity, execution.average_price
+    model = checked_plan(rules, depth, plan, spendable=spendable, risk=risk)
+    return model.price, model.quantity, model.average_price
 
 
 class PositionOperations:
@@ -102,15 +88,14 @@ class PositionOperations:
         self.markets = markets
         self.readers = readers
         self.is_current = is_current
+        self.risk = AccountRiskBook(ledger.connect)
+        self.notices = TradeNotices(ledger.connect)
+        self.fx = {venue: FxConverter(market) for venue, market in markets.items()}
+        self.sync_health: dict[str, tuple[float, int, int]] = {}
+        self.marks: dict[str, tuple[float, Decimal]] = {}
         self.source_health: dict[str, str] = {}
         self.catalog_health: dict[str, str] = {}
         with closing(self.ledger.connect()) as db, db:
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS signal_position_notices (
-                    route TEXT NOT NULL, signal TEXT NOT NULL, kind TEXT NOT NULL,
-                    PRIMARY KEY(route,signal,kind)
-                )
-            """)
             db.execute("""
                 CREATE TABLE IF NOT EXISTS signal_size_reservations (
                     route TEXT NOT NULL, signal TEXT NOT NULL, session INTEGER NOT NULL,
@@ -119,14 +104,53 @@ class PositionOperations:
                     PRIMARY KEY(route,signal)
                 )
             """)
+            db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(signal_size_reservations)")}
+            for field in ("venue", "account"):
+                if field not in columns:
+                    db.execute(f"ALTER TABLE signal_size_reservations ADD COLUMN {field} TEXT")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS signal_owner_skips (
+                    route TEXT NOT NULL, signal TEXT NOT NULL, stamp REAL NOT NULL,
+                    PRIMARY KEY(route,signal)
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS unlinked_sales (
+                    route TEXT NOT NULL, venue TEXT NOT NULL, account TEXT NOT NULL, symbol TEXT NOT NULL,
+                    order_id TEXT NOT NULL, state TEXT NOT NULL,
+                    PRIMARY KEY(route,venue,account,symbol,order_id)
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS execution_sync (
+                    route TEXT NOT NULL, venue TEXT NOT NULL, account TEXT NOT NULL,
+                    checked_at REAL NOT NULL, last_success REAL, matched INTEGER NOT NULL, total INTEGER NOT NULL,
+                    PRIMARY KEY(route,venue,account)
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS execution_sale_cursors (
+                    route TEXT NOT NULL, venue TEXT NOT NULL, account TEXT NOT NULL, symbol TEXT NOT NULL,
+                    next_from REAL NOT NULL, coverage_from REAL,
+                    PRIMARY KEY(route,venue,account,symbol)
+                )
+            """)
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(execution_sale_cursors)")}
+            if "coverage_from" not in columns:
+                db.execute("ALTER TABLE execution_sale_cursors ADD COLUMN coverage_from REAL")
 
-    def _card(self, signal_id: str, message_id: int | None = None) -> dict | None:
-        with closing(self.ledger.connect()) as db:
-            row = db.execute("""
-                SELECT s.payload,d.message_id,d.sent_at
-                FROM live_setups s JOIN telegram_deliveries d ON d.signal_id=s.id
-                WHERE s.id=? AND d.route=? AND d.state='sent'
-            """, (signal_id, self.route)).fetchone()
+    def _card(
+        self, signal_id: str, message_id: int | None = None, *, db: Connection | None = None,
+    ) -> dict | None:
+        if db is None:
+            with closing(self.ledger.connect()) as connection:
+                return self._card(signal_id, message_id, db=connection)
+        row = db.execute("""
+            SELECT s.payload,d.message_id,d.sent_at
+            FROM live_setups s JOIN telegram_deliveries d ON d.signal_id=s.id
+            WHERE s.id=? AND d.route=? AND d.state='sent'
+        """, (signal_id, self.route)).fetchone()
         if row is None or (message_id is not None and row["message_id"] != message_id):
             return None
         payload = json.loads(row["payload"])
@@ -147,6 +171,18 @@ class PositionOperations:
             lines.append("Недоступные ленты · " + ", ".join(rows))
         elif self.source_health:
             lines.append("Проверенные новостные ленты доступны.")
+        for venue in sorted(self.markets):
+            if venue not in self.readers:
+                lines.append(f"{venue.upper()} · Read не подключён.")
+                continue
+            stamp, synced, expected = self.sync_health.get(venue, (0.0, 0, 0))
+            if stamp:
+                lines.append(f"{venue.upper()} · сверка {synced}/{expected} · {max(0, int(time.time()-stamp))} с назад.")
+            else:
+                lines.append(f"{venue.upper()} · ожидаю первую сверку.")
+        unhealthy = self.notices.health(self.route)
+        if failed := unhealthy.get("unconfirmed", 0) + unhealthy.get("rejected", 0):
+            lines.append(f"Уведомлений без подтверждённой доставки {failed}.")
         return "\n".join(lines)
 
     async def callback(self, data: object, message_id: int | None) -> PositionReply | None:
@@ -157,10 +193,29 @@ class PositionOperations:
         card = self._card(signal, message_id if order is None else None)
         if card is None:
             return PositionReply("Карточка этой сессии не найдена.")
+        if action == "i" and order is not None:
+            position = self.ledger.get(self.route, signal)
+            if position is None:
+                return PositionReply("Привязка позиции не найдена.")
+            with closing(self.ledger.connect()) as db, db:
+                changed = db.execute("""
+                    UPDATE unlinked_sales SET state='ignored'
+                    WHERE route=? AND venue=? AND account=? AND symbol=? AND order_id=? AND state='pending'
+                """, (self.route, position.venue, position.account, position.symbol, order)).rowcount
+            return PositionReply("Отметил, что продажа относится к другой сделке." if changed
+                                 else "Эта продажа уже обработана.")
+        if action == "k" and order is None:
+            with closing(self.ledger.connect()) as db, db:
+                db.execute("INSERT OR IGNORE INTO signal_owner_skips VALUES(?,?,?)",
+                           (self.route, signal, time.time()))
+                db.execute("DELETE FROM signal_size_reservations WHERE route=? AND signal=?",
+                           (self.route, signal))
+            return PositionReply("Карточка отмечена как пропущенная.", reply_to=card["telegram_message_id"])
+        if (order is not None and action in {"r", "k"}) or action == "i":
+            return None
         try:
-            async with asyncio.timeout(8):
-                reply = (PositionReply(await self._recheck(card)) if action == "r"
-                         else await self._order_action(card, action, order))
+            async with asyncio.timeout(12):
+                reply = await self._recheck(card) if action == "r" else await self._order_action(card, action, order)
         except (TimeoutError, FillHistoryUnavailable):
             reply = PositionReply("Биржа пока не подтвердила данные. Попробуй ещё раз.")
         except PositionError as error:
@@ -176,8 +231,25 @@ class PositionOperations:
         command = words[0].casefold()
         if command == "/positions":
             opened = self.ledger.open_positions(self.route)
-            return PositionReply("\n".join(self._position_line(position) for position in opened)
-                                 or "Связанных открытых позиций пока нет.")
+            text = "\n".join(self._live_position_line(position) for position in opened)
+            text = text or "Связанных открытых позиций пока нет."
+            with closing(self.ledger.connect()) as db:
+                sales = db.execute("""
+                    SELECT p.signal,p.symbol,p.venue,sale.order_id FROM unlinked_sales sale
+                    JOIN signal_positions p ON p.route=sale.route AND p.venue=sale.venue
+                      AND p.symbol=sale.symbol AND p.account=sale.account
+                    WHERE sale.route=? AND sale.state='pending' AND p.closed_at IS NULL
+                      AND NOT EXISTS (
+                        SELECT 1 FROM signal_order_links link WHERE link.venue=sale.venue AND link.symbol=sale.symbol
+                          AND link.account=sale.account AND link.order_id=sale.order_id
+                      ) ORDER BY sale.order_id,p.signal LIMIT 4
+                """, (self.route,)).fetchall()
+            choices = []
+            for sale in sales:
+                signal, symbol, venue, order = tuple(sale)
+                choices.extend(((f"{venue.upper()} {symbol} · №{order} к {signal[:6]}", f"ps:s:{signal}:{order}"),
+                                (f"№{order} · другая сделка", f"ps:i:{signal}:{order}")))
+            return PositionReply(text + ("\nЕсть продажи, требующие привязки." if choices else ""), tuple(choices))
         if command == "/stats":
             venue = words[1].casefold() if len(words) == 2 else None
             if venue is None:
@@ -195,19 +267,15 @@ class PositionOperations:
             )
         return None
 
-    async def _quote_per_usdt(self, market: Market, quote: str) -> Decimal:
-        if quote == "USDT":
-            return _ONE
-        try:
-            return _ONE / _decimal((await market.quote(f"{quote}/USDT")).ask)
-        except MarketError:
-            return _decimal((await market.quote(f"USDT/{quote}")).bid)
-
-    async def _recheck(self, card: dict) -> str:
-        venue, symbol, plan = card["venue"], card["symbol"], card["plan"]
+    async def _recheck(self, card: dict) -> PositionReply:
+        venue, symbol, plan = card["venue"], card["symbol"], dict(card["plan"])
         active = self.sessions.active(self.route, as_of=time.time())
         if active is None or active.id != card["session_id"] or not self.is_current(card, time.time()):
-            return "Вход по этой карточке истёк. Пятница продолжает искать свежие сигналы в активной сессии."
+            return PositionReply("Срок входа по карточке истёк. Поиск сигналов продолжается.")
+        if active.budget is None:
+            return PositionReply("Сначала укажи бюджет сессии.")
+        if position := self.ledger.get(self.route, card["id"]):
+            return PositionReply(self._live_position_line(position))
         market = self.markets[venue]
         rules = await market.instrument_rules(symbol)
         initial = dict(active.starting_holdings or ())
@@ -222,71 +290,174 @@ class PositionOperations:
             depth = await market.depth(symbol)
             ask = depth.asks[0][0]
             if not self.is_current(card, time.time()) or not _decimal(plan["entry_min"]) <= ask <= _decimal(plan["entry_max"]):
-                return "Текущая цена вышла за условия входа."
-            return (f"{symbol} · {venue.upper()} · текущая цена покупки {_fixed(ask)} {rules.quote}. "
-                    f"Для расчёта объёма нужен Read.{ownership}")
-        positions = self.ledger.open_positions(self.route)
-        if len(positions) >= MAX_OPEN_POSITIONS:
-            return "Уже веду 16 открытых позиций. Новый объём рассчитаю после освобождения места."
-        if active.budget is None:
-            return "Сначала укажи бюджет сессии."
-        balance, conversion = await asyncio.gather(reader.balance(rules.quote), self._quote_per_usdt(market, rules.quote))
-        committed, open_risk, correlated = _ZERO, _ZERO, 0
-        for position in positions:
-            old = self._card(position.signal)
-            if old and old["event_id"] == card["event_id"]:
-                correlated += 1
-            if position.session != active.id:
-                continue
-            if position.open_cost is None or old is None:
-                return "Есть неоценённые комиссии или позиция. Сначала сверь открытые сделки."
-            currency = position.symbol.split("/")[1]
-            rate = conversion if currency == rules.quote else await self._quote_per_usdt(market, currency)
-            committed += position.open_cost / rate
-            old_plan = old["plan"]
-            exit_cost = _decimal(old_plan["fee_rate"]) + _decimal(old_plan["extra_cost_per_side"])
-            unit_risk = max(position.entry_price - _decimal(old_plan["stop"]) * (_ONE - exit_cost), _ZERO)
-            open_risk += position.quantity * unit_risk / rate
-        depth = await market.depth(symbol)
-        current = self.sessions.active(self.route, as_of=time.time())
-        if current is None or current.id != active.id or not self.is_current(card, time.time()):
-            return "Пока сверял остаток и стакан, срок входа истёк."
-        limit, quantity, average = self._reserve(
-            card, active.id, active.budget, rules, depth, balance, conversion, committed, open_risk,
+                return PositionReply("Текущая цена вышла за условия входа.")
+            return PositionReply(f"{symbol} · {venue.upper()} · текущая цена покупки {_fixed(ask)} {rules.quote}. "
+                                 f"Для расчёта объёма нужен Read.{ownership}")
+        account = self.ledger.verify_account(await reader.verified_account())
+        scope = AccountScope(self.route, venue, account)
+        day = moscow_day_start(time.time())
+        currencies = {position.symbol.split("/")[1] for position in self.ledger.positions(self.route, venue=venue)
+                      if position.account == account and (position.closed_at is None or position.closed_at >= day)}
+        ordered_currencies = sorted(currencies | {rules.quote})
+        try:
+            plan["fee_rate"] = max(_decimal(plan["fee_rate"]), await reader.fee_rate(symbol))
+            fee_label = "тариф аккаунта учтён"
+        except FillHistoryUnavailable:
+            fee_label = "комиссия оценочная"
+        wallet_started = time.time()
+        balance, depth, rates = await asyncio.gather(
+            reader.balance(rules.quote), market.depth(symbol),
+            asyncio.gather(*(self.fx[venue].quote_per_usdt(currency) for currency in ordered_currencies)),
         )
-        text = (f"{symbol} · {venue.upper()}\nОбъём сценария {_fixed(quantity)} {rules.base}. "
-                f"Предел цены {_fixed(limit)} {rules.quote}. Стакан даёт среднюю {_short(average)}.")
-        stop, tp1, tp2 = (_grid(plan[level], rules) for level in ("stop", "tp1", "tp2"))
-        text += f"\nПо шагу биржи · стоп {_fixed(stop)} · цели {_fixed(tp1)} и {_fixed(tp2)} {rules.quote}."
-        if correlated:
-            text += f"\nОткрытых позиций по тому же событию {correlated}."
-        return text + ownership
+        conversion = dict(zip(ordered_currencies, rates, strict=True))
+        model, version = self._reserve(card, active, scope, rules, depth, plan, balance, conversion, wallet_started)
+        text = (f"{symbol} · {venue.upper()}\nОбъём сценария {_fixed(model.quantity)} {rules.base}. "
+                f"Предел цены {_fixed(model.price)} {rules.quote}. Стакан даёт среднюю {_short(model.average_price)}. "
+                f"Потери по сценарию {_short(model.stressed_loss)} {rules.quote} · {fee_label}.\n"
+                f"Стоп {_fixed(model.stop)} · цели {_fixed(model.tp1)} и {_fixed(model.tp2)} {rules.quote}. "
+                f"К первой цели {_fixed(model.tp1_quantity)} {rules.base}, ко второй {_fixed(model.tp2_quantity)}. "
+                f"Доходность к риску после издержек {_short(model.stressed_ratio)}.")
+        return PositionReply(text + ownership, plan_ref=(card["id"], version))
 
-    def _reserve(self, card, session, budget, rules, depth, balance, conversion, committed, open_risk):
-        plan = card["plan"]
+    def confirm_shown(self, reply: PositionReply, *, as_of: float) -> None:
+        if reply.plan_ref:
+            self.risk.mark_shown(self.route, *reply.plan_ref, as_of)
+
+    def _reserve(
+        self, card: dict, session: Session, scope: AccountScope, rules: InstrumentRules, depth: OrderBook,
+        plan: dict, balance: Decimal, conversion: dict[str, Decimal], wallet_started: float,
+    ) -> tuple[CheckedPlan, str]:
+        budget = session.budget
+        if budget is None:
+            raise PositionError("Укажи бюджет сессии.")
         with closing(self.ledger.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             now = time.time()
+            current = self.sessions.active(self.route, as_of=now, db=db)
+            if current is None or current != session or not self.is_current(card, now):
+                raise PositionError("Пока сверял остаток и стакан, условия входа изменились.")
+            if not 0 <= now - wallet_started <= DEFAULT_QUOTE_MAX_AGE:
+                raise PositionError("Остаток успел устареть. Повтори проверку входа.")
+            signal = card["id"]
             db.execute("DELETE FROM signal_size_reservations WHERE route=? AND expires_at<=?", (self.route, now))
+            positions = self.ledger.positions(self.route, db=db)
+            if any(position.signal == signal for position in positions):
+                raise PositionError("Покупка по этой карточке уже привязана.")
+            pending = self.ledger.linked_orders(self.route, pending_only=True, db=db)
+            held_signals = {position.signal for position in positions if position.closed_at is None}
+            held_signals.update(link.signal for link in pending)
             holds = db.execute("""
-                SELECT h.quote,h.value_usdt,h.risk_usdt,h.native_value FROM signal_size_reservations h
-                LEFT JOIN signal_positions p ON p.route=h.route AND p.signal=h.signal
-                WHERE h.route=? AND h.session=? AND h.signal!=? AND p.signal IS NULL
-            """, (self.route, session, card["id"])).fetchall()
-            committed += sum((Decimal(hold["value_usdt"]) for hold in holds), _ZERO)
-            open_risk += sum((Decimal(hold["risk_usdt"]) for hold in holds), _ZERO)
-            balance -= sum((Decimal(hold["native_value"]) for hold in holds if hold["quote"] == rules.quote), _ZERO)
-            cash = min(balance, (budget - committed) * conversion, budget * _decimal(MAX_POSITION_FRACTION) * conversion)
-            risk = (budget * _decimal(RISK_PER_TRADE) - open_risk) * conversion
-            price, quantity, average = _modeled_size(rules, depth, plan, spendable=cash, risk=risk)
-            fee = _decimal(plan["fee_rate"]) + _decimal(plan["extra_cost_per_side"])
-            value = price * (_ONE + fee) * quantity
-            loss = value - _grid(plan["stop"], rules) * (_ONE - fee) * quantity
+                SELECT * FROM signal_size_reservations h WHERE h.route=? AND h.signal!=?
+                AND NOT EXISTS (SELECT 1 FROM signal_positions p WHERE p.route=h.route AND p.signal=h.signal)
+            """, (self.route, signal)).fetchall()
+            held_signals.update(hold["signal"] for hold in holds)
+            if len(held_signals) >= MAX_OPEN_POSITIONS:
+                raise PositionError("Все 16 мест заняты позициями, ордерами или резервами.")
+            if any(hold["venue"] is None for hold in holds):
+                raise PositionError("Жду истечения резерва из предыдущей версии бота.")
+            own_holds = [hold for hold in holds if hold["venue"] == scope.venue and hold["account"] == scope.account]
+            usage = self._risk_usage(db, session, scope, positions, pending, own_holds, conversion, now)
+            reserved = sum((Decimal(hold["native_value"]) for hold in own_holds if hold["quote"] == rules.quote), _ZERO)
+            rate = conversion[rules.quote]
+            first_budget = self.sessions.first_budget(db, self.route, scope.venue, start=moscow_day_start(now), end=now)
+            allowance = self.risk.daily_limit(db, scope, now, first_budget or budget)
+            try:
+                spendable, max_risk = envelope(budget, balance, reserved, rate, allowance, usage)
+            except MarketError as error:
+                raise PositionError(str(error)) from None
+            model = checked_plan(rules, depth, plan, spendable=spendable, risk=max_risk)
+            existing = db.execute("""
+                SELECT value_usdt,risk_usdt,native_value FROM signal_size_reservations
+                WHERE route=? AND signal=? AND venue=? AND account=?
+            """, (self.route, signal, scope.venue, scope.account)).fetchone()
+            exposure = (model.notional_with_cost / rate, model.stressed_loss / rate, model.notional_with_cost)
+            if existing is not None:
+                exposure = tuple(max(old, current) for old, current in zip(map(Decimal, existing), exposure, strict=True))
             db.execute("""
-                INSERT OR REPLACE INTO signal_size_reservations VALUES(?,?,?,?,?,?,?,?)
-            """, (self.route, card["id"], session, rules.quote, str(value / conversion), str(loss / conversion),
-                  str(value), str(card["expires_at"])))
-            return price, quantity, average
+                INSERT OR REPLACE INTO signal_size_reservations
+                (route,signal,session,quote,value_usdt,risk_usdt,native_value,expires_at,venue,account)
+                VALUES(?,?,?,?,?,?,?,?,?,?)
+            """, (self.route, signal, session.id, rules.quote, *map(str, exposure),
+                  card["expires_at"], scope.venue, scope.account))
+            db.execute("DELETE FROM signal_owner_skips WHERE route=? AND signal=?", (self.route, signal))
+            return model, self.risk.save_plan(db, self.route, signal, model, now)
+
+    def _risk_usage(self, db, session, scope, positions, pending, holds, conversion, now) -> RiskUsage:
+        realized = open_risk = _ZERO
+        committed = sum((Decimal(hold["value_usdt"]) for hold in holds if hold["session"] == session.id), _ZERO)
+        pending_risk = sum((Decimal(hold["risk_usdt"]) for hold in holds), _ZERO)
+        day = moscow_day_start(now)
+        has_exposure = any(position.venue == scope.venue and position.account == scope.account
+                           and position.quantity for position in positions)
+        if has_exposure:
+            identity = (self.route, scope.venue, scope.account)
+            sync = db.execute("""
+                SELECT last_success,matched,total FROM execution_sync WHERE route=? AND venue=? AND account=?
+            """, identity).fetchone()
+            if (sync is None or sync["last_success"] is None or now - sync["last_success"] > _SYNC_MAX_AGE
+                    or sync["matched"] != sync["total"]):
+                raise PositionError("Сверка открытых позиций неполна. Объём временно недоступен.")
+            unmatched = db.execute("""
+                SELECT 1 FROM unlinked_sales sale WHERE route=? AND venue=? AND account=? AND state='pending'
+                AND NOT EXISTS (
+                    SELECT 1 FROM signal_order_links link WHERE link.venue=sale.venue AND link.account=sale.account
+                    AND link.symbol=sale.symbol AND link.order_id=sale.order_id
+                )
+                LIMIT 1
+            """, identity).fetchone()
+            if unmatched:
+                raise PositionError("Сначала подтверди, к какой сделке относится обнаруженная продажа.")
+        for position in positions:
+            if position.venue != scope.venue or (position.closed_at is not None and position.closed_at < day):
+                continue
+            if position.account != scope.account:
+                if not position.account.startswith("uid:"):
+                    raise PositionError("Сначала подтверди аккаунт, к которому привязаны прежние сделки.")
+                continue
+            quote = position.symbol.split("/")[1]
+            actual = self.ledger.valuation(self.route, position, db=db)
+            if quote not in conversion or actual.open_cost is None or actual.missing_fees:
+                raise PositionError("Себестоимость открытых или недавних исполнений пока не подтверждена.")
+            realized += sum((max(-flow.value, _ZERO) for flow in actual.flows if flow.stamp >= day), _ZERO) / conversion[quote]
+            if position.quantity:
+                levels = self._levels(position.signal, db=db)
+                if levels is None:
+                    raise PositionError("Для открытой позиции не найдены подтверждённые уровни.")
+                if position.session == session.id:
+                    committed += actual.open_cost / conversion[quote]
+                open_risk += max(actual.open_cost - position.quantity * levels["stop"]
+                                 * (_ONE - levels["fee_rate"]), _ZERO) / conversion[quote]
+        for link in pending:
+            if (link.venue, link.account) != (scope.venue, scope.account):
+                continue
+            if (link.observed_at is None or now - link.observed_at > _SYNC_MAX_AGE
+                    or link.executed != link.recorded_quantity or link.remaining is None):
+                raise PositionError("Сверка ордеров устарела или неполна. Объём временно недоступен.")
+            if link.side != "buy" or not link.remaining:
+                continue
+            quote = link.symbol.split("/")[1]
+            levels = self.risk.shown_levels(db, self.route, link.signal)
+            if levels is None or quote not in conversion or link.remaining + link.recorded_quantity > levels["quantity"]:
+                raise PositionError("Остаток ордера покупки требует сверки.")
+            if link.limit_price is None or link.limit_price > levels["price"]:
+                raise PositionError("Проверь цену открытого ордера покупки.")
+            cost = levels["price"] * (_ONE + levels["fee_rate"])
+            exit_value = levels["stop"] * (_ONE - levels["fee_rate"])
+            pending_risk += link.remaining * (cost - exit_value) / conversion[quote]
+            if link.session == session.id:
+                committed += link.remaining * cost / conversion[quote]
+        return RiskUsage(committed, open_risk, pending_risk, realized)
+
+    def _levels(self, signal: str, *, db: Connection) -> dict[str, Decimal] | None:
+        if levels := self.risk.shown_levels(db, self.route, signal):
+            return levels
+        card = self._card(signal, db=db)
+        if card is None:
+            return None
+        plan = card["plan"]
+        levels = {key: _decimal(plan[key]) for key in ("stop", "tp1", "tp2", "entry_max", "fee_rate")}
+        levels["fee_rate"] += _decimal(plan["extra_cost_per_side"])
+        return levels
 
     async def _order_action(self, card: dict, action: str, order: str | None) -> PositionReply:
         side = "buy" if action == "b" else "sell"
@@ -294,22 +465,28 @@ class PositionOperations:
         reader = self.readers.get(venue)
         if reader is None:
             return PositionReply(f"Подключи Read для {venue.upper()}, чтобы связать исполнение.")
+        account = self.ledger.verify_account(await reader.verified_account())
         position = self.ledger.get(self.route, signal)
-        if side == "sell" and (position is None or position.account != reader.account):
+        if side == "sell" and (position is None or position.account != account):
             return PositionReply("Сначала привяжи покупку на том же аккаунте.")
         if side == "buy" and position is not None:
             return PositionReply(self._position_line(position))
-        start = max(float(card["issued_at"]), float(card["delivered_at"] or card["issued_at"]))
-        rows = await reader.read(symbol, start=start, order=order)
+        start = self._fill_boundary(card)
         if order is not None:
+            rows, state = await asyncio.gather(
+                reader.read(symbol, start=start, order=order), reader.order_state(symbol, order),
+            )
             fills = [fill for fill in rows if fill.side == side and fill.order == order and fill.stamp >= start]
-            placed = self.ledger.bind(self.route, signal, card["session_id"], venue, symbol, reader.account, side, fills)
+            placed = self.ledger.bind(self.route, signal, card["session_id"], venue, symbol, account, side,
+                                      fills, start=start, order_state=state, on_change=self._closed)
             late = " · покупка исполнена после срока карточки" if side == "buy" and fills[0].stamp >= card["expires_at"] else ""
-            return PositionReply("Исполнение связано. " + self._position_line(placed) + late)
-        known = {order_id for order_id, _ in self.ledger.orders(self.route, signal)}
+            self.marks.pop(signal, None)
+            return PositionReply("Исполнение связано. " + self._live_position_line(placed) + late)
+        rows = await reader.read(symbol, start=start)
+        unknown = self.ledger.unlinked_orders(venue, symbol, account, (fill.order for fill in rows))
         grouped: dict[str, list[Fill]] = defaultdict(list)
         for fill in rows:
-            if fill.side == side and fill.stamp >= start and fill.order not in known:
+            if fill.side == side and fill.stamp >= start and fill.order in unknown:
                 grouped[fill.order].append(fill)
         if not grouped:
             return PositionReply("Подтверждённых биржей исполнений для этой карточки пока нет.")
@@ -332,84 +509,259 @@ class PositionOperations:
         state = f"остаток {_fixed(position.quantity)}" if position.quantity else "закрыта"
         return f"{position.symbol} · {position.venue.upper()} · {state} · PnL {pnl}"
 
+    def _live_position_line(self, position: Position) -> str:
+        valuation = self.ledger.valuation(self.route, position)
+        body = self._position_line(position)
+        if position.realized is None and valuation.realized is not None:
+            label = f"оценка PnL с конвертацией комиссии {valuation.realized:+.8g} {valuation.currency}"
+            body = body.partition(" · PnL ")[0] + f" · {label}"
+        if (mark := self.marks.get(position.signal)) and 0 <= time.time() - mark[0] <= DEFAULT_QUOTE_MAX_AGE:
+            body += f" · оценка открытого PnL {mark[1]:+.8g} {position.symbol.split('/')[1]}"
+        return body
+
     def report(self, session: Session) -> str:
-        return self._statistics(venue=session.venue, session_id=session.id)
+        return self._statistics(venue=session.venue, session=session)
 
-    def _statistics(self, *, venue: str | None, session_id: int | None = None) -> str:
-        positions = self.ledger.positions(self.route, venue=venue, session=session_id)
+    def _statistics(self, *, venue: str | None, session: Session | None = None) -> str:
+        return position_statistics(self.ledger, self.route, venue=venue, session=session,
+                                   as_of=time.time(), marks=self.marks)
+
+    def _queue_position(self, position: Position, kind: str, text: str, *, db: Connection,
+                        choices: tuple[tuple[str, str], ...] = ()) -> None:
+        card = self._card(position.signal, db=db)
+        if card is None:
+            return
+        prior = db.execute("SELECT 1 FROM sqlite_master WHERE name='signal_position_notices'").fetchone()
+        if prior and db.execute("""
+            SELECT 1 FROM signal_position_notices WHERE route=? AND signal=? AND kind=?
+        """, (self.route, position.signal, kind)).fetchone():
+            return
+        self.notices.enqueue(self.route, f"position:{position.signal}:{kind}", {
+            "text": text, "reply_to": card["telegram_message_id"], "choices": choices,
+        }, as_of=time.time(), db=db)
+
+    def _closed(self, db: Connection, position: Position) -> None:
+        if position.closed_at is not None and not self.ledger.linked_orders(
+            self.route, position.signal, pending_only=True, db=db,
+        ):
+            self._queue_position(position, "closed", self._position_line(position), db=db)
+
+    async def _value_fees(self, position: Position) -> None:
+        converter = self.fx.get(position.venue)
+        if converter is None:
+            return
+        for fee in self.ledger.valuation(self.route, position).missing_fees[:4]:
+            try:
+                rate = await converter.historical_rate(fee.asset, fee.currency, fee.stamp)
+                self.ledger.set_fee_rate(self.route, position, fee.fill_id, rate)
+            except (TimeoutError, MarketError, PositionError):
+                continue
+
+    async def _sync_order(self, reader: VenueReader, link: OrderLink) -> bool:
+        card = self._card(link.signal)
+        if card is None:
+            return False
+        start = self._fill_boundary(card)
+        try:
+            async with asyncio.timeout(12):
+                state = await reader.order_state(link.symbol, link.order)
+                fills = []
+                if link.executed != state.executed or link.recorded_quantity != state.executed or link.start is None:
+                    fills = await reader.read_link(link, start=start, incremental=link.start is not None)
+                    new_qty = self._read_quantity(link, fills)
+                    if state.executed is not None and new_qty != state.executed and link.start is not None:
+                        fills = await reader.read_link(link, start=start, incremental=False)
+                self.ledger.refresh(link, fills, state, start=start, on_change=self._closed)
+                if fills:
+                    self.marks.pop(link.signal, None)
+                updated = next(row for row in self.ledger.linked_orders(self.route, link.signal) if row.order == link.order)
+                return updated.executed == updated.recorded_quantity and updated.remaining is not None
+        except (TimeoutError, FillHistoryUnavailable, PositionError):
+            return False
+
+    def _read_quantity(self, link: OrderLink, fills: list[Fill]) -> Decimal:
+        known = {row["billId"] for row in self.ledger.records(self.route, link.signal) if row["ordId"] == link.order}
+        return link.recorded_quantity + sum((fill.quantity for fill in fills if fill.id not in known), _ZERO)
+
+    @staticmethod
+    def _fill_boundary(card: dict) -> float:
+        return max(float(card["issued_at"]), float(card["delivered_at"] or card["issued_at"]))
+
+    async def _find_sales(self, reader: VenueReader, positions: list[Position]) -> bool:
+        first = positions[0]
+        cards = []
+        for position in positions:
+            card = self._card(position.signal)
+            fills = self.ledger.records(self.route, position.signal)
+            if card and fills:
+                first_buy = min(int(fill["fillTime"]) / 1000 for fill in fills if fill["side"] == "buy")
+                cards.append((position, max(first_buy, self._fill_boundary(card))))
+        if not cards:
+            return False
+        checked = time.time()
+        oldest = min(boundary for _, boundary in cards)
+        key = (self.route, first.venue, first.account, first.symbol)
         with closing(self.ledger.connect()) as db:
-            sent, unlinked = db.execute("""
-                SELECT COUNT(*),COALESCE(SUM(s.expires_at<=? AND p.signal IS NULL),0)
-                FROM live_setups s JOIN telegram_deliveries d ON d.signal_id=s.id
-                LEFT JOIN signal_positions p ON p.signal=s.id AND p.route=d.route
-                WHERE d.route=? AND d.state='sent' AND json_extract(s.payload,'$.session_id') IS NOT NULL
-                AND (? IS NULL OR s.venue=?) AND (? IS NULL OR json_extract(s.payload,'$.session_id')=?)
-            """, (time.time(), self.route, venue, venue, session_id, session_id)).fetchone()
-        lines = [f"Привязано входов {len(positions)}/{sent}. Истёкших карточек без связанного входа {unlinked}."]
-        lines.extend(self._position_line(position) for position in positions[:8])
-        for quote in sorted({position.symbol.split("/")[1] for position in positions}):
-            covered = [position for position in positions if position.symbol.endswith("/" + quote)]
-            known = [position.realized for position in covered if position.realized is not None]
-            if known:
-                lines.append(f"PnL связанных исполнений {sum(known, _ZERO):+.8g} {quote}.")
-            closed = sorted((position for position in covered if position.closed_at is not None),
-                            key=lambda position: position.closed_at or 0)
-            cumulative = peak = drawdown = _ZERO
-            for position in closed:
-                if position.realized is not None:
-                    cumulative += position.realized
-                    peak = max(peak, cumulative)
-                    drawdown = max(drawdown, peak - cumulative)
-            if closed:
-                lines.append(f"Просадка по закрытым карточкам {_short(drawdown)} {quote}.")
-        return "\n".join(lines)
-
-    def _notice(self, signal: str, kind: str) -> bool:
+            cursor = db.execute("""
+                SELECT next_from,coverage_from FROM execution_sale_cursors
+                WHERE route=? AND venue=? AND account=? AND symbol=?
+            """, key).fetchone()
+        # Exchange history is finite. Advance in bounded, overlapping windows.
+        earliest = checked - 88 * 86400
+        covered_from = cursor["coverage_from"] if cursor and cursor["coverage_from"] is not None else oldest
+        start = max(oldest, cursor["next_from"] - 5 if cursor else oldest)
+        if start < earliest or oldest < covered_from <= start and oldest >= earliest:
+            start = max(oldest, earliest)
+            covered_from = start
+        end = min(checked, start + 23 * 3600)
+        try:
+            async with asyncio.timeout(10):
+                rows = await reader.read(first.symbol, start=start, end=end)
+        except (TimeoutError, FillHistoryUnavailable):
+            return False
+        linked = self.ledger.unlinked_orders(first.venue, first.symbol, first.account,
+                                             (row.order for row in rows if row.side == "sell"))
+        sales: dict[str, float] = {}
+        for row in rows:
+            if row.side == "sell" and row.order in linked:
+                sales[row.order] = min(sales.get(row.order, row.stamp), row.stamp)
         with closing(self.ledger.connect()) as db, db:
-            return bool(db.execute(
-                "INSERT OR IGNORE INTO signal_position_notices VALUES(?,?,?)", (self.route, signal, kind),
-            ).rowcount)
+            for order, stamp in sales.items():
+                candidates = [position for position, boundary in cards if stamp >= boundary]
+                if not candidates:
+                    continue
+                inserted = db.execute("INSERT OR IGNORE INTO unlinked_sales VALUES(?,?,?,?,?,'pending')",
+                                      (*key, order)).rowcount
+                if not inserted:
+                    continue
+                choices = tuple(
+                    (f"К позиции №{candidate.session} · {candidate.signal[:6]}", f"ps:s:{candidate.signal}:{order}")
+                    for candidate in candidates[:5]
+                ) + (("Другая сделка", f"ps:i:{candidates[0].signal}:{order}"),)
+                text = (f"{first.symbol} · {first.venue.upper()} · обнаружена продажа №{order}. "
+                        "Она относится к одной из этих позиций?")
+                self._queue_position(candidates[0], f"sale:{order}", text, choices=choices, db=db)
+            db.execute("""
+                INSERT OR REPLACE INTO execution_sale_cursors
+                (route,venue,account,symbol,next_from,coverage_from) VALUES(?,?,?,?,?,?)
+            """, (*key, end, covered_from))
+        return len(cards) == len(positions) and covered_from <= oldest and end == checked
 
-    async def watch(self, notify: Callable[[str, int], Awaitable[object]]) -> None:
-        last_sync = 0.0
+    async def _reconcile_venue(self, venue: str, reader: VenueReader) -> None:
+        now = time.time()
+        try:
+            async with asyncio.timeout(6):
+                account = self.ledger.verify_account(await reader.verified_account())
+        except (TimeoutError, FillHistoryUnavailable, PositionError):
+            old, _, expected = self.sync_health.get(venue, (0.0, 0, 0))
+            self.sync_health[venue] = (old, 0, max(1, expected))
+            with closing(self.ledger.connect()) as db, db:
+                db.execute("UPDATE execution_sync SET checked_at=?,matched=0,total=MAX(1,total) WHERE route=? AND venue=?",
+                           (now, self.route, venue))
+            return
+        active = [link for link in self.ledger.linked_orders(self.route, pending_only=True)
+                  if (link.venue, link.account) == (venue, account)]
+        opened = [position for position in self.ledger.open_positions(self.route)
+                  if (position.venue, position.account) == (venue, account)]
+        groups: dict[str, list[Position]] = defaultdict(list)
+        for position in opened:
+            groups[position.symbol].append(position)
+        limiter = asyncio.Semaphore(4)
+
+        async def reconcile(link: OrderLink) -> bool:
+            async with limiter:
+                return await self._sync_order(reader, link)
+
+        async def discover(positions: list[Position]) -> bool:
+            async with limiter:
+                return await self._find_sales(reader, positions)
+
+        results = await asyncio.gather(*(reconcile(link) for link in active))
+        results.extend(await asyncio.gather(*(discover(group) for group in groups.values())))
+        matched, total = sum(results), len(results)
+        stamp = time.time()
+        with closing(self.ledger.connect()) as db, db:
+            db.execute("""
+                INSERT INTO execution_sync VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(route,venue,account) DO UPDATE SET checked_at=excluded.checked_at,
+                last_success=COALESCE(excluded.last_success,execution_sync.last_success),
+                matched=excluded.matched,total=excluded.total
+            """, (self.route, venue, account, stamp, stamp if matched == total else None, matched, total))
+            shown = db.execute("SELECT last_success FROM execution_sync WHERE route=? AND venue=? AND account=?",
+                               (self.route, venue, account)).fetchone()
+        self.sync_health[venue] = (shown[0] or 0.0, matched, total)
+        # A final fill can be confirmed before its historical fee currency has a usable mark.
+        for position in self.ledger.positions(self.route, venue=venue):
+            if position.account == account and (position.closed_at is None or position.closed_at >= moscow_day_start(now)):
+                try:
+                    async with asyncio.timeout(4):
+                        await self._value_fees(position)
+                except TimeoutError:
+                    continue
+
+    async def reconcile_forever(self) -> None:
         while True:
-            opened = self.ledger.open_positions(self.route)
-            if opened and time.monotonic() - last_sync >= 30:
-                last_sync = time.monotonic()
-                for position in opened:
-                    reader = self.readers.get(position.venue)
-                    card = self._card(position.signal)
-                    if reader is None or reader.account != position.account or card is None:
-                        continue
-                    for order, side in self.ledger.orders(self.route, position.signal):
-                        try:
-                            async with asyncio.timeout(5):
-                                fills = await reader.read(position.symbol, start=float(card["issued_at"]), order=order)
-                                status = self.ledger.bind(
-                                    self.route, position.signal, position.session, position.venue,
-                                    position.symbol, position.account, side, fills,
-                                )
-                        except (TimeoutError, FillHistoryUnavailable, PositionError):
-                            continue
-                        if status.closed_at is not None and self._notice(position.signal, "closed"):
-                            await notify(self._position_line(status), card["telegram_message_id"])
-                opened = self.ledger.open_positions(self.route)
-            for venue in {position.venue for position in opened}:
-                selected = [position for position in opened if position.venue == venue]
-                quotes = await load_fresh_quotes(self.markets[venue], (position.symbol for position in selected))
-                for position in selected:
-                    card = self._card(position.signal)
-                    if card is None or (quote := quotes.get(position.symbol)) is None:
-                        continue
-                    plan = card["plan"]
-                    for kind, label, touched in (
-                        ("stop", "цена продажи на уровне стопа", quote.bid <= plan["stop"]),
-                        ("tp1", "цена продажи достигла первой цели", quote.bid >= plan["tp1"]),
-                        ("tp2", "цена продажи достигла второй цели", quote.bid >= plan["tp2"]),
-                    ):
-                        if touched and self._notice(position.signal, kind):
-                            await notify(
-                                f"{position.symbol} · {venue.upper()} · {label}. Остаток {_fixed(position.quantity)}.",
-                                card["telegram_message_id"],
-                            )
+            try:
+                await asyncio.gather(*(self._reconcile_venue(venue, reader) for venue, reader in self.readers.items()))
+            except OperationalError:
+                for venue in self.readers:
+                    self.sync_health.pop(venue, None)
+            await asyncio.sleep(25)
+
+    async def _mark_position(self, position: Position, market: Market, fee: Decimal) -> None:
+        try:
+            async with asyncio.timeout(4):
+                depth = await market.depth(position.symbol)
+            executed = depth.execution(position.quantity, side="sell")
+            current = self.ledger.get(self.route, position.signal)
+            if current is None or current.quantity != position.quantity:
+                return
+            fills = self.ledger.records(self.route, position.signal)
+            if any(int(fill["fillTime"]) / 1000 > depth.observed_at for fill in fills):
+                return
+            cost = self.ledger.valuation(self.route, current).open_cost
+            if cost is not None:
+                self.marks[position.signal] = (depth.observed_at, executed.average_price * position.quantity
+                                               * (_ONE - fee) - cost)
+        except (TimeoutError, MarketError):
+            return
+
+    async def watch_prices(self) -> None:
+        while True:
+            try:
+                await self._watch_prices_once()
+            except OperationalError:
+                pass
             await asyncio.sleep(5)
+
+    async def _watch_prices_once(self) -> None:
+        opened = self.ledger.open_positions(self.route)
+        eligible = {position.signal for position in opened}
+        self.marks = {signal: mark for signal, mark in self.marks.items() if signal in eligible}
+        marks = []
+        for venue in {position.venue for position in opened}:
+            if (market := self.markets.get(venue)) is None:
+                continue
+            selected = [position for position in opened if position.venue == venue]
+            quotes = await load_fresh_quotes(market, (position.symbol for position in selected))
+            with closing(self.ledger.connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                for position in selected:
+                    if (quote := quotes.get(position.symbol)) is None or not quote.is_fresh():
+                        continue
+                    levels = self._levels(position.signal, db=db)
+                    if levels is None:
+                        continue
+                    marks.append((position, market, levels["fee_rate"]))
+                    price = _decimal(quote.bid)
+                    for kind, label, touched in (
+                        ("stop", "цена продажи на уровне стопа", price <= levels["stop"]),
+                        ("tp1", "цена продажи достигла первой цели", price >= levels["tp1"]),
+                        ("tp2", "цена продажи достигла второй цели", price >= levels["tp2"]),
+                    ):
+                        if touched:
+                            self._queue_position(position, kind, (
+                                f"{position.symbol} · {venue.upper()} · {label} {_fixed(levels[kind])}. "
+                                f"Остаток {_fixed(position.quantity)}."
+                            ), db=db)
+        await asyncio.gather(*(self._mark_position(position, market, rate) for position, market, rate in marks))

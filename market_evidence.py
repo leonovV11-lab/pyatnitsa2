@@ -13,6 +13,107 @@ SAMPLING_INTERVAL = 15
 OBSERVATION_WINDOW = 75
 MAX_DUE_SYMBOLS = 32
 MAX_SINGLE_QUOTES = 4
+MAX_REPORTED_COHORTS = 24
+
+_SAMPLE_SCHEMA = """
+    id INTEGER PRIMARY KEY, event_id TEXT NOT NULL, revision TEXT NOT NULL,
+    family TEXT NOT NULL, venue TEXT NOT NULL, symbol TEXT NOT NULL,
+    observed_at REAL NOT NULL, bid REAL NOT NULL, ask REAL NOT NULL,
+    bid_size REAL NOT NULL, ask_size REAL NOT NULL,
+    UNIQUE(event_id, revision, venue, symbol)
+"""
+_CHECK_SCHEMA = """
+    sample_id INTEGER NOT NULL REFERENCES {samples}(id),
+    horizon_seconds INTEGER NOT NULL, due_at REAL NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending', observed_at REAL, observed_bid REAL,
+    observed_bid_size REAL, price_move_pct REAL,
+    PRIMARY KEY(sample_id, horizon_seconds)
+"""
+_HORIZON_TOTALS = """
+    SUM(c.status='pending') AS pending, SUM(c.status='observed') AS observed,
+    SUM(c.status='missed') AS missed, AVG(c.price_move_pct) AS average_move_pct,
+    SUM(CASE WHEN c.price_move_pct>0 THEN 1 ELSE 0 END) AS positive_moves,
+    SUM(CASE WHEN c.price_move_pct<0 THEN 1 ELSE 0 END) AS negative_moves
+"""
+_SAMPLE_WINDOW = "s.observed_at>=? AND (? IS NULL OR s.observed_at<?)"
+
+
+def _horizon_report():
+    return {
+        str(horizon): {"pending": 0, "observed": 0, "missed": 0, "average_move_pct": None,
+                       "positive_moves": 0, "negative_moves": 0}
+        for horizon in HORIZONS_SECONDS
+    }
+
+
+def _finite(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _comparison_outcomes(rows, start, end, as_of):
+    paired = {}
+    pending = 0
+    for row in rows:
+        observed = row.get("observed_at")
+        if not _finite(observed):
+            raise ValueError("missing opportunity time")
+        if not start <= observed < end:
+            continue
+        identity = tuple(row.get(key) for key in ("event_id", "venue", "family", "revision"))
+        available, net = row.get("available_at"), row.get("net_pnl_usdt")
+        provenance = row.get("provenance")
+        if (
+            any(not isinstance(key, str) or not key.strip() for key in identity)
+            or identity in paired
+            or not _finite(available) or available < observed
+            or not _finite(net) or provenance not in ("paper_journal", "paper_replay")
+        ):
+            raise ValueError("invalid or duplicate paper outcome")
+        if available > as_of:
+            pending += 1
+        paired[identity] = (observed, provenance, net)
+    return paired, pending
+
+
+def compare_prospective_policies(baseline, candidate, *, frozen_at, start, end, as_of) -> dict:
+    """Compare supplied matched paper opportunities after both policy rules were frozen.
+
+    Provide one row per event, venue, family and revision for each policy, including
+    explicit zero P&L for abstentions. observed_at is the common opportunity time
+    and available_at is when the policy's outcome was known. Use net USDT P&L after
+    costs. Completeness concerns the supplied paired rows, not market coverage.
+    """
+    result = {"status": "invalid_window", "matched_events": 0, "matched_observations": 0,
+              "net_delta_usdt": None, "baseline_net_usdt": None, "candidate_net_usdt": None}
+    if not all(_finite(value) for value in (frozen_at, start, end, as_of)) or not 0 <= frozen_at < start < end <= as_of:
+        return result
+    try:
+        reference, reference_pending = _comparison_outcomes(baseline, start, end, as_of)
+        experiment, experiment_pending = _comparison_outcomes(candidate, start, end, as_of)
+        shared = reference.keys() & experiment.keys()
+        result.update(
+            status="incomplete_coverage", matched_events=len({key[0] for key in shared}),
+            matched_observations=len(shared), baseline_observations=len(reference), candidate_observations=len(experiment),
+        )
+        if not shared or reference.keys() != experiment.keys() or reference_pending or experiment_pending:
+            return result
+        if any(reference[key][:2] != experiment[key][:2] for key in shared):
+            return result
+        # Stable accumulation order makes a reordered export reproduce the same result.
+        keys = sorted(shared)
+        before = math.fsum(reference[key][2] for key in keys)
+        after = math.fsum(experiment[key][2] for key in keys)
+        delta = after - before
+        if not _finite(delta):
+            raise ValueError("paper P&L difference is not finite")
+    except (AttributeError, OverflowError, TypeError, ValueError):
+        result["status"] = "invalid_outcomes"
+        return result
+    result.update(status="complete", net_delta_usdt=delta, baseline_net_usdt=before, candidate_net_usdt=after)
+    return result
 
 
 def _current(quote: Quote, as_of: float) -> bool:
@@ -55,29 +156,43 @@ class QuoteEvidenceJournal:
     def __init__(self, connect):
         self.connect = connect
         with closing(connect()) as db, db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS market_quote_samples (
-                    id INTEGER PRIMARY KEY, event_id TEXT NOT NULL, revision TEXT NOT NULL,
-                    family TEXT NOT NULL, venue TEXT NOT NULL, symbol TEXT NOT NULL,
-                    observed_at REAL NOT NULL, bid REAL NOT NULL, ask REAL NOT NULL,
-                    bid_size REAL NOT NULL, ask_size REAL NOT NULL,
-                    UNIQUE(event_id, venue, symbol)
-                );
+            db.executescript(f"""
+                CREATE TABLE IF NOT EXISTS market_quote_samples ({_SAMPLE_SCHEMA});
                 CREATE TABLE IF NOT EXISTS market_quote_checks (
-                    sample_id INTEGER NOT NULL REFERENCES market_quote_samples(id),
-                    horizon_seconds INTEGER NOT NULL, due_at REAL NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'pending', observed_at REAL, observed_bid REAL,
-                    observed_bid_size REAL, price_move_pct REAL,
-                    PRIMARY KEY(sample_id, horizon_seconds)
+                    {_CHECK_SCHEMA.format(samples="market_quote_samples")}
                 );
                 CREATE INDEX IF NOT EXISTS market_quote_checks_due ON market_quote_checks(status, due_at);
             """)
+            self._migrate_samples(db)
 
-    def has_capture(self, event_id, venue, symbol) -> bool:
+    @staticmethod
+    def _migrate_samples(db):
+        """Preserve sample IDs and existing checks while allowing corrected event revisions."""
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("""
+            SELECT COUNT(*) FROM pragma_index_list('market_quote_samples') il
+            JOIN pragma_index_info(il.name) ii
+            WHERE il.origin='u' AND ii.name='revision'
+        """).fetchone()[0]:
+            return
+        db.execute(f"CREATE TABLE market_quote_samples_revised ({_SAMPLE_SCHEMA})")
+        db.execute("INSERT INTO market_quote_samples_revised SELECT * FROM market_quote_samples")
+        db.execute(f"""CREATE TABLE market_quote_checks_revised (
+            {_CHECK_SCHEMA.format(samples="market_quote_samples_revised")}
+        )""")
+        db.execute("INSERT INTO market_quote_checks_revised SELECT * FROM market_quote_checks")
+        db.execute("DROP TABLE market_quote_checks")
+        db.execute("DROP TABLE market_quote_samples")
+        db.execute("ALTER TABLE market_quote_samples_revised RENAME TO market_quote_samples")
+        db.execute("ALTER TABLE market_quote_checks_revised RENAME TO market_quote_checks")
+        db.execute("CREATE INDEX market_quote_checks_due ON market_quote_checks(status, due_at)")
+
+    def has_capture(self, event_id, venue, symbol, *, revision=None) -> bool:
         with closing(self.connect()) as db:
             return db.execute("""
                 SELECT 1 FROM market_quote_samples WHERE event_id=? AND venue=? AND symbol=?
-            """, (event_id, venue, symbol)).fetchone() is not None
+                    AND (? IS NULL OR revision=?) LIMIT 1
+            """, (event_id, venue, symbol, revision, revision)).fetchone() is not None
 
     def record(self, event, family, quote: Quote, *, as_of: float) -> bool:
         if not _current(quote, as_of) or quote.observed_at < event["known_at"]:
@@ -135,27 +250,56 @@ class QuoteEvidenceJournal:
             """, updates)
             return len(updates)
 
-    def report(self) -> dict:
-        horizons = {str(horizon): {"pending": 0, "observed": 0, "missed": 0, "average_move_pct": None,
-                                  "positive_moves": 0, "negative_moves": 0}
-                    for horizon in HORIZONS_SECONDS}
+    def report(self, *, start: float = 0, end: float | None = None) -> dict:
+        """Summarize quote samples captured in [start, end), with subsequent checks to date."""
+        if not _finite(start) or start < 0 or (end is not None and (not _finite(end) or end <= start)):
+            raise ValueError("Invalid quote evidence window")
+        window = (start, end, end)
+        horizons = _horizon_report()
+        cohorts = {}
+        cohort_count = 0
         with closing(self.connect()) as db:
             samples, events = db.execute(
-                "SELECT COUNT(*), COUNT(DISTINCT event_id) FROM market_quote_samples"
+                f"SELECT COUNT(*), COUNT(DISTINCT s.event_id) FROM market_quote_samples s WHERE {_SAMPLE_WINDOW}",
+                window,
             ).fetchone()
-            rows = db.execute("""
-                SELECT horizon_seconds,
-                       SUM(status='pending') AS pending, SUM(status='observed') AS observed,
-                       SUM(status='missed') AS missed, AVG(price_move_pct) AS average_move_pct,
-                       SUM(CASE WHEN price_move_pct>0 THEN 1 ELSE 0 END) AS positive_moves,
-                       SUM(CASE WHEN price_move_pct<0 THEN 1 ELSE 0 END) AS negative_moves
-                FROM market_quote_checks GROUP BY horizon_seconds
-            """)
+            rows = db.execute(f"""
+                SELECT c.horizon_seconds, {_HORIZON_TOTALS}
+                FROM market_quote_checks c JOIN market_quote_samples s ON s.id=c.sample_id
+                WHERE {_SAMPLE_WINDOW} GROUP BY c.horizon_seconds
+            """, window)
             for row in rows:
                 result = dict(row)
                 horizons[str(result.pop("horizon_seconds"))] = result
+            rows = db.execute(f"""
+                WITH filtered AS (
+                    SELECT s.* FROM market_quote_samples s WHERE {_SAMPLE_WINDOW}
+                ), grouped AS (
+                    SELECT venue, family, revision, COUNT(*) AS samples, COUNT(DISTINCT event_id) AS distinct_events,
+                           MAX(observed_at) AS latest_observed_at, COUNT(*) OVER () AS cohort_count
+                    FROM filtered GROUP BY venue, family, revision
+                    ORDER BY latest_observed_at DESC, venue, family, revision LIMIT ?
+                )
+                SELECT g.*, c.horizon_seconds, {_HORIZON_TOTALS}
+                FROM grouped g JOIN filtered s USING (venue, family, revision)
+                    JOIN market_quote_checks c ON s.id=c.sample_id
+                GROUP BY g.venue, g.family, g.revision, c.horizon_seconds
+                ORDER BY g.latest_observed_at DESC, g.venue, g.family, g.revision, c.horizon_seconds
+            """, (*window, MAX_REPORTED_COHORTS))
+            for row in rows:
+                result = dict(row)
+                cohort_count = result.pop("cohort_count")
+                dimensions = tuple(row[key] for key in ("venue", "family", "revision"))
+                cohort = cohorts.setdefault(dimensions, {key: result[key] for key in (
+                    "venue", "family", "revision", "samples", "distinct_events", "latest_observed_at",
+                )})
+                if "horizons" not in cohort:
+                    cohort["horizons"] = _horizon_report()
+                horizon = str(result.pop("horizon_seconds"))
+                cohort["horizons"][horizon] = {key: value for key, value in result.items() if key not in cohort}
         return {"provenance": "public_market_quotes", "samples": samples,
-                "distinct_events": events, "horizons": horizons}
+                "distinct_events": events, "horizons": horizons, "cohort_count": cohort_count,
+                "cohorts": list(cohorts.values()), "window": {"start": start, "end": end}}
 
 
 class MarketSampler:
@@ -165,12 +309,16 @@ class MarketSampler:
 
     async def collect(self, event, family, symbols) -> int:
         pending = [symbol for symbol in dict.fromkeys(symbols)
-                   if not self.journal.has_capture(event["id"], self.market.exchange, symbol)]
+                   if not self.journal.has_capture(
+                       event["id"], self.market.exchange, symbol, revision=event["revision"],
+                   )]
         books = await load_fresh_quotes(self.market, pending)
         now = time.time()
         recorded = sum(self.journal.record(event, family, book, as_of=now) for book in books.values())
-        if recorded:
-            emit({"type": "market_quote_evidence", "samples_added": recorded})
+        if pending:
+            emit({"type": "market_quote_evidence", "venue": self.market.exchange, "event_id": event["id"],
+                  "family": family, "revision": event["revision"], "requested": len(pending), "fresh": len(books),
+                  "missing": len(pending) - len(books), "samples_added": recorded})
         return recorded
 
     async def sample_due(self) -> int:
@@ -178,8 +326,9 @@ class MarketSampler:
         books = await load_fresh_quotes(self.market, symbols)
         now = time.time()
         observed = sum(self.journal.observe(book, as_of=now) for book in books.values())
-        if observed:
-            emit({"type": "market_quote_evidence", "horizons_observed": observed})
+        if symbols:
+            emit({"type": "market_quote_evidence", "venue": self.market.exchange, "requested": len(symbols),
+                  "fresh": len(books), "missing": len(symbols) - len(books), "horizons_observed": observed})
         return observed
 
     async def run(self):

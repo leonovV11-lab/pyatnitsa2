@@ -151,6 +151,35 @@ class LiveMarketTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result)
         self.assertIn("BTC", reason)
 
+    async def test_benchmark_matches_the_quote_currency_on_the_same_venue(self):
+        symbol = "ETH/USDC"
+        for timeframe, seconds in (("5m", 300), ("15m", 900)):
+            self.market.frames[symbol, timeframe] = candles(seconds)
+            self.market.frames["BTC/USDC", timeframe] = candles(seconds)
+        evidence, reason = await observe_reaction(self.market, symbol, NOW - 500)
+        self.assertEqual(reason, "")
+        assert evidence is not None
+        self.assertEqual((evidence["venue"], evidence["benchmark_symbol"], evidence["quote_asset"]),
+                         ("okx", "BTC/USDC", "USDC"))
+
+    async def test_unavailable_or_self_quoted_benchmark_never_falls_back_to_usdt(self):
+        with patch.object(self.market, "candles", wraps=self.market.candles) as fetch:
+            evidence, reason = await observe_reaction(self.market, "ETH/BTC", NOW - 500)
+            self.assertIsNone(evidence)
+            self.assertIn("BTC", reason)
+            fetch.assert_not_awaited()
+
+        async def only_instrument(symbol, timeframe, _limit):
+            if symbol != "ETH/USDC":
+                raise MarketError("benchmark not available on this venue")
+            return candles(300 if timeframe == "5m" else 900)
+
+        with patch.object(self.market, "candles", side_effect=only_instrument) as fetch:
+            evidence, reason = await observe_reaction(self.market, "ETH/USDC", NOW - 500)
+        self.assertIsNone(evidence)
+        self.assertIn("BTC/USDC", reason)
+        self.assertNotIn("BTC/USDT", {call.args[0] for call in fetch.await_args_list})
+
     async def test_market_unavailability_returns_watch_reason(self):
         with patch.object(self.market, "candles", side_effect=MarketError("Data unavailable")):
             result, reason = await self.inspect()

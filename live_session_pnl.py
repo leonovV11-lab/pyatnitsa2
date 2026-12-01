@@ -3,15 +3,19 @@
 import asyncio
 import base64
 import hmac
+import math
 import os
 import re
 from collections import defaultdict, deque
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation, localcontext
 from urllib.parse import urlencode
 
 import aiohttp
+
+from market import valid_asset_code
 
 _PATH = "/api/v5/trade/fills-history"
 _BALANCE_PATH = "/api/v5/account/balance"
@@ -34,12 +38,29 @@ class QuotePnl:
 
 
 @dataclass(frozen=True)
+class RealizedFlow:
+    stamp: float
+    currency: str
+    symbol: str
+    fill_id: str
+    amount: Decimal
+
+    @property
+    def value(self) -> Decimal:
+        return self.amount
+
+
+@dataclass(frozen=True)
 class SessionPnl:
     realized: Decimal
     open_cost: Decimal
     closed_fills: int
     excluded: tuple[str, ...]
     other_quotes: tuple[QuotePnl, ...] = ()
+    flows: tuple[RealizedFlow, ...] = ()
+
+
+FeeRates = Mapping[tuple[str, str, float], Decimal]
 
 
 def _number(value) -> Decimal:
@@ -55,19 +76,27 @@ def _bill_id(row) -> int:
     return int(value)
 
 
-def _match_pair(base, quote, rows):
+def _match_pair(base: str, quote: str, rows, fee_rates: FeeRates | None):
     lots = deque()
-    realized, closed_fills = _ZERO, 0
+    flows = []
     for row in rows:
         qty, price, fee = (_number(row.get(field)) for field in ("fillSz", "fillPx", "fee"))
         side, currency = row.get("side"), row.get("feeCcy")
-        if qty <= 0 or price <= 0 or (fee and currency not in {base, quote}):
-            raise ValueError("Unpriced fee or invalid fill")
+        if qty <= 0 or price <= 0:
+            raise ValueError("Invalid fill")
+        stamp = int(row["fillTime"]) / 1000
         amount = _number(row["fillQuoteQty"]) if "fillQuoteQty" in row else qty * price
         if amount <= 0:
             raise ValueError("Invalid execution notional")
         base_fee = fee if currency == base else _ZERO
         quote_fee = fee if currency == quote else _ZERO
+        if fee and currency not in (base, quote):
+            if not valid_asset_code(currency):
+                raise ValueError("Invalid fee currency")
+            rate = fee_rates.get((currency, quote, stamp)) if fee_rates is not None else None
+            if rate is None or not rate.is_finite() or rate <= 0:
+                raise ValueError("Unpriced fee")
+            quote_fee = fee * rate
         if side == "buy":
             quantity, cost = qty + base_fee, amount - quote_fee
             if quantity <= 0 or cost <= 0:
@@ -87,21 +116,25 @@ def _match_pair(base, quote, rows):
                 proceeds -= basis
                 if consumed < quantity:
                     lots.appendleft((quantity - consumed, cost - basis))
-            realized += proceeds
-            closed_fills += 1
+            flows.append(RealizedFlow(stamp, quote, f"{base}/{quote}", row["billId"], proceeds))
         else:
             raise ValueError("Unsupported fill side")
-    return realized, sum((cost for _, cost in lots), _ZERO), closed_fills
+    return sum((cost for _, cost in lots), _ZERO), flows
 
 
-def calculate_pnl(rows, *, start: float, end: float) -> SessionPnl:
+def calculate_pnl(rows, *, start: float, end: float, fee_rates: FeeRates | None = None) -> SessionPnl:
     """Compute FIFO PnL in each quote currency from in-window spot fills."""
+    if not math.isfinite(start) or not math.isfinite(end) or not 0 <= start <= end:
+        raise FillHistoryUnavailable("Invalid execution report window")
     by_bill = {}
     for row in rows:
         if not isinstance(row, dict) or row.get("instType") != "SPOT":
             raise FillHistoryUnavailable("Invalid spot fill")
         instrument = row.get("instId")
-        if not isinstance(instrument, str) or not re.fullmatch(r"[A-Z0-9]{1,24}-[A-Z0-9]{1,24}", instrument):
+        if not isinstance(instrument, str):
+            raise FillHistoryUnavailable("Missing spot instrument")
+        base, separator, quote = instrument.partition("-")
+        if not separator or not valid_asset_code(base) or not valid_asset_code(quote):
             raise FillHistoryUnavailable("Missing spot instrument")
         raw_time = row.get("fillTime")
         if not isinstance(raw_time, str) or not re.fullmatch(r"[0-9]{1,16}", raw_time):
@@ -110,17 +143,19 @@ def calculate_pnl(rows, *, start: float, end: float) -> SessionPnl:
         if not start <= stamp / 1000 <= end:
             continue
         bill = _bill_id(row)
-        previous = by_bill.get(bill)
+        identity = (instrument, bill)
+        previous = by_bill.get(identity)
         if previous is not None and previous[1] != row:
             raise FillHistoryUnavailable("Conflicting fill identifiers")
-        by_bill[bill] = (stamp, row)
+        by_bill[identity] = (stamp, row)
 
     by_instrument = defaultdict(list)
-    for _, (_, row) in sorted(by_bill.items(), key=lambda item: (item[1][0], item[0])):
+    for _, (_, row) in sorted(by_bill.items(), key=lambda item: (item[1][0], item[0][1])):
         by_instrument[row["instId"]].append(row)
 
     totals = {}
     excluded = []
+    all_flows = []
     with localcontext() as ctx:
         ctx.prec = 60
         for instrument, fills in sorted(by_instrument.items()):
@@ -128,20 +163,38 @@ def calculate_pnl(rows, *, start: float, end: float) -> SessionPnl:
             try:
                 if base == quote or any(row.get("tradeQuoteCcy") not in (None, "", quote) for row in fills):
                     raise ValueError("Ambiguous quote currency")
-                pnl, cost, closed = _match_pair(base, quote, fills)
+                cost, flows = _match_pair(base, quote, fills, fee_rates)
             except (ValueError, InvalidOperation):
                 excluded.append(instrument)
                 continue
+            all_flows.extend(flows)
+            pnl = sum((flow.amount for flow in flows), _ZERO)
             previous = totals.get(quote, QuotePnl(quote, _ZERO, _ZERO, 0))
             totals[quote] = QuotePnl(quote, previous.realized + pnl, previous.open_cost + cost,
-                                     previous.closed_fills + closed)
+                                     previous.closed_fills + len(flows))
     usdt = totals.pop("USDT", QuotePnl("USDT", _ZERO, _ZERO, 0))
     return SessionPnl(usdt.realized, usdt.open_cost, usdt.closed_fills, tuple(excluded),
-                      tuple(totals[currency] for currency in sorted(totals)))
+                      tuple(totals[currency] for currency in sorted(totals)),
+                      tuple(sorted(all_flows, key=lambda flow: (flow.stamp, int(flow.fill_id)))))
 
 
-async def read_okx_fills(request, *, start: float, instrument: str | None = None, order: str | None = None) -> list[dict]:
+def realized_flows(rows, *, start: float = 0, end: float,
+                   fee_rates: FeeRates | None = None) -> tuple[RealizedFlow, ...]:
+    """Return dated net realizations, carrying the input's earlier FIFO inventory forward."""
+    if not math.isfinite(start) or not 0 <= start <= end:
+        raise FillHistoryUnavailable("Invalid execution report window")
+    result = calculate_pnl(rows, start=0, end=end, fee_rates=fee_rates)
+    if result.excluded:
+        raise FillHistoryUnavailable("Incomplete execution or fee valuation history")
+    return tuple(flow for flow in result.flows if flow.stamp >= start)
+
+
+async def read_okx_fills(
+    request, *, start: float, end: float | None = None, instrument: str | None = None, order: str | None = None,
+) -> list[dict]:
     params = {"instType": "SPOT", "begin": str(int(start * 1000)), "limit": str(_PAGE_SIZE)}
+    if end is not None:
+        params["end"] = str(int(end * 1000))
     if instrument is not None:
         params["instId"] = instrument
     if order is not None:
@@ -185,7 +238,8 @@ class OkxFills:
         return await self._read_private(_PATH, params)
 
     async def _read_private(self, endpoint, params):
-        if endpoint not in {_PATH, _BALANCE_PATH}:
+        if endpoint not in {_PATH, _BALANCE_PATH, "/api/v5/trade/order", "/api/v5/account/config",
+                            "/api/v5/account/trade-fee"}:
             raise ValueError("Unsupported private read endpoint")
         path = f"{endpoint}?{urlencode(params)}"
         stamp = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -215,7 +269,7 @@ class OkxFills:
             raise FillHistoryUnavailable("Session starts outside fill coverage")
         try:
             async with asyncio.timeout(8):
-                rows = await read_okx_fills(self._request, start=start)
+                rows = await read_okx_fills(self._request, start=start, end=end)
         except TimeoutError:
             raise FillHistoryUnavailable("Fill history retrieval timed out") from None
         return calculate_pnl(rows, start=start, end=end)

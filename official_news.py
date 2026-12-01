@@ -12,6 +12,7 @@ from email.utils import parsedate_to_datetime
 from functools import cache
 from hashlib import sha256
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
+from weakref import WeakKeyDictionary
 from xml.etree import ElementTree
 
 import aiohttp
@@ -51,6 +52,20 @@ class NewsItem:
     published_at: float
     fetched_at: float
     revision: str
+    transport: str = "primary_rss"
+    primary_status: str = "ok"
+    verified_at: float | None = None
+
+
+@dataclass
+class _SourceTransport:
+    transport: str | None = None
+    primary_status: str = "unchecked"
+    last_verified_at: float | None = None
+    last_verified_transport: str | None = None
+
+
+_source_transports: WeakKeyDictionary[aiohttp.ClientSession, dict[str, _SourceTransport]] = WeakKeyDictionary()
 
 
 SOURCES = (
@@ -134,8 +149,28 @@ def _published_at(raw: str) -> float | None:
 def _digest(*values: str | float) -> str:
     return sha256(json.dumps(values, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
+
 def _bls_cpi_id(published: float) -> str:
     return _digest("bls", "cpi", published)
+
+
+def _release_id(entry: ElementTree.Element, source: NewsSource, atom: str, url: str, stamp: float) -> str:
+    if source.feed_url == _BLS_FEED:
+        return _bls_cpi_id(stamp)
+    if source.reuse_article_url:
+        return _digest(source.slug, url, stamp)
+    guid = entry.find("guid") if not atom else None
+    raw_id = _text(entry, f"{atom}id" if atom else "guid")
+    canonical = _article_url(raw_id, source) if raw_id.startswith(("/", "http://", "https://")) else ""
+    if canonical:
+        # A first-party permalink is stronger evidence than identical copy,
+        # headline, or timestamp on separate official documents.
+        return _digest(source.slug, canonical)
+    if (atom or (guid is not None and (guid.get("isPermaLink") or "").lower() == "false")) and (
+        re.fullmatch(r"[a-zA-Z0-9_.:-]{1,180}", raw_id)
+    ):
+        return _digest(source.slug, "publisher_release", raw_id, stamp)
+    return _digest(source.slug, url)
 
 
 def _item_from_entry(
@@ -159,12 +194,12 @@ def _item_from_entry(
     stamp = _published_at(published) if published else None
     if not url or stamp is None or not 0 < stamp <= fetched_at:
         return None
-    # BLS republishes some recurring releases at a fixed latest-release URL.
-    identity = _digest(source.slug, url, stamp) if source.reuse_article_url else _digest(source.slug, url)
-    if source.feed_url == _BLS_FEED:
-        identity = _bls_cpi_id(stamp)
-    return NewsItem(id=identity, source=source.slug, publisher=source.publisher, title=title[:500], url=url,
-                    published_at=stamp, fetched_at=fetched_at, revision=_digest(title, stamp, details, updated))
+    return NewsItem(
+        id=_release_id(entry, source, atom, url, stamp), source=source.slug, publisher=source.publisher,
+        title=title[:500], url=url, published_at=stamp, fetched_at=fetched_at,
+        revision=_digest(title, stamp, details, updated), transport="primary_atom" if atom else "primary_rss",
+        verified_at=fetched_at,
+    )
 
 
 def parse_feed(payload: bytes, source: NewsSource, *, fetched_at: float) -> list[NewsItem]:
@@ -262,17 +297,47 @@ async def _fetch_verified_source(session: aiohttp.ClientSession, source: NewsSou
     return [NewsItem(
         _bls_cpi_id(release.published_at), source.slug, source.publisher,
         release.headline, release.url, release.published_at, time.time(), release.revision,
+        transport="dol_pdf_archive", primary_status=status, verified_at=release.verified_at,
     )], "ok"
+
+
+def source_transport_status(session: aiohttp.ClientSession | None, *, as_of: float) -> dict[str, dict]:
+    """Describe current transport and previous verification without changing feed health."""
+    if session is None:
+        return {}
+    return {
+        slug: {
+            "transport": state.transport,
+            "primary_status": state.primary_status,
+            "last_verified_transport": state.last_verified_transport,
+            "last_verified_at": state.last_verified_at,
+            "verification_age_seconds": as_of - state.last_verified_at
+            if state.last_verified_at is not None and as_of >= state.last_verified_at else None,
+        }
+        for slug, state in _source_transports.get(session, {}).items()
+    }
 
 
 async def fetch_official_news(
     session: aiohttp.ClientSession, *, sources: tuple[NewsSource, ...] = SOURCES,
 ) -> tuple[list[NewsItem], dict[str, str]]:
     batches = await asyncio.gather(*(_fetch_verified_source(session, source) for source in sources))
-    items: list[NewsItem] = []
+    items: dict[str, NewsItem] = {}
     health: dict[str, str] = {}
+    transports = _source_transports.setdefault(session, {})
     for source, (batch, status) in zip(sources, batches, strict=True):
-        items.extend(batch)
+        for item in batch:
+            if item.id not in items or items[item.id].published_at < item.published_at:
+                items[item.id] = item
+        if health.get(source.slug) == "ok" and status != "ok":
+            continue
         health[source.slug] = status
-    items.sort(key=lambda item: (item.published_at, item.id), reverse=True)
-    return items, health
+        state = transports.setdefault(source.slug, _SourceTransport())
+        state.transport = batch[0].transport if batch else None
+        state.primary_status = batch[0].primary_status if batch else status
+        if batch and (verified := batch[0].verified_at) is not None and (
+            state.last_verified_at is None or verified >= state.last_verified_at
+        ):
+            state.last_verified_at = verified
+            state.last_verified_transport = state.transport
+    return sorted(items.values(), key=lambda item: (item.published_at, item.id), reverse=True), health

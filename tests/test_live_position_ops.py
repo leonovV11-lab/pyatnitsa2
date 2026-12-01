@@ -1,5 +1,6 @@
 import time
 import unittest
+from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,7 +9,14 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from test_news_live import release, technical_plan
 
-from live_execution_ledger import ExecutionLedger, Fill
+from live_account_risk import AccountScope
+from live_execution_ledger import (
+    ExecutionLedger,
+    Fill,
+    OrderState,
+    PositionError,
+    VerifiedAccount,
+)
 from live_position_ops import PositionOperations, _fixed, _modeled_size
 from live_session import SessionJournal
 from live_telegram import DeliveryResult
@@ -17,9 +25,9 @@ from market import InstrumentRules, Market, MarketError, OrderBook
 from news_live import LiveJournal, LiveMonitor
 
 
-def start_session(journal, venue, first, now, *, holdings="Нет активов"):
+def start_session(journal, venue, first, now, *, holdings="Нет активов", budget=100):
     journal.handle("owner", first, "/start", as_of=now)
-    journal.handle("owner", first + 1, f"{venue}, 100 USDT, 20м", as_of=now)
+    journal.handle("owner", first + 1, f"{venue}, {budget} USDT, 20м", as_of=now)
     journal.handle("owner", first + 2, holdings, as_of=now)
     journal.handle("owner", first + 3, "Начать", as_of=now)
     active = journal.active("owner", as_of=now)
@@ -43,9 +51,16 @@ class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
             live.telegram.finish_send(card["id"], DeliveryResult("sent", message_id=9), now)
             ledger = ExecutionLedger(live.connect)
             reader = Mock(spec=BinanceVenueReader, account="binance-account")
+            reader.verified_account = AsyncMock(
+                return_value=VerifiedAccount("binance", "binance-account", "uid:" + "a" * 64),
+            )
             buy = Fill("1", "11", "buy", Decimal(1), Decimal(100), Decimal("-0.1"), "USDT", now + 1)
             sell = Fill("2", "12", "sell", Decimal(1), Decimal(103), Decimal("-0.1"), "USDT", now + 70)
             reader.read = AsyncMock(side_effect=[[buy, sell], [buy], [sell], [sell]])
+            reader.order_state = AsyncMock(side_effect=[
+                OrderState("11", "buy", Decimal(0), True, now, Decimal(1)),
+                OrderState("12", "sell", Decimal(0), True, now, Decimal(1)),
+            ])
             ops = PositionOperations(ledger, sessions, "owner", {}, {"binance": reader}, live.setup_current)
             signal = card["id"]
 
@@ -69,8 +84,11 @@ class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
             assert closed is not None
             self.assertIn("закрыта", closed.text)
             self.assertFalse(ledger.open_positions("owner"))
-            self.assertIn("+2.8", ops.report(current))
-            self.assertIn("Привязано входов 0/0", ops.report(following))
+            with patch("live_position_ops.time.time", return_value=now + 71):
+                ended = sessions.reportable("owner", as_of=now + 71, session_id=current.id)
+                assert ended is not None
+                self.assertIn("После срока сессии · реализовано +2.8 USDT", ops.report(ended))
+                self.assertIn("доставлено 0 · привязано 0", ops.report(following))
 
     async def test_scan_follows_okx_binance_okx_across_confirmed_sessions(self):
         now = time.time()
@@ -139,7 +157,7 @@ class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
     def test_order_plan_respects_tick_minimum_and_actual_depth(self):
         rules = InstrumentRules("okx", "BTC/USDT", "BTC-USDT", "BTC", "USDT", Decimal("0.5"),
                                 Decimal("0.1"), Decimal("0.1"), None, min_notional=Decimal(5))
-        book = OrderBook("BTC/USDT", "okx", ((Decimal("99.5"), Decimal(1)),),
+        book = OrderBook("BTC/USDT", "okx", ((Decimal("99.75"), Decimal(1)),),
                          ((Decimal(100), Decimal("0.2")), (Decimal("100.5"), Decimal("0.8"))),
                          time.time(), None)
         plan = {"entry_min": 99, "entry_max": 100.49, "stop": 97.4, "tp1": 103, "tp2": 106,
@@ -155,18 +173,96 @@ class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as folder:
             journal = LiveJournal(Path(folder) / "live.sqlite3")
             sessions = SessionJournal(journal.connect)
-            ops = PositionOperations(ExecutionLedger(journal.connect), sessions, "owner", {}, {}, journal.setup_current)
+            active = start_session(sessions, "OKX", 1, now, budget=350)
+            scope = AccountScope("owner", "okx", "uid:" + "b" * 64)
+            ops = PositionOperations(ExecutionLedger(journal.connect), sessions, "owner", {}, {}, lambda *_: True)
             rules = InstrumentRules("okx", "BTC/USDT", "BTC-USDT", "BTC", "USDT", Decimal("0.5"),
                                     Decimal("0.1"), Decimal("0.1"), None)
-            book = OrderBook("BTC/USDT", "okx", ((Decimal("99.5"), Decimal(1)),), ((Decimal(100), Decimal(1)),),
+            book = OrderBook("BTC/USDT", "okx", ((Decimal("99.75"), Decimal(1)),), ((Decimal(100), Decimal(1)),),
                              now, None)
             plan = {"entry_min": 99, "entry_max": 100, "stop": 97, "tp1": 103, "tp2": 106,
                     "fee_rate": 0.001, "extra_cost_per_side": 0.001}
             first = {"id": "first", "expires_at": now + 30, "plan": plan}
             second = {**first, "id": "second"}
-            arguments = (1, Decimal(350), rules, book, Decimal(65), Decimal(1), Decimal(0), Decimal(0))
-            result = ops._reserve(first, *arguments)
-            self.assertEqual(result[1], Decimal("0.6"))
-            self.assertEqual(ops._reserve(first, *arguments), result)
+            arguments = (active, scope, rules, book, plan, Decimal(65), {"USDT": Decimal(1)}, now)
+            model, version = ops._reserve(first, *arguments)
+            self.assertEqual(model.quantity, Decimal("0.6"))
+            self.assertEqual(ops._reserve(first, *arguments), (model, version))
             with self.assertRaises(MarketError):
                 ops._reserve(second, *arguments)
+
+    async def test_partial_remainder_survives_expiry_and_sizing_waits_for_fresh_sync(self):
+        now = time.time()
+        with TemporaryDirectory() as folder:
+            live = LiveJournal(Path(folder) / "live.sqlite3")
+            sessions = SessionJournal(live.connect)
+            active = start_session(sessions, "OKX", 1, now, budget=350)
+            scope = AccountScope("owner", "okx", "uid:" + "c" * 64)
+            market = Market(None, "okx")
+            ledger = ExecutionLedger(live.connect)
+            ops = PositionOperations(ledger, sessions, "owner", {"okx": market}, {}, lambda *_: True)
+            rules = InstrumentRules("okx", "BTC/USDT", "BTC-USDT", "BTC", "USDT", Decimal("0.5"),
+                                    Decimal("0.1"), Decimal("0.1"), None)
+            book = OrderBook("BTC/USDT", "okx", ((Decimal("99.75"), Decimal(1)),), ((Decimal(100), Decimal(3)),),
+                             now, None)
+            plan = {"entry_min": 99, "entry_max": 100, "stop": 92, "tp1": 113, "tp2": 125,
+                    "fee_rate": 0.001, "extra_cost_per_side": 0.001}
+            first = {"id": "first", "expires_at": now + 30, "plan": plan}
+            second = {**first, "id": "second"}
+            args = (active, scope, rules, book, plan, Decimal(70), {"USDT": Decimal(1)}, now)
+            model, version = ops._reserve(first, *args)
+            ops.risk.mark_shown("owner", "first", version, now)
+            fill = Fill("1", "11", "buy", Decimal("0.2"), Decimal(100), Decimal(0), "", now)
+            ledger.bind("owner", "first", active.id, "okx", "BTC/USDT", scope.account, "buy", [fill],
+                        start=now - 5, order_state=OrderState(
+                            "11", "buy", model.quantity - fill.quantity, False, now, fill.quantity,
+                            now - 1, limit_price=model.price,
+                        ))
+            with closing(ledger.connect()) as db, db:
+                db.execute("UPDATE signal_size_reservations SET expires_at=?", (now - 1,))
+            with self.assertRaisesRegex(PositionError, "Сверка открытых позиций неполна"):
+                ops._reserve(second, *args)
+            with closing(ledger.connect()) as db, db:
+                db.execute("INSERT INTO execution_sync VALUES(?,?,?,?,?,?,?)",
+                           ("owner", "okx", scope.account, now, now, 2, 2))
+            with self.assertRaises(MarketError):
+                ops._reserve(second, *args)
+            link, = ledger.linked_orders("owner", "first")
+            ledger.refresh(link, [], OrderState("11", "buy", Decimal(0), True, now, Decimal("0.2")))
+            smaller, _ = ops._reserve(second, *args)
+            self.assertGreaterEqual(smaller.quantity, Decimal("0.2"))
+
+    async def test_unlinked_sale_is_remembered_and_requires_owner_choice(self):
+        now = time.time() - 2
+        with TemporaryDirectory() as folder:
+            live = LiveJournal(Path(folder) / "live.sqlite3")
+            sessions = SessionJournal(live.connect)
+            active = start_session(sessions, "Binance", 1, now)
+            event = live.observe(release(now))
+            assert event is not None
+            card = live.issue_setup(event, "binance", "BTC/USDT", technical_plan(now), as_of=now,
+                                    telegram_route="owner", session=active)
+            assert card is not None
+            live.telegram.claim_send("owner", now)
+            live.telegram.finish_send(card["id"], DeliveryResult("sent", message_id=9), now)
+            ledger = ExecutionLedger(live.connect)
+            position = ledger.bind(
+                "owner", card["id"], active.id, "binance", "BTC/USDT", "uid:" + "d" * 64, "buy",
+                [Fill("1", "10", "buy", Decimal(1), Decimal(100), Decimal(0), "", now + 1)],
+                start=now,
+            )
+            reader = Mock(spec=BinanceVenueReader)
+            reader.read = AsyncMock(return_value=[
+                Fill("2", "11", "sell", Decimal(1), Decimal(101), Decimal(0), "", now + 1.5),
+            ])
+            ops = PositionOperations(ledger, sessions, "owner", {}, {"binance": reader}, live.setup_current)
+            self.assertTrue(await ops._find_sales(reader, [position]))
+            self.assertTrue(await ops._find_sales(reader, [position]))
+            self.assertEqual(ops.notices.health("owner"), {"pending": 1})
+            notice = ops.notices.claim("owner", as_of=time.time())
+            assert notice is not None
+            self.assertEqual(len(notice.payload["choices"]), 2)
+            self.assertEqual(ledger.orders("owner", card["id"]), [("10", "buy")])
+            reply = await ops.callback(notice.payload["choices"][1][1], 9)
+            assert reply is not None
+            self.assertIn("относится к другой сделке", reply.text)

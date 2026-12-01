@@ -39,6 +39,7 @@ class LaborRelease:
     headline: str
     published_at: float
     revision: str
+    verified_at: float | None = None
 
 
 class _CpiLinks(HTMLParser):
@@ -86,7 +87,7 @@ def read_release_header(page: str, path: str, *, as_of: float) -> LaborRelease:
         raise ValueError("BLS release is not yet public")
     return LaborRelease(
         _ORIGIN + path, f"Consumer Price Index — {headline[1].title()} {headline[2]}",
-        event_time, sha256(text.encode("utf-8")).hexdigest(),
+        event_time, sha256(text.encode("utf-8")).hexdigest(), verified_at=as_of,
     )
 
 
@@ -206,8 +207,12 @@ def cached_labor_cpi(session: aiohttp.ClientSession) -> LaborRelease | None:
     now = time.monotonic()
     pending = state.pending
     if pending is not None and pending.done():
-        state.last = pending.result() if not pending.cancelled() and pending.exception() is None else None
-        state.last_verified = now
+        release = pending.result() if not pending.cancelled() and pending.exception() is None else None
+        if release is not None:
+            state.last = release
+            # A healthy archive check confirms its current document path. The
+            # release retains the actual time its PDF contents were verified.
+            state.last_verified = now
         state.pending = None
     if state.pending is None and now - state.last_started >= _RECHECK_SECONDS:
         state.last_started = now

@@ -2,13 +2,20 @@ import asyncio
 import gzip
 import ssl
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import cast
 from unittest.mock import patch
 
 from aiohttp import ClientSession
 
-from official_news import SOURCES, NewsSource, fetch_official_news, parse_feed
+from official_news import (
+    SOURCES,
+    NewsSource,
+    fetch_official_news,
+    parse_feed,
+    source_transport_status,
+)
 
 NVIDIA = NewsSource(
     "nvidia", "NVIDIA Newsroom", "https://nvidianews.nvidia.com/cats/press_release.xml",
@@ -108,6 +115,26 @@ class ParseOfficialFeedTests(unittest.TestCase):
             parse_feed('<!DOCTYPE rss [<!ENTITY x "text">]><rss>&x;</rss>'.encode("utf-16le"), NVIDIA, fetched_at=NOW)
         with self.assertRaises(ValueError):
             parse_feed(b"<html><head></head></html>", NVIDIA, fetched_at=NOW)
+
+    def test_publisher_release_guid_merges_aliases_without_merging_distinct_guids(self):
+        def numbered(path, release):
+            return entry(path).replace("</item>", f"<guid isPermaLink='false'>{release}</guid></item>")
+
+        first = numbered("/news/first-copy", "release-2026-77")
+        alias = numbered("/news/alternate-copy", "release-2026-77")
+        second = numbered("/news/distinct-release", "release-2026-78")
+        same, = parse_feed(rss(alias), NVIDIA, fetched_at=NOW)
+        originals = parse_feed(rss(first, alias, second), NVIDIA, fetched_at=NOW)
+        self.assertEqual(len(originals), 2)
+        self.assertIn(same.id, {item.id for item in originals})
+        revised, = parse_feed(rss(alias.replace("First version", "Corrected")), NVIDIA, fetched_at=NOW)
+        self.assertEqual(same.id, revised.id)
+        self.assertNotEqual(same.revision, revised.revision)
+
+    def test_opaque_guid_reused_by_a_publisher_retains_occurrence_time(self):
+        original = entry().replace("</item>", "<guid isPermaLink='false'>current</guid></item>")
+        previous = original.replace("13:55:00", "12:00:00")
+        self.assertEqual(len(parse_feed(rss(original, previous), NVIDIA, fetched_at=NOW)), 2)
 
     def test_reused_release_link_keeps_separate_event_ids(self):
         source = NewsSource("bls", "BLS", "https://www.bls.gov/feed/cpi.rss", "www.bls.gov", "/news.release/", True)
@@ -214,6 +241,20 @@ class ParseOfficialFeedTests(unittest.TestCase):
 
 
 class FetchOfficialFeedTests(unittest.IsolatedAsyncioTestCase):
+    async def test_publisher_release_id_deduplicates_two_verified_feed_transports(self):
+        alternate = replace(NVIDIA, feed_url=f"https://{NVIDIA.article_host}/another-feed.rss")
+        first = entry().replace("</item>", "<guid isPermaLink='false'>release-42</guid></item>")
+        second = entry(NVIDIA.path_prefix + "alternate-release-url").replace(
+            "</item>", "<guid isPermaLink='false'>release-42</guid></item>",
+        )
+        session = Session({NVIDIA.feed_url: Response(200, rss(first)),
+                           alternate.feed_url: Response(200, rss(second))})
+        with patch("official_news.time.time", return_value=NOW):
+            items, health = await fetch_official_news(cast(ClientSession, session), sources=(NVIDIA, alternate))
+        self.assertEqual(health, {"nvidia": "ok"})
+        self.assertEqual(len(items), 1)
+        self.assertEqual(len(session.calls), 2)
+
     async def test_un_accepts_bounded_gzip_and_still_requires_official_dated_article(self):
         unpress = REGISTERED_SOURCES["unpress"]
         good = "/en/2026/sc16518.doc.htm"
@@ -268,6 +309,20 @@ class FetchOfficialFeedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(health, {"nvidia": "ok", "fed": "http_302"})
         self.assertEqual({url for url, _ in session.calls}, {NVIDIA.feed_url, FED.feed_url})
         self.assertTrue(all(options["allow_redirects"] is False for _, options in session.calls))
+
+    async def test_source_health_reports_last_verified_feed_after_failure(self):
+        session = Session({NVIDIA.feed_url: Response(200, rss(entry()))})
+        client = cast(ClientSession, session)
+        with patch("official_news.time.time", return_value=NOW):
+            await fetch_official_news(client, sources=(NVIDIA,))
+        session.responses[NVIDIA.feed_url] = Response(503)
+        await fetch_official_news(client, sources=(NVIDIA,))
+        state = source_transport_status(client, as_of=NOW + 23)["nvidia"]
+        self.assertIsNone(state["transport"])
+        self.assertEqual(state["last_verified_transport"], "primary_rss")
+        self.assertEqual(state["primary_status"], "http_503")
+        self.assertEqual(state["last_verified_at"], NOW)
+        self.assertEqual(state["verification_age_seconds"], 23)
 
     async def test_oversize_body_and_invalid_xml_get_health_errors(self):
         session = Session({NVIDIA.feed_url: Response(200, b"x" * 65), FED.feed_url: Response(200, b"<html/>")})
