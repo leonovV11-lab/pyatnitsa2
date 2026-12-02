@@ -25,6 +25,7 @@ from live_execution_ledger import ExecutionLedger
 from live_market_check import (
     FIFTEEN_MINUTES,
     FIVE_MINUTES,
+    minimum_order_exceeds_budget,
     observe_reaction,
     prepare_candidate,
     refresh_plan,
@@ -842,6 +843,10 @@ class LiveMonitor:
             plan, reason = await refresh_technical_setup(self.market, draft["setup"], fee_rate, quote=book)
             if plan is None:
                 self.watch(event, symbol, reason)
+                continue
+            if (session is not None and session.budget is not None
+                    and await minimum_order_exceeds_budget(self.market, symbol, plan, session.budget)):
+                self.watch(event, symbol, "minimum_order_exceeds_session_position_limit")
                 continue
             priced.append((plan, event, symbol, draft))
         priced.sort(key=lambda row: (-row[0]["stressed_ratio"], -row[3]["setup"].get("score", 0),

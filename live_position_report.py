@@ -19,13 +19,12 @@ from live_execution_ledger import (
     PositionValuation,
     execution_sync_is_fresh,
 )
-from live_session import _MOSCOW_TIME, Session, SessionJournal
+from live_session import _MOSCOW_TIME, DAILY_PROFIT_TARGET, Session, SessionJournal
 from live_session_pnl import RealizedFlow
 from market import DEFAULT_QUOTE_MAX_AGE
 
 _ZERO = Decimal(0)
 _REPORT_GROUPS = 6
-_DAILY_TARGET = Decimal("0.05")
 
 
 def _plain(value: Decimal, *, signed: bool = False) -> str:
@@ -327,7 +326,7 @@ def daily_target_report(
     with closing(ledger.connect()) as db, db:
         db.execute("BEGIN")
         budget = SessionJournal.first_budget(db, route, venue, start=day, end=as_of)
-        goal = budget * _DAILY_TARGET if budget else None
+        goal = budget * DAILY_PROFIT_TARGET if budget else None
         for position in ledger.positions(route, venue=venue, closed_since=day, db=db):
             fills = [Fill.from_record(row) for row in ledger.records(route, position.signal, db=db)]
             fills = [fill for fill in fills if fill.stamp <= as_of]
@@ -353,7 +352,8 @@ def daily_target_report(
         )
 
     if goal is not None and budget is not None:
-        lines.append(f"Бюджет первой сессии {_plain(budget)} USDT · ориентир 5% = {_plain(goal)} USDT.")
+        lines.append(f"Бюджет первой сессии {_plain(budget)} USDT · ориентир {DAILY_PROFIT_TARGET:.0%} = "
+                     f"{_plain(goal)} USDT.")
     else:
         lines.append("Для ориентира нужен бюджет первой подтверждённой сессии за сегодня.")
     if not read_configured:

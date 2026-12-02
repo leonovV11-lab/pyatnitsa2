@@ -22,11 +22,12 @@ from live_session_pnl import FillHistoryUnavailable, SessionPnl
 
 _SESSION_KEYS = {
     "balance": (("/stop",),),
+    "budget": (("/stop",),),
     "duration": (("30м", "1ч", "2ч"), (CUSTOM_TIME_BUTTON, "/stop")),
     "holdings": ((HOLDINGS_NONE_BUTTON, HOLDINGS_SKIP_BUTTON), ("/stop",)),
     "confirm": ((START_BUTTON, EDIT_BUTTON), ("/stop",)),
-    "active": (("/status", "/pnl"), ("/stop",)),
-    "ended": (("/start", "/pnl"),),
+    "active": (("/status", "/pnl", "/day"), ("/stop",)),
+    "ended": (("/start", "/pnl", "/day"),),
 }
 
 
@@ -63,7 +64,7 @@ class SessionAssistant:
         if phase == "venue":
             keys = (venues or tuple(venue_name(venue) for venue in self.journal.venues), ("/stop",))
         elif edit:
-            keys = (EDIT_FIELDS, ("/status", "/stop"))
+            keys = (EDIT_FIELDS[:3], EDIT_FIELDS[3:], ("/status", "/stop"))
         else:
             keys = _SESSION_KEYS.get(phase, (("/start", "/help"),))
         return ReplyKeyboardMarkup(keys, resize_keyboard=True)
@@ -93,7 +94,7 @@ class SessionAssistant:
             reply.session is not None and reply.session.venue is not None
             and reply.session.phase in {"confirm", "active"} and reply.session.venue not in self.read_venues
         ):
-            body += "\nДоступны сигналы и графики. Для фактического PnL нужно подключить чтение исполнений."
+            body += "\nСигналы и графики доступны. Для расчёта объёма и фактического PnL подключи Read биржи."
         return AssistantReply(
             body, self._keyboard(reply.session, venues=reply.venue_options, edit=reply.edit_options),
             wake=reply.event is not None,

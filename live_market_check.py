@@ -3,6 +3,7 @@
 import asyncio
 import math
 import time
+from decimal import Decimal
 
 from pandas import DataFrame
 
@@ -10,6 +11,7 @@ from market import DEFAULT_QUOTE_MAX_AGE, MarketError, Quote
 from strategies import (
     BASELINE,
     EXTRA_COST_PER_SIDE,
+    MAX_POSITION_FRACTION,
     MIN_NET_PAYOFF,
     build_levels,
     build_plan,
@@ -126,6 +128,20 @@ async def refresh_technical_setup(market, setup, fee_rate, *, quote: Quote | Non
             setup["event_known_at"] + MAX_EVENT_AGE,
         ),
     }, ""
+
+
+async def minimum_order_exceeds_budget(market, symbol: str, plan: dict, budget: Decimal) -> bool:
+    """Reject a USDT card only when the verified venue minimum cannot fit the position cap."""
+    if plan["quote_asset"] != "USDT":
+        return False
+    try:
+        rules = await market.instrument_rules(symbol)
+    except MarketError:
+        return False
+    if rules.quote != "USDT":
+        return False
+    minimum = max(rules.min_notional or Decimal(0), rules.min_quantity * Decimal(str(plan["entry_min"])))
+    return minimum > budget * Decimal(str(MAX_POSITION_FRACTION))
 
 
 def _event_bars(frame, event_known_at):

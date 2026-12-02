@@ -28,14 +28,16 @@ _CLOCK_TIME = re.compile(r"(?:(завтра)\s+)?до\s+([0-9]{1,2}):([0-9]{2})"
 _VENUE_ALIASES = {"окх": "okx", "оккс": "okx", "окикс": "okx", "бинанс": "binance"}
 _VENUE_NAMES = {"okx": "OKX", "binance": "Binance"}
 _VENUE_PROMPT = "Пятница на связи. На какой бирже сегодня торгуешь?"
-_BALANCE_PROMPT = "Сколько USDT выделяешь на эту сессию? Например, 100 или 25,50."
+_BALANCE_FIELD = "Баланс"
+_BUDGET_LIMIT_MESSAGE = "Бюджет больше указанного остатка. Введи сумму в пределах остатка."
+DAILY_PROFIT_TARGET = Decimal("0.05")
 CUSTOM_TIME_BUTTON = "Своё время"
 START_BUTTON = "Начать"
 EDIT_BUTTON = "Изменить"
 HOLDINGS_NONE_BUTTON = "Нет активов"
 HOLDINGS_SKIP_BUTTON = "Пропустить"
 _HOLDINGS_FIELD = "Стартовые активы"
-EDIT_FIELDS = ("Биржа", "Бюджет", "Время", _HOLDINGS_FIELD)
+EDIT_FIELDS = ("Биржа", _BALANCE_FIELD, "Бюджет", "Время", _HOLDINGS_FIELD)
 _DURATION_PROMPT = "Сколько работаем? Выбери готовый вариант или нажми «Своё время»."
 _CUSTOM_TIME_PROMPT = (
     "Напиши длительность, например 90 или 1ч 25м, либо время окончания по Москве, например «до 19:30».\n"
@@ -43,10 +45,10 @@ _CUSTOM_TIME_PROMPT = (
 )
 _HELP = "/start — начать или продолжить настройку.\n/status — состояние сессии.\n/stop — завершить сессию."
 
-SessionPhase = Literal["venue", "balance", "duration", "holdings", "confirm", "active", "ended"]
+SessionPhase = Literal["venue", "balance", "budget", "duration", "holdings", "confirm", "active", "ended"]
 SessionEvent = Literal["started", "stopped"]
 Holdings = tuple[tuple[str, Decimal | None], ...]
-_SESSION_COLUMNS = "id, phase, budget, started_at, ends_at, venue, duration_seconds, starting_holdings"
+_SESSION_COLUMNS = "id, phase, budget, started_at, ends_at, venue, duration_seconds, starting_holdings, available_usdt"
 
 
 @dataclass(frozen=True)
@@ -60,6 +62,7 @@ class Session:
     duration_seconds: int | None = None
     starting_holdings: Holdings | None = None
     holdings_answered: bool = False
+    available_usdt: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -84,7 +87,7 @@ def _draft_phase(session: Session) -> SessionPhase:
     if session.venue is None:
         return "venue"
     if session.budget is None:
-        return "balance"
+        return "balance" if session.available_usdt is None else "budget"
     if session.duration_seconds is None and session.ends_at is None:
         return "duration"
     if not session.holdings_answered:
@@ -93,14 +96,15 @@ def _draft_phase(session: Session) -> SessionPhase:
 
 
 def _restore(row, as_of: float) -> Session:
-    session_id, phase, budget, started_at, ends_at, venue, duration_seconds, stored_holdings = row
+    session_id, phase, budget, started_at, ends_at, venue, duration_seconds, stored_holdings, available = row
     data = json.loads(stored_holdings) if stored_holdings is not None else None
     holdings = (
         tuple((asset, Decimal(amount) if amount is not None else None) for asset, amount in data)
         if data is not None else None
     )
     session = Session(session_id, phase, Decimal(budget) if budget is not None else None,
-                      started_at, ends_at, venue, duration_seconds, holdings, stored_holdings is not None)
+                      started_at, ends_at, venue, duration_seconds, holdings, stored_holdings is not None,
+                      Decimal(available) if available is not None else None)
     if phase == "active" and ends_at <= as_of:
         return replace(session, phase="ended")
     if phase in {"balance", "duration"}:
@@ -124,6 +128,7 @@ def has_active_session(db: Connection, route: str, session_id: int, *, as_of: fl
 
 
 def _budget(text: str) -> Decimal | None:
+    text = re.sub(r"^(?:у меня|на балансе|доступно|на сессию|выделяю)\s+", "", text, flags=re.IGNORECASE)
     if not (match := _BALANCE.fullmatch(text)):
         return None
     amount = Decimal(match[1].replace(",", "."))
@@ -192,7 +197,12 @@ def _describe(session: Session | None) -> str:
     if session.phase == "venue":
         return _VENUE_PROMPT
     if session.phase == "balance":
-        return _BALANCE_PROMPT
+        assert session.venue is not None
+        return (f"Сколько свободных USDT у тебя сейчас на {venue_name(session.venue)}? "
+                "Если свободные средства в другой валюте, укажи их сумму в пересчёте на USDT.")
+    if session.phase == "budget":
+        assert session.available_usdt is not None
+        return f"Сколько USDT выделяешь на эту сессию из доступных {session.available_usdt:f}?"
     if session.phase == "duration":
         return _DURATION_PROMPT
     if session.phase == "holdings":
@@ -204,6 +214,8 @@ def _describe(session: Session | None) -> str:
     assert session.venue is not None and session.budget is not None
     label = venue_name(session.venue)
     balance = format(session.budget, "f")
+    available = f"Доступно {session.available_usdt:f} USDT по твоим данным. " if session.available_usdt is not None else ""
+    amounts = f"{available}Бюджет сессии {balance} USDT."
     if session.phase == "confirm":
         if session.duration_seconds is not None:
             timing = f"{session.duration_seconds // 60} мин с момента запуска"
@@ -211,11 +223,12 @@ def _describe(session: Session | None) -> str:
             assert session.ends_at is not None
             target = datetime.fromtimestamp(session.ends_at, _MOSCOW_TIME)
             timing = f"до {target:%d.%m %H:%M} МСК"
-        return f"{label} · спот · {balance} USDT · {timing}.\n{_holdings_text(session)} Начинаем?"
+        return (f"{label} · спот · {timing}.\n{amounts}\n{_holdings_text(session)}\n"
+                f"Дневной ориентир · +{DAILY_PROFIT_TARGET:.0%} от бюджета первой сессии · /day.\nНачинаем?")
     assert session.ends_at is not None and session.budget is not None
     deadline = datetime.fromtimestamp(session.ends_at, _MOSCOW_TIME)
     return (f"Сессия на {label} активна до {deadline:%d.%m %H:%M} МСК. "
-            f"Бюджет {balance} USDT. {_holdings_text(session)} Завершить можно командой /stop.")
+            f"{amounts} {_holdings_text(session)} Завершить можно командой /stop.")
 
 
 class SessionJournal:
@@ -230,7 +243,7 @@ class SessionJournal:
                     id INTEGER PRIMARY KEY, route TEXT NOT NULL,
                     phase TEXT NOT NULL CHECK (phase IN ('balance', 'duration', 'active', 'ended')),
                     budget TEXT, started_at REAL, ends_at REAL,
-                    venue TEXT, duration_seconds INTEGER, starting_holdings TEXT
+                    venue TEXT, duration_seconds INTEGER, starting_holdings TEXT, available_usdt TEXT
                 );
                 CREATE INDEX IF NOT EXISTS live_sessions_route_id ON live_sessions(route, id DESC);
                 CREATE INDEX IF NOT EXISTS live_sessions_due ON live_sessions(route, ends_at)
@@ -249,6 +262,8 @@ class SessionJournal:
                 db.execute("ALTER TABLE live_sessions ADD COLUMN duration_seconds INTEGER")
             if "starting_holdings" not in columns:
                 db.execute("ALTER TABLE live_sessions ADD COLUMN starting_holdings TEXT")
+            if "available_usdt" not in columns:
+                db.execute("ALTER TABLE live_sessions ADD COLUMN available_usdt TEXT")
 
     def get(self, route: str, *, as_of: float) -> Session | None:
         """Return the latest session on this route with its effective phase."""
@@ -366,10 +381,11 @@ class SessionJournal:
         )
         db.execute(
             "UPDATE live_sessions SET phase=?, venue=?, budget=?, duration_seconds=?, ends_at=?, "
-            "starting_holdings=? WHERE id=?",
+            "starting_holdings=?, available_usdt=? WHERE id=?",
             (phase, session.venue, str(session.budget) if session.budget is not None else None,
              session.duration_seconds, session.ends_at,
-             json.dumps(snapshot, ensure_ascii=False) if session.holdings_answered else None, session.id),
+             json.dumps(snapshot, ensure_ascii=False) if session.holdings_answered else None,
+             str(session.available_usdt) if session.available_usdt is not None else None, session.id),
         )
         return self._reply(db, route, replace(session, phase=_draft_phase(session)))
 
@@ -381,7 +397,10 @@ class SessionJournal:
             if token == EDIT_BUTTON.casefold():
                 return SessionReply("Что поменяем?", session, edit_options=True)
             if token == "биржа":
-                return self._save(db, route, replace(session, venue=None, starting_holdings=None, holdings_answered=False))
+                return self._save(db, route, replace(session, venue=None, budget=None, available_usdt=None,
+                                                     starting_holdings=None, holdings_answered=False))
+            if token == _BALANCE_FIELD.casefold():
+                return self._save(db, route, replace(session, available_usdt=None, budget=None))
             if token == "бюджет":
                 return self._save(db, route, replace(session, budget=None))
             if token == "время":
@@ -394,21 +413,29 @@ class SessionJournal:
         if chosen in self.venues:
             settings = replace(session, venue=chosen)
             if chosen != session.venue:
-                settings = replace(settings, starting_holdings=None, holdings_answered=False)
+                settings = replace(settings, budget=None, available_usdt=None,
+                                   starting_holdings=None, holdings_answered=False)
             if separator:
                 more = remainder.strip()
                 if match := _BUDGET_AND_TIME.fullmatch(more):
                     if (amount := _budget(match[1].strip())) is not None:
+                        if settings.available_usdt is not None and amount > settings.available_usdt:
+                            return self._reply(db, route, session, _BUDGET_LIMIT_MESSAGE)
                         settings = replace(settings, budget=amount)
                     more = (match[2] or "").strip()
                 if more and (timing := _time_limit(more, as_of)) is not None:
                     settings = replace(settings, duration_seconds=timing[0], ends_at=timing[1])
             return self._save(db, route, settings)
 
-        if session.phase == "balance":
-            if (amount := _budget(text)) is not None:
-                return self._save(db, route, replace(session, budget=amount))
-            return self._reply(db, route, session, "Нужна положительная сумма в USDT. Например, 100 или 25,50.")
+        if session.phase in {"balance", "budget"}:
+            amount = _budget(text)
+            if amount is None:
+                return self._reply(db, route, session, "Нужна положительная сумма в USDT. Например, 100 или 25,50.")
+            if session.phase == "balance":
+                return self._save(db, route, replace(session, available_usdt=amount))
+            if session.available_usdt is not None and amount > session.available_usdt:
+                return self._reply(db, route, session, _BUDGET_LIMIT_MESSAGE)
+            return self._save(db, route, replace(session, budget=amount))
         if session.phase == "duration":
             if token.replace("ё", "е") == "свое время":
                 return self._reply(db, route, session, _CUSTOM_TIME_PROMPT)
@@ -433,7 +460,11 @@ class SessionJournal:
             updated = self._save(db, route, replace(session, duration_seconds=None, ends_at=None))
             return replace(updated, text=f"К выбранному времени уже меньше минуты.\n{_DURATION_PROMPT}")
         if session.venue not in self.venues:
-            return self._save(db, route, replace(session, venue=None))
+            return self._save(db, route, replace(session, venue=None, budget=None, available_usdt=None,
+                                                 starting_holdings=None, holdings_answered=False))
+        if session.available_usdt is not None and (session.budget is None or session.budget > session.available_usdt):
+            updated = self._save(db, route, replace(session, budget=None))
+            return replace(updated, text=_BUDGET_LIMIT_MESSAGE)
         db.execute(
             "UPDATE live_sessions SET phase='active', started_at=?, ends_at=? WHERE id=?",
             (as_of, deadline, session.id),
