@@ -28,6 +28,7 @@ from telegram.error import (
 )
 
 from live_signal_chart import render_signal_chart
+from market import SUPPORTED_EXCHANGES
 
 MOSCOW_TIME = timezone(timedelta(hours=3))
 MAX_CHAT_ID = 2 ** 52 - 1
@@ -339,12 +340,11 @@ def _setup_buttons(signal: dict, caption: str) -> InlineKeyboardMarkup | None:
         rows.append([InlineKeyboardButton("Источник новости", url=signal["url"])])
     if type(signal.get("session_id")) is int and re.fullmatch(r"[a-f0-9]{32}", signal["id"]):
         identity = signal["id"]
-        rows.extend([
-            [InlineKeyboardButton("Проверить вход сейчас", callback_data=f"ps:r:{identity}")],
-            [InlineKeyboardButton("Привязать покупку", callback_data=f"ps:b:{identity}"),
-             InlineKeyboardButton("Привязать продажу", callback_data=f"ps:s:{identity}")],
-            [InlineKeyboardButton("Пропустить", callback_data=f"ps:k:{identity}")],
-        ])
+        rows.append([InlineKeyboardButton("Проверить вход сейчас", callback_data=f"ps:r:{identity}")])
+        if signal.get("venue") in SUPPORTED_EXCHANGES:
+            rows.append([InlineKeyboardButton("Привязать покупку", callback_data=f"ps:b:{identity}"),
+                         InlineKeyboardButton("Привязать продажу", callback_data=f"ps:s:{identity}")])
+        rows.append([InlineKeyboardButton("Пропустить", callback_data=f"ps:k:{identity}")])
     return InlineKeyboardMarkup(rows) if rows else None
 
 

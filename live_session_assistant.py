@@ -1,6 +1,7 @@
 """Compose owner-only Telegram session prompts and fill-based reports."""
 
-from collections.abc import Callable, Collection, Mapping
+import time
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Protocol
@@ -16,9 +17,13 @@ from live_session import (
     START_BUTTON,
     Session,
     SessionJournal,
+    normalize_venue,
     venue_name,
 )
 from live_session_pnl import FillHistoryUnavailable, SessionPnl
+from market import SUPPORTED_EXCHANGES, MarketError
+
+LoadVenue = Callable[[str], Awaitable[str | None]]
 
 _SESSION_KEYS = {
     "balance": (("/stop",),),
@@ -47,6 +52,7 @@ class SessionAssistant:
         self, journal: SessionJournal, route: str, fills: Mapping[str, FillReader] | FillReader | None,
         count_sent: Callable[[str, int], int], *, position_report: Callable[[Session], str] | None = None,
         read_venues: Collection[str] = (),
+        load_venue: LoadVenue | None = None,
     ):
         self.journal = journal
         self.route = route
@@ -56,13 +62,15 @@ class SessionAssistant:
         self.count_sent = count_sent
         self.position_report = position_report
         self.read_venues = set(read_venues) | self.fills.keys()
+        self.load_venue = load_venue
 
     def _keyboard(
         self, session: Session | None, *, venues: tuple[str, ...] = (), edit: bool = False,
     ) -> ReplyKeyboardMarkup:
         phase = session.phase if session is not None else ""
         if phase == "venue":
-            keys = (venues or tuple(venue_name(venue) for venue in self.journal.venues), ("/stop",))
+            names = venues or tuple(venue_name(venue) for venue in self.journal.venues)
+            keys = tuple(names[i:i + 3] for i in range(0, len(names), 3)) + (("/stop",),)
         elif edit:
             keys = (EDIT_FIELDS[:3], EDIT_FIELDS[3:], ("/status", "/stop"))
         else:
@@ -80,6 +88,36 @@ class SessionAssistant:
             session = self.journal.reportable(self.route, as_of=as_of, session_id=int(argument) if argument else None)
             text = await self.report(session, as_of=as_of)
             return AssistantReply(text, self._keyboard(current))
+
+        if self.load_venue is not None and not command.startswith("/"):
+            draft = self.journal.get(self.route, as_of=as_of)
+            selection, separator, settings = text.strip().partition(",")
+            if draft is not None and draft.phase == "venue":
+                venue = normalize_venue(selection)
+            elif (draft is not None and draft.phase == "confirm" and command == START_BUTTON.casefold()
+                  and draft.venue not in self.journal.venues):
+                venue = draft.venue
+            else:
+                venue = None
+            if venue and venue not in self.journal.venues:
+                started = time.monotonic()
+                try:
+                    confirmed = await self.load_venue(venue)
+                except MarketError:
+                    return AssistantReply(
+                        "Биржа не прошла проверку публичных спотовых данных. "
+                        "Попробуй ещё раз или выбери другую площадку.", self._keyboard(draft),
+                    )
+                if confirmed is None:
+                    return AssistantReply(
+                        "Не распознал название биржи. Введи название или выбери площадку с клавиатуры.",
+                        self._keyboard(draft),
+                    )
+                self.journal.enable_venue(confirmed)
+                if draft is not None and draft.phase == "venue":
+                    text = f"{confirmed}{separator}{settings}"
+                else:
+                    as_of += time.monotonic() - started
         reply = self.journal.handle(self.route, update_id, text, as_of=as_of)
         if reply is None:
             return None
@@ -90,11 +128,16 @@ class SessionAssistant:
             body = await self.report(reply.session, as_of=as_of)
         elif command == "/help":
             body += "\n/pnl — отчёт по сделкам. /pnl 12 — отчёт по сессии №12."
+        if self.load_venue is not None and reply.session is not None and reply.session.phase == "venue":
+            body += "\nМожешь ввести название другой биржи. Сначала проверю её публичные данные."
         if (
             reply.session is not None and reply.session.venue is not None
             and reply.session.phase in {"confirm", "active"} and reply.session.venue not in self.read_venues
         ):
-            body += "\nСигналы и графики доступны. Для расчёта объёма и фактического PnL подключи Read биржи."
+            if reply.session.venue in SUPPORTED_EXCHANGES:
+                body += "\nСигналы и графики доступны. Для расчёта объёма и фактического PnL подключи Read биржи."
+            else:
+                body += "\nЭта биржа подключена для публичных сигналов и графиков. Сверка сделок пока недоступна."
         return AssistantReply(
             body, self._keyboard(reply.session, venues=reply.venue_options, edit=reply.edit_options),
             wake=reply.event is not None,
@@ -124,6 +167,8 @@ class SessionAssistant:
         if reader is None:
             if venue in self.read_venues:
                 return f"{header}\nPnL по карточкам появляется после подтверждения ордера в Telegram."
+            if venue not in SUPPORTED_EXCHANGES:
+                return f"{header}\nБиржа подключена для публичных данных. Фактический PnL недоступен."
             return f"{header}\nФактический PnL недоступен. Для него подключи чтение исполнений {label}."
         try:
             result = await reader.report(start=session.started_at, end=min(as_of, session.ends_at))

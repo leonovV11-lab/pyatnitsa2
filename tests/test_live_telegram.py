@@ -91,6 +91,20 @@ class LiveTelegramTests(unittest.IsolatedAsyncioTestCase):
         self.bot.edit_message_caption.assert_awaited_once()
         self.bot.edit_message_text.assert_not_awaited()
 
+    async def test_public_only_venue_card_keeps_price_check_and_omits_order_binding(self):
+        alert = technical_setup()
+        alert["venue"] = "bybit"
+        alert["session_id"] = 1
+        alert["id"] = "a" * 32
+        result = await send_signal(self.bot, CHAT_ID, alert)
+        self.assertEqual(result.status, "sent")
+        args = self.bot.send_message.await_args
+        assert args is not None
+        markup = args.kwargs["reply_markup"]
+        actions = {button.callback_data.split(":")[1] for row in markup.inline_keyboard
+                   for button in row if button.callback_data}
+        self.assertEqual(actions, {"r", "k"})
+
     def test_parses_only_positive_private_ids(self):
         self.assertEqual(parse_chat_id(CHAT_ID), CHAT_ID)
         self.assertEqual(parse_chat_id(f"  {CHAT_ID} "), CHAT_ID)

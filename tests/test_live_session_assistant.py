@@ -15,7 +15,7 @@ from live_delivery import TelegramPublisher
 from live_session import SessionJournal
 from live_session_assistant import SessionAssistant
 from live_session_pnl import OkxFills, SessionPnl
-from market import InstrumentRules, Quote
+from market import InstrumentRules, MarketError, Quote
 from news_live import LiveJournal, LiveMonitor
 
 STAMP = 1_800_000_015.0
@@ -23,6 +23,74 @@ ROUTE = "owner"
 
 
 class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
+    async def test_typed_venue_requires_verified_market_before_settings_are_saved(self):
+        with TemporaryDirectory() as root:
+            journal = LiveJournal(Path(root) / "live.sqlite3")
+            sessions = SessionJournal(journal.connect)
+            load_venue = AsyncMock(side_effect=[MarketError("internal adapter failure"), "kraken"])
+            assistant = SessionAssistant(
+                sessions, ROUTE, None, journal.telegram.count_session_sent, load_venue=load_venue,
+            )
+            await assistant.handle(1, "/start", as_of=STAMP)
+            failed = await assistant.handle(2, "Kraken, 75 USDT, 1ч", as_of=STAMP)
+            assert failed is not None
+            self.assertFalse(failed.wake)
+            self.assertNotIn("internal adapter failure", failed.text)
+            state = sessions.get(ROUTE, as_of=STAMP)
+            assert state is not None
+            self.assertEqual(state.phase, "venue")
+            self.assertIsNone(state.venue)
+            self.assertIsNone(state.budget)
+
+            saved = await assistant.handle(3, "Kraken, 75 USDT, 1ч", as_of=STAMP)
+            assert saved is not None
+            self.assertFalse(saved.wake)
+            draft = sessions.get(ROUTE, as_of=STAMP)
+            assert draft is not None
+            self.assertEqual(draft.venue, "kraken")
+            self.assertEqual(draft.budget, Decimal(75))
+            self.assertEqual(draft.duration_seconds, 3600)
+            self.assertEqual(draft.phase, "holdings")
+            self.assertIsNone(sessions.active(ROUTE, as_of=STAMP))
+            self.assertEqual([attempt.args[0].casefold() for attempt in load_venue.await_args_list], ["kraken"] * 2)
+
+            confirmed = await assistant.handle(4, "Нет активов", as_of=STAMP)
+            assert confirmed is not None
+            self.assertFalse(confirmed.wake)
+            self.assertIsNone(sessions.active(ROUTE, as_of=STAMP))
+            started = await assistant.handle(5, "Начать", as_of=STAMP)
+            assert started is not None
+            self.assertTrue(started.wake)
+            live = sessions.active(ROUTE, as_of=STAMP)
+            assert live is not None
+            self.assertEqual(live.venue, "kraken")
+            self.assertEqual(live.ends_at, STAMP + 3600)
+
+    async def test_pending_custom_venue_can_be_reverified_after_restart(self):
+        with TemporaryDirectory() as root:
+            journal = LiveJournal(Path(root) / "live.sqlite3")
+            sessions = SessionJournal(journal.connect)
+            sessions.enable_venue("kraken")
+            for index, value in enumerate(("/start", "Kraken, 75 USDT, 1ч", "Нет активов"), 1):
+                sessions.handle(ROUTE, index, value, as_of=STAMP)
+
+            restarted = SessionJournal(journal.connect)
+            load_venue = AsyncMock(return_value="kraken")
+            assistant = SessionAssistant(
+                restarted, ROUTE, None, journal.telegram.count_session_sent, load_venue=load_venue,
+            )
+            await assistant.handle(4, "/status", as_of=STAMP)
+            load_venue.assert_not_awaited()
+            self.assertIsNone(restarted.active(ROUTE, as_of=STAMP))
+
+            started = await assistant.handle(5, "Начать", as_of=STAMP)
+            assert started is not None
+            self.assertTrue(started.wake)
+            load_venue.assert_awaited_once_with("kraken")
+            live = restarted.active(ROUTE, as_of=STAMP)
+            assert live is not None
+            self.assertEqual(live.venue, "kraken")
+
     async def test_owner_onboards_gets_a_real_chart_and_stops_pending_signals(self):
         with TemporaryDirectory() as root, patch("news_live.time.time", return_value=STAMP):
             journal = LiveJournal(Path(root) / "live.sqlite3")

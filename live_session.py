@@ -78,7 +78,7 @@ def venue_name(venue: str) -> str:
     return _VENUE_NAMES.get(venue, venue.upper())
 
 
-def _venue(text: str) -> str:
+def normalize_venue(text: str) -> str:
     label = re.sub(r"^(?:сегодня\s+)?(?:на\s+)?", "", text.strip().casefold())
     return _VENUE_ALIASES.get(label, label)
 
@@ -265,6 +265,10 @@ class SessionJournal:
             if "available_usdt" not in columns:
                 db.execute("ALTER TABLE live_sessions ADD COLUMN available_usdt TEXT")
 
+    def enable_venue(self, venue: str) -> None:
+        if venue not in self.venues:
+            self.venues = (*self.venues, venue)
+
     def get(self, route: str, *, as_of: float) -> Session | None:
         """Return the latest session on this route with its effective phase."""
         with closing(self.connect()) as db:
@@ -409,7 +413,7 @@ class SessionJournal:
                 return self._save(db, route, replace(session, starting_holdings=None, holdings_answered=False))
 
         venue_text, separator, remainder = text.partition(",")
-        chosen = _venue(venue_text)
+        chosen = normalize_venue(venue_text)
         if chosen in self.venues:
             settings = replace(session, venue=chosen)
             if chosen != session.venue:

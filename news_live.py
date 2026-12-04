@@ -8,7 +8,8 @@ import math
 import re
 import time
 from collections import Counter
-from contextlib import closing
+from collections.abc import Callable
+from contextlib import AsyncExitStack, closing
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import islice
@@ -33,6 +34,7 @@ from live_market_check import (
 )
 from live_portfolio import MAX_PORTFOLIO_AGE_SECONDS, read_portfolio
 from live_position_ops import PositionOperations
+from live_public_venues import PublicVenueRegistry
 from live_readiness import readiness_report
 from live_reply_worker import (
     check_reply_transport,
@@ -40,7 +42,7 @@ from live_reply_worker import (
     run_trade_notices,
 )
 from live_session import Session, SessionJournal, has_active_session
-from live_session_assistant import SessionAssistant
+from live_session_assistant import LoadVenue, SessionAssistant
 from live_slots import SlotJournal
 from live_telegram import MOSCOW_TIME, parse_chat_id, verify_chat
 from live_venue_readers import OkxVenueReader, configured_readers
@@ -550,7 +552,7 @@ class LiveMonitor:
     def __init__(self, public_session, private_session, journal, options, publisher=None, *,
                  all_pairs=False, manual_replies=False, collect_market_evidence=False, daily_risk_cap=None,
                  technical_fee_rate=None, sessions: SessionJournal | None = None, markets=None,
-                 position_ops: PositionOperations | None = None):
+                 position_ops: PositionOperations | None = None, load_venue: LoadVenue | None = None):
         self.public_session = public_session
         self.private_session = private_session
         self.journal = journal
@@ -566,12 +568,15 @@ class LiveMonitor:
             if collect_market_evidence else {}
         )
         self.sampler = self.samplers.get(self.venue)
+        self.collect_market_evidence = collect_market_evidence
+        self.start_sampler: Callable[[MarketSampler], None] | None = None
         self.all_pairs = all_pairs
         self.manual_replies = manual_replies
         self.daily_risk_cap = daily_risk_cap
         self.technical_fee_rate = technical_fee_rate
         self.sessions = sessions
         self.position_ops = position_ops
+        self.load_venue = load_venue
         self.market_cursor = 0
         self.catalog_size = len(options.symbols)
         self.liquid_pairs = ()
@@ -590,6 +595,11 @@ class LiveMonitor:
         if venue != self.venue:
             self.venue = venue
             self.market = self.markets[venue]
+            if self.collect_market_evidence and venue not in self.samplers:
+                sampler = MarketSampler(self.market, self.journal.market_evidence)
+                self.samplers[venue] = sampler
+                if self.start_sampler is not None:
+                    self.start_sampler(sampler)
             self.sampler = self.samplers.get(venue)
             self.scan_market = ScanMarket(self.market)
             self.market_cursor, self.liquidity_refresh_at = 0, 0.0
@@ -597,8 +607,22 @@ class LiveMonitor:
             self.candidate_cache.clear()
         return True
 
+    async def restore_session_venue(self, venue: str) -> bool:
+        if self.select_session_venue(venue):
+            return True
+        if self.load_venue is None:
+            return False
+        try:
+            if await self.load_venue(venue) != venue or not self.select_session_venue(venue):
+                return False
+            if self.sessions is not None:
+                self.sessions.enable_venue(venue)
+            return True
+        except MarketError:
+            return False
+
     async def scan_symbols(self, priority_assets=()):
-        if not self.all_pairs:
+        if not self.all_pairs and self.venue in SUPPORTED_EXCHANGES:
             return tuple(self.options.symbols)
         symbols = await self.market.spot_symbols()
         self.catalog_size = len(symbols)
@@ -995,14 +1019,17 @@ class LiveMonitor:
             self.position_ops.source_health = dict(health)
         if self.sessions is not None and self.publisher is not None:
             selected_session = self.sessions.active(self.publisher.route, as_of=now)
-            if selected_session is None or selected_session.venue is None or not self.select_session_venue(
-                selected_session.venue,
-            ):
+            if selected_session is None or selected_session.venue is None:
                 emit({"type": "scan_idle", "source_health": health, "source_transports": source_transports,
                       "reason": "no_confirmed_venue_session"})
                 return
+            if not await self.restore_session_venue(selected_session.venue):
+                emit({"type": "scan_idle", "source_health": health, "source_transports": source_transports,
+                      "reason": "selected_venue_unavailable", "venue": selected_session.venue})
+                return
+        scan_all_pairs = self.all_pairs or self.venue not in SUPPORTED_EXCHANGES
         try:
-            priority_assets = event_priority_assets(verified_events) if self.all_pairs else set()
+            priority_assets = event_priority_assets(verified_events) if scan_all_pairs else set()
             symbols = await (self.scan_symbols(priority_assets) if priority_assets else self.scan_symbols())
         except MarketError:
             if self.position_ops is not None:
@@ -1021,7 +1048,7 @@ class LiveMonitor:
               "team_enabled": options.team, "symbols": len(symbols), "catalog_size": self.catalog_size,
               "catalog_coverage": {"checked": len(symbols), "available": self.catalog_size,
                                    "verified_events": len(verified_events),
-                                   "priority_assets": sorted(priority_assets), "all_pairs": self.all_pairs},
+                                   "priority_assets": sorted(priority_assets), "all_pairs": scan_all_pairs},
               "collecting_market_evidence": self.sampler is not None,
               "technical_signals_enabled": self.technical_fee_rate is not None,
               "daily_risk_configured": self.daily_risk_cap is not None})
@@ -1069,15 +1096,22 @@ class LiveMonitor:
 
 
 async def run_monitor(options, journal, publisher=None):
-    async with aiohttp.ClientSession(trust_env=True) as public, aiohttp.ClientSession() as private:
+    async with (
+        aiohttp.ClientSession(trust_env=True) as public,
+        aiohttp.ClientSession() as private,
+        AsyncExitStack() as cleanup,
+    ):
         technical_fee = options.setup_fee_rate if getattr(options, "technical_signals", False) else None
         assistant = None
         markets = None
         positions = None
+        registry = None
         if getattr(options, "session_assistant", False):
             if publisher is None:
                 raise ValueError("Для аналитической сессии нужен Telegram.")
             markets = {venue: Market(public, venue, all_spot=options.all_pairs) for venue in SUPPORTED_EXCHANGES}
+            registry = PublicVenueRegistry(markets)
+            cleanup.push_async_callback(registry.close)
             sessions = SessionJournal(journal.connect, venues=tuple(markets))
             readers = configured_readers(private)
             positions = PositionOperations(
@@ -1087,6 +1121,7 @@ async def run_monitor(options, journal, publisher=None):
             assistant = SessionAssistant(
                 sessions, publisher.route, okx if isinstance(okx, OkxVenueReader) else None,
                 journal.telegram.count_session_sent, position_report=positions.report, read_venues=readers,
+                load_venue=registry.load,
             )
             emit({"type": "session_assistant", "venues": sorted(markets), "fill_sources_configured": sorted(readers)})
         monitor = LiveMonitor(public, private, journal, options, publisher=publisher,
@@ -1094,7 +1129,8 @@ async def run_monitor(options, journal, publisher=None):
                               collect_market_evidence=options.collect_market_evidence,
                               daily_risk_cap=options.daily_risk_cap, technical_fee_rate=technical_fee,
                               sessions=assistant.journal if assistant is not None else None,
-                              markets=markets, position_ops=positions)
+                              markets=markets, position_ops=positions,
+                              load_venue=registry.load if registry is not None else None)
         if options.once:
             await monitor.scan_once()
             if monitor.sampler is not None:
@@ -1106,8 +1142,12 @@ async def run_monitor(options, journal, publisher=None):
             wake = asyncio.Event()
             if options.team:
                 tasks.create_task(monitor.review_loop())
-            for sampler in monitor.samplers.values():
+            def start_sampler(sampler: MarketSampler) -> None:
                 tasks.create_task(sampler.run())
+
+            monitor.start_sampler = start_sampler
+            for sampler in monitor.samplers.values():
+                start_sampler(sampler)
             if publisher is not None:
                 tasks.create_task(publisher.run())
                 if options.manual_replies:

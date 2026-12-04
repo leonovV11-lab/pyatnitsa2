@@ -12,8 +12,9 @@ from unittest.mock import AsyncMock, Mock, patch
 import pandas as pd
 
 from live_delivery import TelegramPublisher
+from live_session import SessionJournal
 from live_telegram import DeliveryResult
-from market import MarketError, Quote
+from market import Market, MarketError, Quote
 from news_agent_team import ROLE_GROUPS
 from news_live import (
     LiveJournal,
@@ -235,6 +236,49 @@ def reaction(direction="up"):
 
 
 class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_scanner_reloads_the_saved_custom_venue_without_falling_back(self):
+        now = time.time()
+        with TemporaryDirectory() as root:
+            journal = LiveJournal(Path(root) / "live.sqlite3")
+            sessions = SessionJournal(journal.connect)
+            sessions.enable_venue("kraken")
+            for index, value in enumerate(("/start", "Kraken, 75 USDT, 1ч", "Нет активов", "Начать"), 1):
+                sessions.handle("owner", index, value, as_of=now)
+
+            saved_sessions = SessionJournal(journal.connect)
+            saved = saved_sessions.active("owner", as_of=now)
+            assert saved is not None
+            self.assertEqual(saved.venue, "kraken")
+            markets = {"okx": Market(None, "okx")}
+            custom_market = Mock(spec=Market, exchange="kraken")
+
+            async def load(venue):
+                markets[venue] = custom_market
+                return venue
+
+            load_venue = AsyncMock(side_effect=[MarketError("temporary failure"), None])
+            options = SimpleNamespace(venue="okx", symbols=["BTC/USDT"], history_file=None, budget=None, team=False)
+            publisher = SimpleNamespace(route="owner", flush=AsyncMock())
+            monitor = LiveMonitor(
+                None, None, journal, options, publisher=publisher, sessions=saved_sessions, markets=markets,
+                load_venue=load_venue,
+            )
+            with (
+                patch.object(monitor, "refresh_sources", new=AsyncMock(return_value=([], {}, set()))),
+                patch("news_live.fetch_discovery_news", new=AsyncMock(return_value=([], {}))),
+                patch.object(monitor, "scan_symbols", new=AsyncMock(return_value=("BTC/EUR",))) as scan,
+                patch("news_live.emit"),
+            ):
+                await monitor.scan_once()
+                scan.assert_not_awaited()
+                load_venue.side_effect = load
+                await monitor.scan_once()
+                scan.assert_awaited_once()
+            self.assertEqual([attempt.args[0] for attempt in load_venue.await_args_list], ["kraken"] * 2)
+            self.assertEqual(monitor.venue, "kraken")
+            self.assertIs(monitor.market, custom_market)
+            self.assertIs(monitor.scan_market.market, custom_market)
+
     async def test_technical_signal_reaches_telegram_without_portfolio_history_or_agent(self):
         now = time.time()
         with TemporaryDirectory() as root:

@@ -36,6 +36,7 @@ from live_trade_notices import TradeNotices
 from live_venue_readers import VenueReader
 from market import (
     DEFAULT_QUOTE_MAX_AGE,
+    SUPPORTED_EXCHANGES,
     InstrumentRules,
     Market,
     MarketError,
@@ -173,7 +174,8 @@ class PositionOperations:
             lines.append("Проверенные новостные ленты доступны.")
         for venue in sorted(self.markets):
             if venue not in self.readers:
-                lines.append(f"{venue.upper()} · Read не подключён.")
+                label = "Read не подключён" if venue in SUPPORTED_EXCHANGES else "публичные данные"
+                lines.append(f"{venue.upper()} · {label}.")
                 continue
             stamp, synced, expected = self.sync_health.get(venue, (0.0, 0, 0))
             if stamp:
@@ -283,14 +285,16 @@ class PositionOperations:
             return PositionReply("Сначала укажи бюджет сессии.")
         if position := self.ledger.get(self.route, card["id"]):
             return PositionReply(self._live_position_line(position))
-        market = self.markets[venue]
-        rules = await market.instrument_rules(symbol)
+        market = self.markets.get(venue)
+        if market is None:
+            return PositionReply("Биржа ещё проходит проверку. Попробуй обновить карточку чуть позже.")
+        base, quote = symbol.split("/")
         initial = dict(active.starting_holdings or ())
         ownership = ""
-        if rules.base in initial:
-            quantity = initial[rules.base]
+        if base in initial:
+            quantity = initial[base]
             amount = f" {_fixed(quantity)}" if quantity is not None else ""
-            ownership = (f"\nВ начале сессии ты указал {rules.base}{amount}. "
+            ownership = (f"\nВ начале сессии ты указал {base}{amount}. "
                          "Если этот остаток ещё есть, покупка увеличит долю актива.")
         reader = self.readers.get(venue)
         if reader is None:
@@ -298,8 +302,11 @@ class PositionOperations:
             ask = depth.asks[0][0]
             if not self.is_current(card, time.time()) or not _decimal(plan["entry_min"]) <= ask <= _decimal(plan["entry_max"]):
                 return PositionReply("Текущая цена вышла за условия входа.")
-            return PositionReply(f"{symbol} · {venue.upper()} · текущая цена покупки {_fixed(ask)} {rules.quote}. "
-                                 f"Для расчёта объёма нужен Read.{ownership}")
+            access = ("Для расчёта объёма нужен Read." if venue in SUPPORTED_EXCHANGES
+                      else "Подключены публичные данные. Размер позиции по счёту недоступен.")
+            return PositionReply(f"{symbol} · {venue.upper()} · текущая цена покупки {_fixed(ask)} {quote}. "
+                                 f"{access}{ownership}")
+        rules = await market.instrument_rules(symbol)
         account = self.ledger.verify_account(await reader.verified_account())
         scope = AccountScope(self.route, venue, account)
         day = moscow_day_start(time.time())
@@ -471,6 +478,8 @@ class PositionOperations:
         venue, symbol, signal = card["venue"], card["symbol"], card["id"]
         reader = self.readers.get(venue)
         if reader is None:
+            if venue not in SUPPORTED_EXCHANGES:
+                return PositionReply(f"{venue.upper()} подключена для публичных данных. Сверка ордеров недоступна.")
             return PositionReply(f"Подключи Read для {venue.upper()}, чтобы связать исполнение.")
         account = self.ledger.verify_account(await reader.verified_account())
         position = self.ledger.get(self.route, signal)

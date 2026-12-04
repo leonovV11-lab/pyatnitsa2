@@ -21,7 +21,7 @@ from live_execution_ledger import (
 )
 from live_session import _MOSCOW_TIME, DAILY_PROFIT_TARGET, Session, SessionJournal
 from live_session_pnl import RealizedFlow
-from market import DEFAULT_QUOTE_MAX_AGE
+from market import DEFAULT_QUOTE_MAX_AGE, SUPPORTED_EXCHANGES
 
 _ZERO = Decimal(0)
 _REPORT_GROUPS = 6
@@ -357,7 +357,10 @@ def daily_target_report(
     else:
         lines.append("Для ориентира нужен бюджет первой подтверждённой сессии за сегодня.")
     if not read_configured:
-        lines.append("Подключи Read выбранной биржи для проверки исполнений.")
+        if venue in SUPPORTED_EXCHANGES:
+            lines.append("Подключи Read выбранной биржи для проверки исполнений.")
+        else:
+            lines.append("На этой бирже доступны публичные данные. Сверка исполнений недоступна.")
     if not sold:
         return "\n".join((*lines, "Привязанных продаж за сегодня пока нет."))
     if len(accounts) != 1:
