@@ -103,14 +103,35 @@ class SessionAssistant:
             return None, f"Для чтения счёта {name} нужен API-ключ только с разрешением Read."
         except (FillHistoryUnavailable, TimeoutError):
             return None, f"Торговый счёт {name} сейчас недоступен. Повтори /balance позже."
-        assets = ", ".join(f"{asset} {amount:f}" for asset, amount in snapshot.holdings[:16])
-        extra = len(snapshot.holdings) - 16
+        lines = [
+            f"💼 Торговый счёт {name} · свободно {snapshot.available_usdt:f} USDT.",
+            f"Остатки · {self._wallet_assets(snapshot.holdings)}.",
+        ]
+        if venue == "okx":
+            funding = snapshot.funding_holdings
+            if funding is None:
+                lines.append("Кошелёк пополнения OKX сейчас недоступен.")
+            else:
+                lines.append(f"Кошелёк пополнения OKX · {self._wallet_assets(funding)}.")
+        return snapshot, "\n".join(lines)
+
+    @staticmethod
+    def _wallet_assets(holdings: tuple[tuple[str, Decimal], ...]) -> str:
+        assets = ", ".join(f"{asset} {amount:f}" for asset, amount in holdings[:16])
+        extra = len(holdings) - 16
         if extra > 0:
             assets += f" и ещё {extra}"
-        return snapshot, (
-            f"💼 Торговый счёт {name} · свободно {snapshot.available_usdt:f} USDT.\n"
-            f"Остатки · {assets or 'положительных остатков нет'}."
-        )
+        return assets or "положительных остатков нет"
+
+    def _wallet_target(self, draft: Session, text: str, command: str) -> str | None:
+        if draft.phase in {"active", "ended"}:
+            return None
+        if command == "/start" or text.strip().casefold() == WALLET_IMPORT_BUTTON.casefold():
+            return draft.venue if draft.phase in {"balance", "holdings"} else None
+        chosen = normalize_venue(text.partition(",")[0])
+        if chosen in self.journal.venues and (chosen != draft.venue or draft.phase == "balance"):
+            return chosen
+        return None
 
     async def handle(self, update_id: int, text: str, *, as_of: float) -> AssistantReply | None:
         command, _, argument = text.strip().partition(" ")
@@ -167,32 +188,25 @@ class SessionAssistant:
                     as_of += time.monotonic() - started
         wallet = None
         wallet_text = ""
-        if text.strip().casefold() == WALLET_IMPORT_BUTTON.casefold():
-            if draft is None or draft.venue is None or draft.phase not in {"balance", "holdings"}:
-                wallet_text = "Текущие остатки доступны по /balance."
-            else:
-                snapshot, wallet_text = await self._wallet(draft.venue)
-                if snapshot is None:
-                    wallet_text += "\nМожно продолжить с ручным вводом."
-                else:
-                    wallet = draft, snapshot
-            if wallet is None:
-                # A failed import keeps the draft intact and still acknowledges this update.
-                text = "/status"
+        manual_import = text.strip().casefold() == WALLET_IMPORT_BUTTON.casefold()
+        venue = self._wallet_target(draft, text, command) if draft is not None else None
+        if draft is not None and venue is not None and (venue in self.wallet_readers or manual_import):
+            snapshot, wallet_text = await self._wallet(venue)
+            wallet = draft, snapshot
+            if snapshot is None:
+                wallet_text += "\nМожно продолжить с ручным вводом."
+                if manual_import:
+                    text = "/status"
+        elif manual_import:
+            text = "/status"
         reply = self.journal.handle(self.route, update_id, text, as_of=as_of, wallet=wallet)
         if reply is None:
             return None
         body = reply.text
-        if wallet_text:
-            body += f"\n{wallet_text}"
-        elif (reply.session is not None and reply.session.phase in {"balance", "holdings"}
-              and reply.session.venue in self.wallet_readers
-              and (draft is None or reply.session.phase != draft.phase or reply.session.venue != draft.venue)):
-            assert reply.session.venue is not None
-            snapshot, wallet_text = await self._wallet(reply.session.venue)
+        if reply.wallet_checked:
             body = f"{wallet_text}\n{body}"
-            if snapshot is not None:
-                body += f"\nНажми «{WALLET_IMPORT_BUTTON}», чтобы заполнить данные со счёта."
+        elif manual_import and wallet is None:
+            body += "\nТекущие остатки доступны по /balance."
         if reply.event == "started":
             body = f"🟢 {body}\nКак появится подходящая ситуация, пришлю карточку с графиком."
         elif reply.event == "stopped" and reply.session is not None and reply.session.started_at is not None:

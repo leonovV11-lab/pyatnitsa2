@@ -16,6 +16,7 @@ import aiohttp
 
 from live_execution_ledger import Fill, OrderLink, OrderState, VerifiedAccount
 from live_session_pnl import (
+    OKX_FUNDING_BALANCE_PATH,
     FillHistoryUnavailable,
     OkxFills,
     SessionPnl,
@@ -45,6 +46,8 @@ _ZERO = Decimal(0)
 class WalletSnapshot:
     available_usdt: Decimal
     holdings: tuple[tuple[str, Decimal], ...]
+    available_by_asset: tuple[tuple[str, Decimal], ...] = ()
+    funding_holdings: tuple[tuple[str, Decimal], ...] | None = None
 
 
 class ReadPermissionRequired(FillHistoryUnavailable):
@@ -304,26 +307,50 @@ class OkxVenueReader(OkxFills):
         await self.verified_account()
         return await super().report(start=start, end=end)
 
-    async def wallet(self) -> WalletSnapshot:
+    async def _funding_holdings(self) -> tuple[tuple[str, Decimal], ...] | None:
+        try:
+            rows = _wallet_rows(await self._read_private(OKX_FUNDING_BALANCE_PATH, {}), "ccy")
+            holdings = []
+            for asset, row in sorted(rows.items()):
+                balance = _number(row.get("bal"))
+                if balance < 0:
+                    return None
+                if balance > 0:
+                    holdings.append((asset, balance))
+            return tuple(holdings)
+        except (FillHistoryUnavailable, TimeoutError, ValueError):
+            return None
+
+    async def wallet(self, *, include_funding: bool = True) -> WalletSnapshot:
         await self.verified_account()
-        accounts = await self._read_private(_OKX_BALANCE, {})
+        if include_funding:
+            accounts, funding = await asyncio.gather(
+                self._read_private(_OKX_BALANCE, {}), self._funding_holdings(),
+            )
+        else:
+            accounts, funding = await self._read_private(_OKX_BALANCE, {}), None
         if not isinstance(accounts, list) or len(accounts) != 1 or not isinstance(accounts[0], dict):
             raise FillHistoryUnavailable("Invalid account balance response")
         rows = _wallet_rows(accounts[0].get("details"), "ccy")
         holdings = []
-        available = _ZERO
+        available: dict[str, Decimal] = {}
         try:
             for asset, row in sorted(rows.items()):
                 cash = _number(row.get("cashBal"))
-                if cash > 0:
-                    holdings.append((asset, cash))
-                    if asset == "USDT":
-                        liability = row.get("liab")
-                        if liability in (None, "") or _number(liability) == 0:
-                            available = max(_ZERO, min(cash, _number(row.get("availBal"))))
+                if cash <= 0:
+                    continue
+                holdings.append((asset, cash))
+                liability = row.get("liab")
+                free = row.get("availBal")
+                if (liability in (None, "") or _number(liability) == 0) and free not in (None, ""):
+                    amount = min(cash, _number(free))
+                    if amount > 0:
+                        available[asset] = amount
         except ValueError:
             raise FillHistoryUnavailable("Invalid trading wallet balance") from None
-        return WalletSnapshot(available, tuple(holdings))
+        return WalletSnapshot(
+            available.get("USDT", _ZERO), tuple(holdings), tuple(available.items()), funding_holdings=funding,
+        )
 
 
 class BinanceVenueReader:
@@ -479,13 +506,13 @@ class BinanceVenueReader:
         return _balance_row(account.get("balances"), asset, asset_field="asset", quantity_field="free")[0]
 
 
-    async def wallet(self) -> WalletSnapshot:
+    async def wallet(self, *, include_funding: bool = True) -> WalletSnapshot:
         account = await self._read_private(_BINANCE_BALANCE, {})
         if not isinstance(account, dict):
             raise FillHistoryUnavailable("Invalid account balance response")
         rows = _wallet_rows(account.get("balances"), "asset")
         holdings = []
-        available = _ZERO
+        available: dict[str, Decimal] = {}
         with localcontext() as context:
             context.prec = 56
             try:
@@ -495,11 +522,11 @@ class BinanceVenueReader:
                         raise ValueError("Negative balance")
                     if free + locked > 0:
                         holdings.append((asset, free + locked))
-                    if asset == "USDT":
-                        available = free
+                    if free > 0:
+                        available[asset] = free
             except ValueError:
                 raise FillHistoryUnavailable("Invalid spot wallet balance") from None
-        return WalletSnapshot(available, tuple(holdings))
+        return WalletSnapshot(available.get("USDT", _ZERO), tuple(holdings), tuple(available.items()))
 
 
 VenueReader = OkxVenueReader | BinanceVenueReader

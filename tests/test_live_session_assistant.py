@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from dataclasses import replace
 from decimal import Decimal
@@ -24,7 +25,7 @@ ROUTE = "owner"
 
 
 class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
-    async def test_reads_wallet_and_imports_only_after_explicit_selection(self):
+    async def test_reads_and_imports_wallet_automatically_after_venue_selection(self):
         with TemporaryDirectory() as root:
             journal = LiveJournal(Path(root) / "live.sqlite3")
             sessions = SessionJournal(journal.connect)
@@ -49,16 +50,8 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
             preview = await assistant.handle(3, "OKX", as_of=STAMP)
             assert preview is not None
             self.assertIn("62.12 USDT", preview.text)
-            self.assertEqual(preview.keyboard.keyboard[0][0].text, WALLET_IMPORT_BUTTON)
-            draft = sessions.get(ROUTE, as_of=STAMP)
-            assert draft is not None
-            self.assertEqual(draft.phase, "balance")
-            self.assertIsNone(draft.available_usdt)
-
-            imported = await assistant.handle(4, WALLET_IMPORT_BUTTON, as_of=STAMP)
-            assert imported is not None
-            self.assertIn("62.12 USDT", imported.text)
-            self.assertIsNone(await assistant.handle(4, WALLET_IMPORT_BUTTON, as_of=STAMP))
+            self.assertNotEqual(preview.keyboard.keyboard[0][0].text, WALLET_IMPORT_BUTTON)
+            self.assertIsNone(await assistant.handle(3, "OKX", as_of=STAMP))
             draft = sessions.get(ROUTE, as_of=STAMP)
             assert draft is not None
             self.assertEqual(draft.phase, "budget")
@@ -73,6 +66,87 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ready.phase, "confirm")
             self.assertEqual(ready.budget, Decimal(30))
             self.assertEqual(ready.duration_seconds, 12 * 3600)
+
+    async def test_funding_assets_are_visible_and_cannot_fund_a_spot_session(self):
+        with TemporaryDirectory() as root:
+            journal = LiveJournal(Path(root) / "live.sqlite3")
+            sessions = SessionJournal(journal.connect)
+            snapshot = WalletSnapshot(
+                Decimal(0), (("ETH", Decimal("0.1")),), funding_holdings=(("USDT", Decimal(150)),),
+            )
+            wallet = AsyncMock(return_value=snapshot)
+            assistant = SessionAssistant(
+                sessions, ROUTE, None, journal.telegram.count_session_sent,
+                wallet_readers={"okx": SimpleNamespace(wallet=wallet)},
+            )
+
+            await assistant.handle(1, "/start", as_of=STAMP)
+            preview = await assistant.handle(2, "OKX, 50 USDT, 1ч", as_of=STAMP)
+            assert preview is not None
+            self.assertIn("Кошелёк пополнения OKX · USDT 150", preview.text)
+            self.assertIn("нет свободных USDT", preview.text)
+            draft = sessions.get(ROUTE, as_of=STAMP)
+            assert draft is not None
+            self.assertEqual(draft.phase, "balance")
+            self.assertEqual(draft.starting_holdings, snapshot.holdings)
+            self.assertIsNone(draft.budget)
+            self.assertIsNone(draft.available_usdt)
+
+    async def test_connected_wallet_constrains_shorthand_without_losing_duration(self):
+        with TemporaryDirectory() as root:
+            journal = LiveJournal(Path(root) / "live.sqlite3")
+            sessions = SessionJournal(journal.connect)
+            snapshot = WalletSnapshot(Decimal(20), (("ETH", Decimal("0.1")),))
+            wallet = AsyncMock(return_value=snapshot)
+            assistant = SessionAssistant(
+                sessions, ROUTE, None, journal.telegram.count_session_sent,
+                wallet_readers={"okx": SimpleNamespace(wallet=wallet)},
+            )
+
+            await assistant.handle(1, "/start", as_of=STAMP)
+            rejected = await assistant.handle(2, "OKX, 75 USDT, 1ч", as_of=STAMP)
+            assert rejected is not None
+            self.assertIn("Бюджет больше указанного остатка", rejected.text)
+            draft = sessions.get(ROUTE, as_of=STAMP)
+            assert draft is not None
+            self.assertEqual((draft.venue, draft.budget, draft.duration_seconds), ("okx", None, 3600))
+            self.assertEqual(draft.starting_holdings, snapshot.holdings)
+
+            await assistant.handle(3, "15", as_of=STAMP)
+            ready = sessions.get(ROUTE, as_of=STAMP)
+            assert ready is not None
+            self.assertEqual(ready.phase, "confirm")
+
+    async def test_wallet_read_cannot_reopen_draft_stopped_during_request(self):
+        with TemporaryDirectory() as root:
+            journal = LiveJournal(Path(root) / "live.sqlite3")
+            sessions = SessionJournal(journal.connect)
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            async def wallet():
+                entered.set()
+                await release.wait()
+                return WalletSnapshot(Decimal(20), (("ETH", Decimal("0.1")),))
+
+            assistant = SessionAssistant(
+                sessions, ROUTE, None, journal.telegram.count_session_sent,
+                wallet_readers={"okx": SimpleNamespace(wallet=wallet)},
+            )
+
+            await assistant.handle(1, "/start", as_of=STAMP)
+            selecting = asyncio.create_task(assistant.handle(2, "OKX", as_of=STAMP))
+            async with asyncio.timeout(2):
+                await entered.wait()
+                await assistant.handle(3, "/stop", as_of=STAMP)
+                release.set()
+                stale = await selecting
+            assert stale is not None
+            self.assertIn("Настройки сессии изменились", stale.text)
+            self.assertNotIn("ETH 0.1", stale.text)
+            draft = sessions.get(ROUTE, as_of=STAMP)
+            assert draft is not None
+            self.assertEqual(draft.phase, "ended")
+            self.assertIsNone(draft.available_usdt)
 
     async def test_wallet_failure_shows_manual_path_without_recording_a_balance(self):
         with TemporaryDirectory() as root:

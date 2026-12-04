@@ -35,6 +35,8 @@ _VENUE_NAMES = {"okx": "OKX", "binance": "Binance"}
 _VENUE_PROMPT = "Пятница на связи. На какой бирже сегодня торгуешь?"
 _BALANCE_FIELD = "Баланс"
 _BUDGET_LIMIT_MESSAGE = "Бюджет больше указанного остатка. Введи сумму в пределах остатка."
+_NO_FREE_USDT = ("На торговом счёте нет свободных USDT. "
+                 "Если работаешь с другой валютой, укажи её остаток в пересчёте на USDT.")
 DAILY_PROFIT_TARGET = Decimal("0.05")
 CUSTOM_TIME_BUTTON = "Своё время"
 START_BUTTON = "Начать"
@@ -78,6 +80,7 @@ class SessionReply:
     event: SessionEvent | None = None
     venue_options: tuple[str, ...] = ()
     edit_options: bool = False
+    wallet_checked: bool = False
 
 
 def venue_name(venue: str) -> str:
@@ -328,7 +331,7 @@ class SessionJournal:
 
     def handle(
         self, route: str, update_id: int, text: str, *, as_of: float,
-        wallet: tuple[Session, WalletSnapshot] | None = None,
+        wallet: tuple[Session, WalletSnapshot | None] | None = None,
     ) -> SessionReply | None:
         """Record the Telegram update and its session change in one SQLite transaction."""
         text = text.strip()
@@ -345,26 +348,37 @@ class SessionJournal:
             if receipt.rowcount == 0:
                 return None
             session = _latest(db, route, as_of)
-            if wallet is not None:
-                expected, snapshot = wallet
-                if session != expected:
-                    return self._reply(db, route, session, "Настройки сессии изменились. Повтори действие.")
-                return self._import_wallet(db, route, expected, snapshot)
-            return self._apply(db, route, session, command, text, as_of)
+            if wallet is None:
+                return self._apply(db, route, session, command, text, as_of)
+            expected, snapshot = wallet
+            if session != expected:
+                return self._reply(db, route, session, "Настройки сессии изменились. Повтори действие.")
+            if snapshot is None:
+                reply = self._apply(db, route, session, command, text, as_of)
+            elif command == "/start" or text.casefold() == WALLET_IMPORT_BUTTON.casefold():
+                reply = self._import_wallet(db, route, expected, snapshot)
+            else:
+                reply = self._update_draft(db, route, expected, text, as_of, wallet=snapshot)
+            return replace(reply, wallet_checked=True) if reply is not None else None
+
+    @staticmethod
+    def _with_wallet(session: Session, snapshot: WalletSnapshot, *, read_balance: bool) -> Session:
+        available = (snapshot.available_usdt or None) if read_balance else session.available_usdt
+        budget = session.budget
+        if read_balance and budget is not None and budget > snapshot.available_usdt:
+            budget = None
+        return replace(session, available_usdt=available, budget=budget,
+                       starting_holdings=snapshot.holdings, holdings_answered=True)
 
     def _import_wallet(
         self, db: Connection, route: str, session: Session, snapshot: WalletSnapshot,
     ) -> SessionReply:
-        if session.phase == "balance":
-            if snapshot.available_usdt <= 0:
-                return self._reply(
-                    db, route, session, "На торговом счёте нет свободных USDT. "
-                    "Если работаешь с другой валютой, укажи её остаток в пересчёте на USDT.",
-                )
-            session = replace(session, available_usdt=snapshot.available_usdt)
-        elif session.phase != "holdings":
+        if session.phase not in {"balance", "holdings"}:
             return self._reply(db, route, session)
-        return self._save(db, route, replace(session, starting_holdings=snapshot.holdings, holdings_answered=True))
+        saved = self._save(db, route, self._with_wallet(session, snapshot, read_balance=session.phase == "balance"))
+        if session.phase == "balance" and not snapshot.available_usdt:
+            return replace(saved, text=_NO_FREE_USDT)
+        return saved
 
     def _apply(
         self, db: Connection, route: str, session: Session | None, command: str, text: str, as_of: float,
@@ -421,7 +435,10 @@ class SessionJournal:
         )
         return self._reply(db, route, replace(session, phase=_draft_phase(session)))
 
-    def _update_draft(self, db: Connection, route: str, session: Session, text: str, as_of: float) -> SessionReply:
+    def _update_draft(
+        self, db: Connection, route: str, session: Session, text: str, as_of: float, *,
+        wallet: WalletSnapshot | None = None,
+    ) -> SessionReply:
         token = text.casefold()
         if session.phase == "confirm":
             if token == START_BUTTON.casefold():
@@ -447,17 +464,26 @@ class SessionJournal:
             if chosen != session.venue:
                 settings = replace(settings, budget=None, available_usdt=None,
                                    starting_holdings=None, holdings_answered=False)
+            budget_error = None
+            if wallet is not None:
+                settings = self._with_wallet(settings, wallet, read_balance=True)
+                if not wallet.available_usdt:
+                    budget_error = _NO_FREE_USDT
             if separator:
                 more = remainder.strip()
                 if match := _BUDGET_AND_TIME.fullmatch(more):
-                    if (amount := _budget(match[1].strip())) is not None:
+                    if (amount := _budget(match[1].strip())) is not None and budget_error is None:
                         if settings.available_usdt is not None and amount > settings.available_usdt:
-                            return self._reply(db, route, session, _BUDGET_LIMIT_MESSAGE)
-                        settings = replace(settings, budget=amount)
+                            if wallet is None:
+                                return self._reply(db, route, session, _BUDGET_LIMIT_MESSAGE)
+                            budget_error = _BUDGET_LIMIT_MESSAGE
+                        else:
+                            settings = replace(settings, budget=amount)
                     more = (match[2] or "").strip()
                 if more and (timing := _time_limit(more, as_of)) is not None:
                     settings = replace(settings, duration_seconds=timing[0], ends_at=timing[1])
-            return self._save(db, route, settings)
+            saved = self._save(db, route, settings)
+            return replace(saved, text=budget_error) if budget_error else saved
 
         if session.phase in {"balance", "budget"}:
             amount = _budget(text)

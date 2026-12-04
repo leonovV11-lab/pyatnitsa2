@@ -101,24 +101,60 @@ class VenueReaderTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(FillHistoryUnavailable):
             await self.binance.balance("USDT")
 
-    async def test_okx_wallet_reads_spot_cash_and_clamps_free_usdt(self):
+    async def test_okx_wallet_reads_trading_cash_and_funding_separately(self):
         self.response.json.side_effect = [
             {"code": "0", "data": [{"uid": "820", "perm": "read_only"}]},
             {"code": "0", "data": [{"details": [
                 {"ccy": "USDT", "cashBal": "12.5", "availBal": "20", "liab": ""},
                 {"ccy": "BTC", "cashBal": "0.02", "availBal": "0.001", "liab": "0"},
-                {"ccy": "ETH", "cashBal": "0", "availBal": "0", "liab": ""},
+                {"ccy": "ETH", "cashBal": "1.5", "availBal": "1", "liab": "1"},
+                {"ccy": "EUR", "cashBal": "12", "availBal": "", "liab": ""},
             ]}]},
+            {"code": "0", "data": [
+                {"ccy": "ETH", "bal": "0.8", "availBal": "0.6", "frozenBal": "0.2"},
+                {"ccy": "USDT", "bal": "30", "availBal": "30", "frozenBal": "0"},
+            ]},
+        ]
+        snapshot = await self.okx.wallet()
+        self.assertEqual(snapshot.available_usdt, Decimal("12.5"))
+        self.assertEqual(snapshot.holdings, (
+            ("BTC", Decimal("0.02")), ("ETH", Decimal("1.5")), ("EUR", Decimal(12)), ("USDT", Decimal("12.5")),
+        ))
+        self.assertEqual(snapshot.available_by_asset, (("BTC", Decimal("0.001")), ("USDT", Decimal("12.5"))))
+        self.assertEqual(snapshot.funding_holdings, (("ETH", Decimal("0.8")), ("USDT", Decimal(30))))
+        urls = [urlsplit(call.args[0]) for call in self.http.get.call_args_list]
+        self.assertEqual([(url.path, url.query) for url in urls], [
+            ("/api/v5/account/config", ""), ("/api/v5/account/balance", ""), ("/api/v5/asset/balances", ""),
+        ])
+
+    async def test_okx_wallet_can_skip_funding_for_a_trading_cash_snapshot(self):
+        self.response.json.side_effect = [
+            {"code": "0", "data": [{"uid": "820", "perm": "read_only"}]},
             {"code": "0", "data": [{"details": [
                 {"ccy": "USDT", "cashBal": "12.5", "availBal": "12.5", "liab": "1"},
             ]}]},
         ]
-        snapshot = await self.okx.wallet()
-        self.assertEqual(snapshot.available_usdt, Decimal("12.5"))
-        self.assertEqual(snapshot.holdings, (("BTC", Decimal("0.02")), ("USDT", Decimal("12.5"))))
-        url = urlsplit(self.http.get.call_args.args[0])
-        self.assertEqual((url.path, url.query), ("/api/v5/account/balance", ""))
-        self.assertEqual((await self.okx.wallet()).available_usdt, Decimal(0))
+        snapshot = await self.okx.wallet(include_funding=False)
+        self.assertEqual(snapshot.available_usdt, Decimal(0))
+        self.assertEqual(snapshot.available_by_asset, ())
+        self.assertIsNone(snapshot.funding_holdings)
+        self.assertEqual(self.http.get.call_count, 2)
+
+    async def test_okx_funding_failure_preserves_trading_cash_and_empty_success_is_distinct(self):
+        trading = {"code": "0", "data": [{"details": [
+            {"ccy": "USDT", "cashBal": "12.5", "availBal": "3", "liab": ""},
+        ]}]}
+        self.response.json.side_effect = [
+            {"code": "0", "data": [{"uid": "820", "perm": "read_only"}]},
+            trading, TimeoutError(),
+            trading, {"code": "0", "data": [{"ccy": "USDT", "bal": "NaN"}]},
+            trading, {"code": "0", "data": []},
+        ]
+        snapshots = [await self.okx.wallet() for _ in range(3)]
+        self.assertEqual([snapshot.funding_holdings for snapshot in snapshots], [None, None, ()])
+        for snapshot in snapshots:
+            self.assertEqual(snapshot.available_usdt, Decimal(3))
+            self.assertEqual(snapshot.available_by_asset, (("USDT", Decimal(3)),))
 
     async def test_okx_rejects_missing_or_overprivileged_key(self):
         for permissions in (None, "trade", "read_only,trade", "read_only,withdraw", "read_only,other"):
@@ -145,6 +181,8 @@ class VenueReaderTests(unittest.IsolatedAsyncioTestCase):
         snapshot = await self.binance.wallet()
         self.assertEqual(snapshot.available_usdt, Decimal("2.4"))
         self.assertEqual(snapshot.holdings, (("BTC", Decimal("0.002")), ("USDT", Decimal("13.4"))))
+        self.assertEqual(snapshot.available_by_asset, (("USDT", Decimal("2.4")),))
+        self.assertIsNone(snapshot.funding_holdings)
         self.response.json.return_value["balances"].append({"asset": "BTC", "free": "0", "locked": "0"})
         with self.assertRaises(FillHistoryUnavailable):
             await self.binance.wallet()

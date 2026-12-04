@@ -130,18 +130,27 @@ async def refresh_technical_setup(market, setup, fee_rate, *, quote: Quote | Non
     }, ""
 
 
-async def minimum_order_exceeds_budget(market, symbol: str, plan: dict, budget: Decimal) -> bool:
-    """Reject a USDT card only when the verified venue minimum cannot fit the position cap."""
-    if plan["quote_asset"] != "USDT":
-        return False
+async def minimum_order_block_reason(
+    market, symbol: str, plan: dict, budget: Decimal | None, *, available_quote: Decimal | None = None,
+) -> str:
+    """Check that the smallest spot order fits the session and confirmed quote balance."""
+    quote = plan["quote_asset"]
+    if available_quote is not None and available_quote <= 0:
+        return "insufficient_free_quote_balance"
+    if available_quote is None and (budget is None or quote != "USDT"):
+        return ""
     try:
         rules = await market.instrument_rules(symbol)
     except MarketError:
-        return False
-    if rules.quote != "USDT":
-        return False
+        return "minimum_order_rules_unavailable" if available_quote is not None else ""
+    if rules.quote != quote:
+        return "minimum_order_rules_unavailable" if available_quote is not None else ""
     minimum = max(rules.min_notional or Decimal(0), rules.min_quantity * Decimal(str(plan["entry_min"])))
-    return minimum > budget * Decimal(str(MAX_POSITION_FRACTION))
+    if available_quote is not None and minimum > available_quote:
+        return "insufficient_free_quote_balance"
+    if budget is not None and quote == "USDT" and minimum > budget * Decimal(str(MAX_POSITION_FRACTION)):
+        return "minimum_order_exceeds_session_position_limit"
+    return ""
 
 
 def _event_bars(frame, event_known_at):

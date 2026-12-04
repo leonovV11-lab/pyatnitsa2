@@ -19,6 +19,7 @@ from market import valid_asset_code
 
 _PATH = "/api/v5/trade/fills-history"
 _BALANCE_PATH = "/api/v5/account/balance"
+OKX_FUNDING_BALANCE_PATH = "/api/v5/asset/balances"
 _HOSTS = {"openapi.okx.com", "eea.okx.com", "us.okx.com"}
 _PAGE_SIZE = 100
 _MAX_PAGES = 10
@@ -238,8 +239,8 @@ class OkxFills:
         return await self._read_private(_PATH, params)
 
     async def _read_private(self, endpoint, params):
-        if endpoint not in {_PATH, _BALANCE_PATH, "/api/v5/trade/order", "/api/v5/account/config",
-                            "/api/v5/account/trade-fee"}:
+        if endpoint not in {_PATH, _BALANCE_PATH, OKX_FUNDING_BALANCE_PATH, "/api/v5/trade/order",
+                            "/api/v5/account/config", "/api/v5/account/trade-fee"}:
             raise ValueError("Unsupported private read endpoint")
         path = f"{endpoint}?{urlencode(params)}" if params else endpoint
         stamp = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")

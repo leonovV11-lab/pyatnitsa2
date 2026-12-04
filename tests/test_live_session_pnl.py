@@ -108,7 +108,7 @@ class SessionPnlTests(unittest.IsolatedAsyncioTestCase):
         response.status = 200
         response.json = AsyncMock(return_value={"code": "0", "data": []})
         client = OkxFills(session, "openapi.okx.com", "fixture-key", "fixture-secret", "fixture-passphrase")
-        for path in ("/api/v5/account/config", "/api/v5/account/balance"):
+        for path in ("/api/v5/account/config", "/api/v5/account/balance", "/api/v5/asset/balances"):
             with self.subTest(path=path):
                 self.assertEqual(await client._read_private(path, {}), [])
                 args, kwargs = session.get.call_args
@@ -118,3 +118,8 @@ class SessionPnlTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(headers["OK-ACCESS-SIGN"], base64.b64encode(expected).decode())
                 self.assertEqual(args[0], "https://openapi.okx.com" + path)
+        calls = session.get.call_count
+        for path in ("/api/v5/asset/transfer", "/api/v5/asset/withdrawal"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                await client._read_private(path, {})
+        self.assertEqual(session.get.call_count, calls)

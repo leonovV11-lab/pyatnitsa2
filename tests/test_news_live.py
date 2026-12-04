@@ -4,6 +4,7 @@ import unittest
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -13,8 +14,9 @@ import pandas as pd
 
 from live_delivery import TelegramPublisher
 from live_session import SessionJournal
+from live_session_pnl import FillHistoryUnavailable
 from live_telegram import DeliveryResult
-from market import Market, MarketError, Quote
+from market import InstrumentRules, Market, MarketError, Quote
 from news_agent_team import ROLE_GROUPS
 from news_live import (
     LiveJournal,
@@ -370,6 +372,55 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([call.args[0]["symbol"] for call in output.call_args_list], symbols[-10:][::-1])
             self.assertEqual(journal.report()["technical_setups"], {"active": 10})
             publisher.flush.assert_awaited_once()
+
+    async def test_connected_wallet_is_checked_before_cards_and_filters_unfunded_quotes(self):
+        now = time.time()
+        symbols = ("BTC/USDT", "ETH/USDC", "SOL/EUR")
+        options = SimpleNamespace(venue="okx", symbols=symbols)
+        with TemporaryDirectory() as root:
+            journal = LiveJournal(Path(root) / "live.sqlite3")
+            sessions = SessionJournal(journal.connect)
+            for index, value in enumerate(("/start", "OKX, 100 USDT, 1ч", "Нет активов", "Начать"), 1):
+                sessions.handle("owner", index, value, as_of=now)
+            event = journal.observe(release(now))
+            assert event is not None
+            publisher = TelegramPublisher(Mock(), 42, "owner", journal.telegram)
+            snapshot = SimpleNamespace(available_by_asset=(("USDT", Decimal(20)), ("USDC", Decimal(3))))
+            reader = SimpleNamespace(wallet=AsyncMock(side_effect=[FillHistoryUnavailable("timeout"), snapshot]))
+            market = Mock(spec=Market, exchange="okx")
+            market.instrument_rules = AsyncMock(side_effect=lambda symbol: InstrumentRules(
+                "okx", symbol, symbol.replace("/", "-"), *symbol.split("/"),
+                Decimal("0.01"), Decimal("0.001"), Decimal("0.001"), None, min_notional=Decimal(5),
+            ))
+            monitor = LiveMonitor(None, None, journal, options, publisher=publisher, technical_fee_rate=0.001,
+                                  sessions=sessions, markets={"okx": market},
+                                  position_ops=SimpleNamespace(readers={"okx": reader}))
+            monitor.listed_news = {(event["id"], event["revision"])}
+            candidates = [(event, symbol, {"setup": {"symbol": symbol}, "market": {}}) for symbol in symbols]
+            quotes = {symbol: Quote(symbol, "okx", 99.99, 100, 10, 10, now) for symbol in symbols}
+
+            async def price(_market, setup, _fee, *, quote=None):
+                return {**technical_plan(now), "quote_asset": setup["symbol"].split("/")[1]}, ""
+
+            with (
+                patch("news_live.load_fresh_quotes", new=AsyncMock(return_value=quotes)) as load_quotes,
+                patch("news_live.refresh_technical_setup", new=AsyncMock(side_effect=price)),
+                patch("live_delivery.send_signal", new=AsyncMock(
+                    return_value=DeliveryResult("sent", message_id=3),
+                )) as send,
+                patch("news_live.emit"),
+                patch("live_delivery.emit"),
+            ):
+                await monitor.publish_technical_setups(candidates)
+                load_quotes.assert_not_awaited()
+                send.assert_not_awaited()
+                await monitor.publish_technical_setups(candidates)
+
+            self.assertEqual(reader.wallet.await_count, 2)
+            reader.wallet.assert_awaited_with(include_funding=False)
+            send.assert_awaited_once()
+            assert send.await_args is not None
+            self.assertEqual(send.await_args.args[2]["symbol"], "BTC/USDT")
 
     async def test_thirty_qualified_cards_fit_inside_five_minutes(self):
         now = time.time()

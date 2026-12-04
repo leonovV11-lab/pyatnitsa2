@@ -12,6 +12,7 @@ from collections.abc import Callable
 from contextlib import AsyncExitStack, closing
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from itertools import islice
 from pathlib import Path
 
@@ -27,7 +28,7 @@ from live_market_check import (
     FIFTEEN_MINUTES,
     FIVE_MINUTES,
     analyze_reaction,
-    minimum_order_exceeds_budget,
+    minimum_order_block_reason,
     refresh_plan,
     refresh_technical_setup,
 )
@@ -42,6 +43,7 @@ from live_reply_worker import (
 )
 from live_session import Session, SessionJournal, has_active_session
 from live_session_assistant import LoadVenue, SessionAssistant
+from live_session_pnl import FillHistoryUnavailable
 from live_slots import SlotJournal
 from live_telegram import MOSCOW_TIME, parse_chat_id, verify_chat
 from live_venue_readers import OkxVenueReader, configured_readers
@@ -878,6 +880,16 @@ class LiveMonitor:
                     and not self.journal.has_setup(event["id"], self.venue, symbol)]
         if not eligible:
             return
+        available = None
+        reader = self.position_ops.readers.get(self.venue) if self.position_ops is not None and session else None
+        if reader is not None:
+            try:
+                async with asyncio.timeout(10):
+                    wallet = await reader.wallet(include_funding=False)
+            except (TimeoutError, FillHistoryUnavailable):
+                emit({"type": "technical_setups_paused", "venue": self.venue, "reason": "wallet_read_unavailable"})
+                return
+            available = dict(wallet.available_by_asset)
         eligible.sort(key=lambda row: (-row[2]["setup"].get("score", 0), row[1], row[0]["id"]))
         books = await load_fresh_quotes(self.market, (symbol for _, symbol, _ in eligible))
         priced = []
@@ -889,9 +901,12 @@ class LiveMonitor:
             if plan is None:
                 self.watch(event, symbol, reason)
                 continue
-            if (session is not None and session.budget is not None
-                    and await minimum_order_exceeds_budget(self.market, symbol, plan, session.budget)):
-                self.watch(event, symbol, "minimum_order_exceeds_session_position_limit")
+            blocked = await minimum_order_block_reason(
+                self.market, symbol, plan, session.budget if session is not None else None,
+                available_quote=available.get(plan["quote_asset"], Decimal(0)) if available is not None else None,
+            )
+            if blocked:
+                self.watch(event, symbol, blocked)
                 continue
             priced.append((plan, event, symbol, draft))
         priced.sort(key=lambda row: (-row[0]["stressed_ratio"], -row[3]["setup"].get("score", 0),
