@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pandas as pd
 
 from live_market_check import (
+    analyze_reaction,
     inspect_market,
     observe_reaction,
     prepare_candidate,
@@ -100,6 +101,39 @@ class LiveMarketTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(draft)
         self.assertIn("рост", reason)
         self.assertEqual(self.market.quote_calls, 0)
+
+    async def test_combined_analysis_reuses_observation_and_one_candle_request_set(self):
+        with patch.object(self.market, "candles", wraps=self.market.candles) as fetch:
+            observation, observed_reason, draft, draft_reason = await analyze_reaction(
+                self.market, SYMBOL, NOW - 500, want_candidate=True,
+            )
+        self.assertEqual((observed_reason, draft_reason), ("", ""))
+        assert draft is not None
+        self.assertIs(draft["market"], observation)
+        self.assertCountEqual(
+            [call.args[:2] for call in fetch.await_args_list],
+            [(pair, timeframe) for pair in (SYMBOL, "BTC/USDT") for timeframe in ("5m", "15m")],
+        )
+        self.assertEqual(self.market.quote_calls, 0)
+
+    async def test_observation_only_does_not_evaluate_trade_candidate(self):
+        with patch("live_market_check.candidate_setups") as evaluate:
+            observation, observed_reason, draft, draft_reason = await analyze_reaction(
+                self.market, SYMBOL, NOW - 500, want_candidate=False,
+            )
+        evaluate.assert_not_called()
+        self.assertIsNotNone(observation)
+        self.assertEqual((observed_reason, draft, draft_reason), ("", None, ""))
+
+    async def test_combined_analysis_shares_missing_market_reason(self):
+        with patch.object(self.market, "candles", side_effect=MarketError("Data unavailable")):
+            observation, observed_reason, draft, draft_reason = await analyze_reaction(
+                self.market, SYMBOL, NOW - 500, want_candidate=True,
+            )
+        self.assertIsNone(observation)
+        self.assertIsNone(draft)
+        self.assertTrue(observed_reason)
+        self.assertEqual(draft_reason, observed_reason)
 
     async def test_requires_a_full_candle_after_knowledge_time(self):
         result, reason = await self.inspect(NOW - 300)

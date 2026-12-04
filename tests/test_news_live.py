@@ -67,6 +67,26 @@ class LiveSignalTests(unittest.TestCase):
             changes = journal.invalidate({"fed": "ok"}, now + 1, listed=set())
             self.assertEqual({row["type"] for row in changes}, {"signal_update", "technical_setup_update"})
 
+    def test_technical_card_limit_is_rolling_per_chat_and_survives_restart(self):
+        now = time.time()
+        with TemporaryDirectory() as root:
+            path = Path(root) / "live.sqlite3"
+            journal = LiveJournal(path)
+            event = journal.observe(release(now))
+            for index in range(30):
+                stamp = now + index
+                self.assertIsNotNone(journal.issue_setup(event, "okx", f"ASSET{index}/USDT",
+                                                         technical_plan(stamp), as_of=stamp, telegram_route="owner"))
+            journal = LiveJournal(path)
+            self.assertIsNone(journal.issue_setup(event, "binance", "NEW/USDT", technical_plan(now + 299),
+                                                  as_of=now + 299, telegram_route="owner"))
+            self.assertIsNotNone(journal.issue_setup(event, "binance", "OTHER/USDT", technical_plan(now + 299),
+                                                     as_of=now + 299, telegram_route="other-chat"))
+            self.assertIsNotNone(journal.issue_setup(event, "binance", "NEW/USDT", technical_plan(now + 300),
+                                                     as_of=now + 300, telegram_route="owner"))
+            self.assertIsNone(journal.issue_setup(event, "okx", "LAST/USDT", technical_plan(now + 300),
+                                                  as_of=now + 300, telegram_route="owner"))
+
     def test_gate_distinguishes_direct_events_from_cross_market_research(self):
         self.assertEqual(classify_live_event("fed", "Federal Reserve issues FOMC statement"),
                          ("us_monetary_policy", True))
@@ -290,9 +310,9 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
             with (
                 patch("news_live.fetch_official_news", new=AsyncMock(return_value=([release(now)], {"fed": "ok"}))),
                 patch("news_live.fetch_discovery_news", new=AsyncMock(return_value=([], {}))),
-                patch("news_live.observe_reaction", new=AsyncMock(return_value=(reaction(), ""))),
-                patch("news_live.prepare_candidate",
-                      new=AsyncMock(return_value=({"setup": {"score": 85}, "market": reaction()}, ""))),
+                patch("news_live.analyze_reaction", new=AsyncMock(
+                    return_value=(reaction(), "", {"setup": {"score": 85}, "market": reaction()}, ""),
+                )),
                 patch("news_live.load_fresh_quotes", new=AsyncMock(return_value={
                     "BTC/USDT": Quote("BTC/USDT", "okx", 99.99, 100, 10, 10, now),
                 }), create=True),
@@ -347,9 +367,48 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
             batch.assert_awaited_once()
             assert batch.await_args is not None
             self.assertEqual(tuple(batch.await_args.args[1]), tuple(symbols))
-            self.assertEqual([call.args[0]["symbol"] for call in output.call_args_list], symbols[-4:][::-1])
-            self.assertEqual(journal.report()["technical_setups"], {"active": 4})
+            self.assertEqual([call.args[0]["symbol"] for call in output.call_args_list], symbols[-10:][::-1])
+            self.assertEqual(journal.report()["technical_setups"], {"active": 10})
             publisher.flush.assert_awaited_once()
+
+    async def test_thirty_qualified_cards_fit_inside_five_minutes(self):
+        now = time.time()
+        symbols = [f"ASSET{i:02}/USDT" for i in range(42)]
+        options = SimpleNamespace(venue="okx", symbols=symbols)
+        with TemporaryDirectory() as root:
+            journal = LiveJournal(Path(root) / "live.sqlite3")
+            event = journal.observe(release(now))
+            assert event is not None
+            publisher = TelegramPublisher(Mock(), 42, "owner", journal.telegram)
+            monitor = LiveMonitor(None, None, journal, options, publisher=publisher, technical_fee_rate=0.001)
+            monitor.listed_news = {(event["id"], event["revision"])}
+            candidates = [(event, symbol, {"setup": {"symbol": symbol, "score": 100 - i}, "market": {}})
+                          for i, symbol in enumerate(symbols)]
+            current = now
+
+            async def quote_batch(_market, requested):
+                return {symbol: Quote(symbol, "okx", 99.99, 100, 10, 10, current) for symbol in requested}
+
+            async def price(_market, setup, _fee, *, quote=None):
+                return {**technical_plan(current), "stressed_ratio": 1 + symbols.index(setup["symbol"]) / 10}, ""
+
+            with (
+                patch("news_live.time.time", side_effect=lambda: current),
+                patch("news_live.load_fresh_quotes", new=AsyncMock(side_effect=quote_batch)),
+                patch("news_live.refresh_technical_setup", new=AsyncMock(side_effect=price)) as checked,
+                patch("live_delivery.send_signal", new=AsyncMock(return_value=DeliveryResult("sent", message_id=3))),
+                patch("live_delivery.edit_signal", new=AsyncMock(return_value=DeliveryResult("sent", message_id=3))),
+                patch("news_live.emit"),
+                patch("live_delivery.emit"),
+            ):
+                for elapsed in (0, 60, 120, 180, 240):
+                    current = now + elapsed
+                    await monitor.publish_technical_setups(candidates)
+                    for second in range(1, 10):
+                        current = now + elapsed + second
+                        await publisher.flush()
+            self.assertGreaterEqual(checked.await_count, len(symbols))
+            self.assertEqual(journal.telegram.counts(), {"sent": 30})
 
     async def test_continuous_scanner_runs_again_while_review_is_waiting(self):
         review_started = asyncio.Event()
@@ -558,7 +617,8 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(journal, "current_news", return_value=events),
                 patch.object(monitor.market, "spot_symbols", new=AsyncMock(return_value=catalog)),
                 patch.object(monitor.market, "universe", new=AsyncMock(return_value=[])),
-                patch("news_live.observe_reaction", new=AsyncMock(return_value=(None, "benchmark_unavailable"))) as observe,
+                patch("news_live.analyze_reaction",
+                      new=AsyncMock(return_value=(None, "benchmark_unavailable", None, ""))) as observe,
                 patch("news_live.emit") as output,
             ):
                 await monitor.scan_once()
@@ -624,9 +684,10 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
             steps.append("source")
             return [updated if revised and steps.count("source") > 1 else initial], {"fed": "ok"}
 
-        async def prepare(_market, symbol, _event_known_at):
+        async def analyze(_market, symbol, _event_known_at, *, want_candidate):
+            self.assertTrue(want_candidate)
             steps.append("chart")
-            return {"setup": {"symbol": symbol}, "market": {"move": 0.025, "symbol": symbol}}, ""
+            return reaction(), "", {"setup": {"symbol": symbol}, "market": {"move": 0.025, "symbol": symbol}}, ""
 
         def assess(*_args, **kwargs):
             self.assertLessEqual(kwargs["before"], kwargs["as_of"])
@@ -671,8 +732,7 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
             with (
                 patch("news_live.fetch_official_news", new=AsyncMock(side_effect=sources)),
                 patch("news_live.fetch_discovery_news", new=AsyncMock(return_value=([], {}))),
-                patch("news_live.observe_reaction", new=AsyncMock(return_value=(reaction(), ""))),
-                patch("news_live.prepare_candidate", new=AsyncMock(side_effect=prepare)),
+                patch("news_live.analyze_reaction", new=AsyncMock(side_effect=analyze)),
                 patch("news_live.assess_recorded_history", side_effect=assess),
                 patch("news_live.analyze_team", new=AsyncMock(side_effect=review)),
                 patch("news_live.refresh_plan", new=AsyncMock(side_effect=refresh)),
@@ -746,7 +806,7 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_ranks_all_sixteen_pairs_before_requesting_quotes_or_agents(self):
         symbols = tuple(f"ASSET{index}/USDT" for index in range(16))
         steps, output, _ = await self.verify_flow(symbols=symbols, stale_symbol=symbols[-1])
-        self.assertEqual(steps[:33], ["source", *(["chart", "math"] * 16)])
+        self.assertEqual(steps[:33], ["source", *(["chart"] * 16), *(["math"] * 16)])
         self.assertEqual(steps[33:], ["quote"] * 16 + ["agents", "source", "quote"])
         ranking = next(item for item in output if item["type"] == "candidate_ranking")
         self.assertEqual(ranking["ranked"], 16)
@@ -830,13 +890,15 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
                       new=AsyncMock(return_value=([headline, uncatalogued], {"eia": "ok"}))),
                 patch("news_live.fetch_discovery_news",
                       new=AsyncMock(return_value=([media_report], {"bbc_world": "ok"}))),
-                patch("news_live.observe_reaction", new=AsyncMock(return_value=(reaction("down"), ""))),
-                patch("news_live.prepare_candidate", new=AsyncMock()) as trade_candidate,
+                patch("news_live.analyze_reaction", new=AsyncMock(
+                    return_value=(reaction("down"), "", None, ""),
+                )) as observations,
                 patch("news_live.emit") as output,
             ):
                 await monitor.scan_once()
                 await monitor.scan_once()
-            trade_candidate.assert_not_called()
+            self.assertTrue(observations.await_args_list)
+            self.assertTrue(all(call.kwargs["want_candidate"] is False for call in observations.await_args_list))
             updates = [call.args[0] for call in output.call_args_list if call.args[0]["type"] == "market_reaction"]
             self.assertEqual(len(updates), 4)
             self.assertEqual({row["family"] for row in updates}, {"energy_supply", "uncatalogued"})
@@ -858,8 +920,7 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
             monitor = LiveMonitor(None, None, journal, options, collect_market_evidence=True)
             collector = AsyncMock(return_value=1)
             with (
-                patch("news_live.observe_reaction", new=AsyncMock(return_value=(reaction(), ""))),
-                patch("news_live.prepare_candidate", new=AsyncMock(return_value=({"setup": {}}, ""))),
+                patch("news_live.analyze_reaction", new=AsyncMock(return_value=(reaction(), "", {"setup": {}}, ""))),
                 patch("news_live.assess_recorded_history") as fills,
                 patch.object(monitor.sampler, "collect", collector),
                 patch("news_live.emit"),

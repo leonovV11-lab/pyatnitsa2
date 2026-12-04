@@ -35,6 +35,7 @@ class TelegramOutbox:
                     UNIQUE(event_id, venue, symbol)
                 );
                 CREATE INDEX IF NOT EXISTS live_setups_active ON live_setups(status, expires_at);
+                CREATE INDEX IF NOT EXISTS live_setups_issued ON live_setups(issued_at);
                 CREATE VIEW IF NOT EXISTS telegram_signal_records AS
                     SELECT id, status, expires_at, payload, issued_at, reason FROM live_signals
                     UNION ALL

@@ -238,27 +238,37 @@ async def _prepare_reaction(market, symbol, event_known_at) -> tuple[tuple[dict,
     return (observation, five, fifteen), ""
 
 
+async def analyze_reaction(
+    market, symbol, event_known_at, *, want_candidate: bool,
+) -> tuple[dict | None, str, dict | None, str]:
+    """Return observation, observation reason, optional candidate and candidate reason."""
+    prepared, reason = await _prepare_reaction(market, symbol, event_known_at)
+    if prepared is None:
+        return None, reason, None, reason if want_candidate else ""
+    observation, five, fifteen = prepared
+    if not want_candidate:
+        return observation, "", None, ""
+    if observation["direction"] != "up" or observation["reaction_close"] <= observation["baseline_close"]:
+        return observation, "", None, "Закрытые свечи после подтверждения события не показывают рост для спотового входа"
+    candidates = candidate_setups(symbol, five, fifteen, observation["btc_bullish"])
+    candidate = next((row for row in candidates if row["strategy"] == BASELINE and row["eligible"]), None)
+    if candidate is None:
+        return observation, "", None, "Тренд, режим BTC или оценка стратегии не подтверждают спотовый вход"
+
+    setup = {**candidate, "event_known_at": event_known_at, "snapshot_5m_close": observation["latest_closed_at"]}
+    return observation, "", {"setup": setup, "market": observation}, ""
+
+
 async def observe_reaction(market, symbol, event_known_at) -> tuple[dict | None, str]:
     """Describe the signed move on complete candles following confirmed news."""
-    prepared, reason = await _prepare_reaction(market, symbol, event_known_at)
-    return (prepared[0], "") if prepared is not None else (None, reason)
+    observation, reason, _, _ = await analyze_reaction(market, symbol, event_known_at, want_candidate=False)
+    return observation, reason
 
 
 async def prepare_candidate(market, symbol, event_known_at) -> tuple[dict | None, str]:
     """Filter a candidate using closed candles before sizing it against the book."""
-    prepared, reason = await _prepare_reaction(market, symbol, event_known_at)
-    if prepared is None:
-        return None, reason
-    observation, five, fifteen = prepared
-    if observation["direction"] != "up" or observation["reaction_close"] <= observation["baseline_close"]:
-        return None, "Закрытые свечи после подтверждения события не показывают рост для спотового входа"
-    candidates = candidate_setups(symbol, five, fifteen, observation["btc_bullish"])
-    candidate = next((row for row in candidates if row["strategy"] == BASELINE and row["eligible"]), None)
-    if candidate is None:
-        return None, "Тренд, режим BTC или оценка стратегии не подтверждают спотовый вход"
-
-    setup = {**candidate, "event_known_at": event_known_at, "snapshot_5m_close": observation["latest_closed_at"]}
-    return {"setup": setup, "market": observation}, ""
+    _, _, draft, reason = await analyze_reaction(market, symbol, event_known_at, want_candidate=True)
+    return draft, reason
 
 
 async def inspect_market(market, symbol, event_known_at, budget, fee_rate) -> tuple[dict | None, str]:

@@ -26,9 +26,8 @@ from live_execution_ledger import ExecutionLedger
 from live_market_check import (
     FIFTEEN_MINUTES,
     FIVE_MINUTES,
+    analyze_reaction,
     minimum_order_exceeds_budget,
-    observe_reaction,
-    prepare_candidate,
     refresh_plan,
     refresh_technical_setup,
 )
@@ -77,7 +76,9 @@ CHART_MINUTES_SECONDS = FIVE_MINUTES
 SCAN_CANDLE_INTERVALS = {"5m": FIVE_MINUTES, "15m": FIFTEEN_MINUTES}
 MAX_REVIEWS_PER_SCAN = 4
 TECHNICAL_SETUP_TTL = 60
-MAX_TECHNICAL_SETUPS_PER_SCAN = 4
+MAX_TECHNICAL_SETUPS_PER_SCAN = 10
+TECHNICAL_WINDOW_SECONDS = 300
+MAX_TECHNICAL_SETUPS_PER_WINDOW = 30
 DISCOVERY_SOURCES = (
     NewsSource("bbc_world", "BBC World", "https://feeds.bbci.co.uk/news/world/rss.xml",
                "www.bbc.co.uk", "/news/"),
@@ -294,6 +295,19 @@ class LiveJournal(HeadlineJournal):
             ).fetchone()
             return row is not None and self.current_revision(db, card["event_id"], as_of) == card["revision"]
 
+    @staticmethod
+    def _technical_slots(db, route, as_of) -> int:
+        consumed = db.execute("""
+            SELECT COUNT(*) FROM live_setups s
+            JOIN telegram_deliveries d ON d.signal_id=s.id
+            WHERE d.route=? AND s.issued_at>?
+        """, (route, as_of - TECHNICAL_WINDOW_SECONDS)).fetchone()[0]
+        return max(0, MAX_TECHNICAL_SETUPS_PER_WINDOW - consumed)
+
+    def technical_slots(self, route, as_of) -> int:
+        with closing(self.connect()) as db:
+            return self._technical_slots(db, route, as_of)
+
     def issue_setup(self, event, venue, symbol, plan, *, as_of, telegram_route, details=None,
                     session: Session | None = None, chart_bars=None):
         quote_time = plan["quote_observed_at"]
@@ -325,6 +339,8 @@ class LiveJournal(HeadlineJournal):
             if session is not None and not has_active_session(db, telegram_route, session.id, as_of=as_of):
                 return None
             if self.current_revision(db, event["id"], as_of) != event["revision"]:
+                return None
+            if not self._technical_slots(db, telegram_route, as_of):
                 return None
             result = db.execute("""
                 INSERT OR IGNORE INTO live_setups
@@ -799,12 +815,15 @@ class LiveMonitor:
     async def scan_event(self, market, event, history, symbols, *, technical_setups=None, coverage=None):
         options = self.options
         family, eligible = classify_live_event(event["source"], event["title"])
+        want_candidate = eligible and (
+            options.budget is not None or self.sampler is not None or technical_setups is not None
+        )
         observations = await asyncio.gather(*(
-            observe_reaction(market, symbol, event["known_at"]) for symbol in symbols
+            analyze_reaction(market, symbol, event["known_at"], want_candidate=want_candidate) for symbol in symbols
         ))
         candidates = []
         evidence_symbols = []
-        for symbol, (observation, reason) in zip(symbols, observations, strict=True):
+        for symbol, (observation, reason, draft, draft_reason) in zip(symbols, observations, strict=True):
             if coverage is not None:
                 coverage["observed" if observation is not None else reason] += 1
             if observation is None:
@@ -817,12 +836,11 @@ class LiveMonitor:
                 reason = "topic_unclassified" if family == "uncatalogued" else "market_link_unvalidated"
                 self.watch(event, symbol, reason, family=family)
                 continue
-            if options.budget is None and self.sampler is None and technical_setups is None:
+            if not want_candidate:
                 self.watch(event, symbol, "sizing_parameters_required", family=family)
                 continue
-            draft, reason = await prepare_candidate(market, symbol, event["known_at"])
             if draft is None:
-                self.watch(event, symbol, reason)
+                self.watch(event, symbol, draft_reason)
                 continue
             if self.sampler is not None:
                 evidence_symbols.append(symbol)
@@ -845,6 +863,9 @@ class LiveMonitor:
     async def publish_technical_setups(self, candidates, *, selected_session: Session | None = None):
         publisher, fee_rate = self.publisher, self.technical_fee_rate
         if not candidates or publisher is None or fee_rate is None:
+            return
+        limit = min(MAX_TECHNICAL_SETUPS_PER_SCAN, self.journal.technical_slots(publisher.route, time.time()))
+        if not limit:
             return
         session = self.sessions.active(publisher.route, as_of=time.time()) if self.sessions is not None else None
         if self.sessions is not None:
@@ -877,7 +898,7 @@ class LiveMonitor:
                                      row[2], row[1]["id"]))
         issued = 0
         for plan, event, symbol, draft in priced:
-            if issued >= MAX_TECHNICAL_SETUPS_PER_SCAN:
+            if issued >= limit:
                 break
             if self.review_blocker(event):
                 continue
@@ -1067,7 +1088,8 @@ class LiveMonitor:
             ))
         observed = coverage.pop("observed", 0)
         emit({"type": "scan_market_coverage", "venue": self.venue, "verified_events": len(verified_events),
-              "checked": observed + sum(coverage.values()), "observed": observed, "unavailable": dict(coverage)})
+              "checked": observed + sum(coverage.values()), "observed": observed, "unavailable": dict(coverage),
+              "technical_candidates": len(technical_setups or ())})
         await self.publish_technical_setups(technical_setups, selected_session=selected_session)
         if self.all_pairs:
             chart_close = int(time.time() // CHART_MINUTES_SECONDS) * CHART_MINUTES_SECONDS
@@ -1169,11 +1191,14 @@ async def run_monitor(options, journal, publisher=None):
                 elif technical_fee is not None:
                     tasks.create_task(run_replies(publisher.bot, publisher.chat_id, publisher.route, None, wake))
             while True:
+                started = time.monotonic()
                 await monitor.scan_once(background_reviews=options.team)
-                try:
-                    await asyncio.wait_for(wake.wait(), timeout=options.interval)
-                except TimeoutError:
-                    pass
+                remaining = options.interval - (time.monotonic() - started)
+                if remaining > 0:
+                    try:
+                        await asyncio.wait_for(wake.wait(), timeout=remaining)
+                    except TimeoutError:
+                        pass
                 wake.clear()
 
 
