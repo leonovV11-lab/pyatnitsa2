@@ -241,7 +241,7 @@ class OkxFills:
         if endpoint not in {_PATH, _BALANCE_PATH, "/api/v5/trade/order", "/api/v5/account/config",
                             "/api/v5/account/trade-fee"}:
             raise ValueError("Unsupported private read endpoint")
-        path = f"{endpoint}?{urlencode(params)}"
+        path = f"{endpoint}?{urlencode(params)}" if params else endpoint
         stamp = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         signature = hmac.digest(self._secret.encode(), f"{stamp}GET{path}".encode(), "sha256")
         headers = {

@@ -1,5 +1,6 @@
 """Compose owner-only Telegram session prompts and fill-based reports."""
 
+import asyncio
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
@@ -15,12 +16,14 @@ from live_session import (
     HOLDINGS_NONE_BUTTON,
     HOLDINGS_SKIP_BUTTON,
     START_BUTTON,
+    WALLET_IMPORT_BUTTON,
     Session,
     SessionJournal,
     normalize_venue,
     venue_name,
 )
 from live_session_pnl import FillHistoryUnavailable, SessionPnl
+from live_venue_readers import ReadPermissionRequired, WalletSnapshot
 from market import SUPPORTED_EXCHANGES, MarketError
 
 LoadVenue = Callable[[str], Awaitable[str | None]]
@@ -40,6 +43,10 @@ class FillReader(Protocol):
     async def report(self, *, start: float, end: float) -> SessionPnl: ...
 
 
+class WalletReader(Protocol):
+    async def wallet(self) -> WalletSnapshot: ...
+
+
 @dataclass(frozen=True)
 class AssistantReply:
     text: str
@@ -53,6 +60,7 @@ class SessionAssistant:
         count_sent: Callable[[str, int], int], *, position_report: Callable[[Session], str] | None = None,
         read_venues: Collection[str] = (),
         load_venue: LoadVenue | None = None,
+        wallet_readers: Mapping[str, WalletReader] | None = None,
     ):
         self.journal = journal
         self.route = route
@@ -61,7 +69,8 @@ class SessionAssistant:
         )
         self.count_sent = count_sent
         self.position_report = position_report
-        self.read_venues = set(read_venues) | self.fills.keys()
+        self.wallet_readers = wallet_readers or {}
+        self.read_venues = set(read_venues) | self.fills.keys() | self.wallet_readers.keys()
         self.load_venue = load_venue
 
     def _keyboard(
@@ -75,13 +84,52 @@ class SessionAssistant:
             keys = (EDIT_FIELDS[:3], EDIT_FIELDS[3:], ("/status", "/stop"))
         else:
             keys = _SESSION_KEYS.get(phase, (("/start", "/help"),))
+            if session is not None and session.venue in self.wallet_readers:
+                if phase in {"balance", "holdings"}:
+                    keys = ((WALLET_IMPORT_BUTTON,), *keys)
+                elif phase in {"active", "ended"}:
+                    keys = (*keys, ("/balance",))
         return ReplyKeyboardMarkup(keys, resize_keyboard=True)
+
+    async def _wallet(self, venue: str) -> tuple[WalletSnapshot | None, str]:
+        name = venue_name(venue)
+        reader = self.wallet_readers.get(venue)
+        if reader is None:
+            return None, f"Чтение торгового счёта {name} ещё не подключено."
+        try:
+            async with asyncio.timeout(9):
+                snapshot = await reader.wallet()
+        except ReadPermissionRequired:
+            return None, f"Для чтения счёта {name} нужен API-ключ только с разрешением Read."
+        except (FillHistoryUnavailable, TimeoutError):
+            return None, f"Торговый счёт {name} сейчас недоступен. Повтори /balance позже."
+        assets = ", ".join(f"{asset} {amount:f}" for asset, amount in snapshot.holdings[:16])
+        extra = len(snapshot.holdings) - 16
+        if extra > 0:
+            assets += f" и ещё {extra}"
+        return snapshot, (
+            f"💼 Торговый счёт {name} · свободно {snapshot.available_usdt:f} USDT.\n"
+            f"Остатки · {assets or 'положительных остатков нет'}."
+        )
 
     async def handle(self, update_id: int, text: str, *, as_of: float) -> AssistantReply | None:
         command, _, argument = text.strip().partition(" ")
         command = command.casefold()
+        draft = self.journal.get(self.route, as_of=as_of)
+        if command == "/balance":
+            venue = draft.venue if draft is not None else None
+            if argument.strip():
+                venue = normalize_venue(argument)
+                if venue not in self.journal.venues and venue not in self.wallet_readers:
+                    return AssistantReply("Проверь название биржи. Например, /balance OKX.", self._keyboard(draft))
+            elif venue is None and len(self.wallet_readers) == 1:
+                venue = next(iter(self.wallet_readers))
+            if venue is None:
+                return AssistantReply("Укажи биржу. Например, /balance OKX.", self._keyboard(draft))
+            _, body = await self._wallet(venue)
+            return AssistantReply(body, self._keyboard(draft))
         if command == "/pnl":
-            current = self.journal.get(self.route, as_of=as_of)
+            current = draft
             argument = argument.strip()
             if argument and not (argument.isascii() and argument.isdecimal() and len(argument) <= 18):
                 return AssistantReply("Укажи номер сессии, например /pnl 12.", self._keyboard(current))
@@ -90,7 +138,6 @@ class SessionAssistant:
             return AssistantReply(text, self._keyboard(current))
 
         if self.load_venue is not None and not command.startswith("/"):
-            draft = self.journal.get(self.route, as_of=as_of)
             selection, separator, settings = text.strip().partition(",")
             if draft is not None and draft.phase == "venue":
                 venue = normalize_venue(selection)
@@ -118,16 +165,41 @@ class SessionAssistant:
                     text = f"{confirmed}{separator}{settings}"
                 else:
                     as_of += time.monotonic() - started
-        reply = self.journal.handle(self.route, update_id, text, as_of=as_of)
+        wallet = None
+        wallet_text = ""
+        if text.strip().casefold() == WALLET_IMPORT_BUTTON.casefold():
+            if draft is None or draft.venue is None or draft.phase not in {"balance", "holdings"}:
+                wallet_text = "Текущие остатки доступны по /balance."
+            else:
+                snapshot, wallet_text = await self._wallet(draft.venue)
+                if snapshot is None:
+                    wallet_text += "\nМожно продолжить с ручным вводом."
+                else:
+                    wallet = draft, snapshot
+            if wallet is None:
+                # A failed import keeps the draft intact and still acknowledges this update.
+                text = "/status"
+        reply = self.journal.handle(self.route, update_id, text, as_of=as_of, wallet=wallet)
         if reply is None:
             return None
         body = reply.text
+        if wallet_text:
+            body += f"\n{wallet_text}"
+        elif (reply.session is not None and reply.session.phase in {"balance", "holdings"}
+              and reply.session.venue in self.wallet_readers
+              and (draft is None or reply.session.phase != draft.phase or reply.session.venue != draft.venue)):
+            assert reply.session.venue is not None
+            snapshot, wallet_text = await self._wallet(reply.session.venue)
+            body = f"{wallet_text}\n{body}"
+            if snapshot is not None:
+                body += f"\nНажми «{WALLET_IMPORT_BUTTON}», чтобы заполнить данные со счёта."
         if reply.event == "started":
             body = f"🟢 {body}\nКак появится подходящая ситуация, пришлю карточку с графиком."
         elif reply.event == "stopped" and reply.session is not None and reply.session.started_at is not None:
             body = await self.report(reply.session, as_of=as_of)
         elif command == "/help":
             body += "\n/pnl — отчёт по сделкам. /pnl 12 — отчёт по сессии №12."
+            body += "\n/balance — остатки на торговом счёте. /balance OKX — выбор биржи."
         if self.load_venue is not None and reply.session is not None and reply.session.phase == "venue":
             body += "\nМожешь ввести название другой биржи. Сначала проверю её публичные данные."
         if (

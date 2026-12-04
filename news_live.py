@@ -1143,7 +1143,7 @@ async def run_monitor(options, journal, publisher=None):
             assistant = SessionAssistant(
                 sessions, publisher.route, okx if isinstance(okx, OkxVenueReader) else None,
                 journal.telegram.count_session_sent, position_report=positions.report, read_venues=readers,
-                load_venue=registry.load,
+                load_venue=registry.load, wallet_readers=readers,
             )
             emit({"type": "session_assistant", "venues": sorted(markets), "fill_sources_configured": sorted(readers)})
         monitor = LiveMonitor(public, private, journal, options, publisher=publisher,

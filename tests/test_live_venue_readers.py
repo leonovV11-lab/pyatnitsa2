@@ -101,6 +101,54 @@ class VenueReaderTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(FillHistoryUnavailable):
             await self.binance.balance("USDT")
 
+    async def test_okx_wallet_reads_spot_cash_and_clamps_free_usdt(self):
+        self.response.json.side_effect = [
+            {"code": "0", "data": [{"uid": "820", "perm": "read_only"}]},
+            {"code": "0", "data": [{"details": [
+                {"ccy": "USDT", "cashBal": "12.5", "availBal": "20", "liab": ""},
+                {"ccy": "BTC", "cashBal": "0.02", "availBal": "0.001", "liab": "0"},
+                {"ccy": "ETH", "cashBal": "0", "availBal": "0", "liab": ""},
+            ]}]},
+            {"code": "0", "data": [{"details": [
+                {"ccy": "USDT", "cashBal": "12.5", "availBal": "12.5", "liab": "1"},
+            ]}]},
+        ]
+        snapshot = await self.okx.wallet()
+        self.assertEqual(snapshot.available_usdt, Decimal("12.5"))
+        self.assertEqual(snapshot.holdings, (("BTC", Decimal("0.02")), ("USDT", Decimal("12.5"))))
+        url = urlsplit(self.http.get.call_args.args[0])
+        self.assertEqual((url.path, url.query), ("/api/v5/account/balance", ""))
+        self.assertEqual((await self.okx.wallet()).available_usdt, Decimal(0))
+
+    async def test_okx_rejects_missing_or_overprivileged_key(self):
+        for permissions in (None, "trade", "read_only,trade", "read_only,withdraw", "read_only,other"):
+            with self.subTest(permissions=permissions):
+                self.response.json.return_value = {"code": "0", "data": [{"uid": "820", "perm": permissions}]}
+                before = self.http.get.call_count
+                with self.assertRaises(FillHistoryUnavailable):
+                    await self.okx.wallet()
+                self.assertEqual(self.http.get.call_count, before + 1)
+                self.assertEqual(urlsplit(self.http.get.call_args.args[0]).path, "/api/v5/account/config")
+
+    async def test_okx_session_report_checks_read_permission_before_fills(self):
+        self.response.json.return_value = {"code": "0", "data": [{"uid": "820", "perm": "read_only,trade"}]}
+        with self.assertRaises(FillHistoryUnavailable):
+            await self.okx.report(start=NOW - 60, end=NOW)
+        self.http.get.assert_called_once()
+        self.assertEqual(urlsplit(self.http.get.call_args.args[0]).path, "/api/v5/account/config")
+
+    async def test_binance_wallet_keeps_locked_assets_separate_from_free_usdt(self):
+        self.response.json.return_value = {"balances": [
+            {"asset": "USDT", "free": "2.4", "locked": "11"},
+            {"asset": "BTC", "free": "0", "locked": "0.002"},
+        ]}
+        snapshot = await self.binance.wallet()
+        self.assertEqual(snapshot.available_usdt, Decimal("2.4"))
+        self.assertEqual(snapshot.holdings, (("BTC", Decimal("0.002")), ("USDT", Decimal("13.4"))))
+        self.response.json.return_value["balances"].append({"asset": "BTC", "free": "0", "locked": "0"})
+        with self.assertRaises(FillHistoryUnavailable):
+            await self.binance.wallet()
+
     async def test_order_details_read_once_on_native_get_with_remaining_and_terminal_status(self):
         self.response.json.return_value = {
             "symbol": "BTCUSDT", "orderId": 2, "origQty": "1.4", "executedQty": "1.1",
@@ -142,7 +190,7 @@ class VenueReaderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(await self.binance.read("BTC/USDT", start=start, order="2")), 1)
 
     async def test_stable_id_uses_verified_account_uid_and_not_key_or_parent_uid(self):
-        self.response.json.return_value = {"code": "0", "data": [{"uid": "820", "mainUid": "819"}]}
+        self.response.json.return_value = {"code": "0", "data": [{"uid": "820", "mainUid": "819", "perm": "read_only"}]}
         first = await self.okx.verified_account()
         self.assertEqual(urlsplit(self.http.get.call_args.args[0]).path, "/api/v5/account/config")
         second_reader = OkxVenueReader(self.http, "openapi.okx.com", "new-fixture-key", "secret", "passphrase")
@@ -152,7 +200,7 @@ class VenueReaderTests(unittest.IsolatedAsyncioTestCase):
         self.assertRegex(first.stable, r"^uid:[a-f0-9]{64}$")
         await second_reader.verified_account()
         self.assertEqual(self.http.get.call_count, 2)
-        self.response.json.return_value = {"code": "0", "data": [{"uid": "821", "mainUid": "819"}]}
+        self.response.json.return_value = {"code": "0", "data": [{"uid": "821", "mainUid": "819", "perm": "read_only"}]}
         different_reader = OkxVenueReader(self.http, "openapi.okx.com", "different-fixture-key", "secret", "passphrase")
         self.assertNotEqual(first.stable, (await different_reader.verified_account()).stable)
         self.response.json.return_value = {"uid": 820, "accountType": "SPOT"}

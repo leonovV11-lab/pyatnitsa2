@@ -12,9 +12,10 @@ from test_live_telegram import CHAT_ID, chat
 from test_news_live import release, technical_plan
 
 from live_delivery import TelegramPublisher
-from live_session import SessionJournal
+from live_session import WALLET_IMPORT_BUTTON, SessionJournal
 from live_session_assistant import SessionAssistant
 from live_session_pnl import OkxFills, SessionPnl
+from live_venue_readers import ReadPermissionRequired, WalletSnapshot
 from market import InstrumentRules, MarketError, Quote
 from news_live import LiveJournal, LiveMonitor
 
@@ -23,6 +24,80 @@ ROUTE = "owner"
 
 
 class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reads_wallet_and_imports_only_after_explicit_selection(self):
+        with TemporaryDirectory() as root:
+            journal = LiveJournal(Path(root) / "live.sqlite3")
+            sessions = SessionJournal(journal.connect)
+            snapshot = WalletSnapshot(Decimal("62.12"), (("BTC", Decimal("0.001")),))
+            wallet = AsyncMock(return_value=snapshot)
+            assistant = SessionAssistant(
+                sessions, ROUTE, None, journal.telegram.count_session_sent,
+                wallet_readers={"okx": SimpleNamespace(wallet=wallet)},
+            )
+
+            invalid = await assistant.handle(0, "/balance unsupported", as_of=STAMP)
+            assert invalid is not None
+            self.assertIn("Проверь название биржи", invalid.text)
+            wallet.assert_not_awaited()
+            shown = await assistant.handle(1, "/balance OKX", as_of=STAMP)
+            assert shown is not None
+            self.assertIn("62.12 USDT", shown.text)
+            self.assertIn("BTC 0.001", shown.text)
+            self.assertIsNone(sessions.get(ROUTE, as_of=STAMP))
+
+            await assistant.handle(2, "/start", as_of=STAMP)
+            preview = await assistant.handle(3, "OKX", as_of=STAMP)
+            assert preview is not None
+            self.assertIn("62.12 USDT", preview.text)
+            self.assertEqual(preview.keyboard.keyboard[0][0].text, WALLET_IMPORT_BUTTON)
+            draft = sessions.get(ROUTE, as_of=STAMP)
+            assert draft is not None
+            self.assertEqual(draft.phase, "balance")
+            self.assertIsNone(draft.available_usdt)
+
+            imported = await assistant.handle(4, WALLET_IMPORT_BUTTON, as_of=STAMP)
+            assert imported is not None
+            self.assertIn("62.12 USDT", imported.text)
+            self.assertIsNone(await assistant.handle(4, WALLET_IMPORT_BUTTON, as_of=STAMP))
+            draft = sessions.get(ROUTE, as_of=STAMP)
+            assert draft is not None
+            self.assertEqual(draft.phase, "budget")
+            self.assertEqual(draft.available_usdt, snapshot.available_usdt)
+            self.assertEqual(draft.starting_holdings, snapshot.holdings)
+            await assistant.handle(5, "63", as_of=STAMP)
+            self.assertEqual(sessions.get(ROUTE, as_of=STAMP), draft)
+            await assistant.handle(6, "30", as_of=STAMP)
+            await assistant.handle(7, "12ч", as_of=STAMP)
+            ready = sessions.get(ROUTE, as_of=STAMP)
+            assert ready is not None
+            self.assertEqual(ready.phase, "confirm")
+            self.assertEqual(ready.budget, Decimal(30))
+            self.assertEqual(ready.duration_seconds, 12 * 3600)
+
+    async def test_wallet_failure_shows_manual_path_without_recording_a_balance(self):
+        with TemporaryDirectory() as root:
+            journal = LiveJournal(Path(root) / "live.sqlite3")
+            sessions = SessionJournal(journal.connect)
+            wallet = AsyncMock(side_effect=ReadPermissionRequired("no key details"))
+            assistant = SessionAssistant(
+                sessions, ROUTE, None, journal.telegram.count_session_sent,
+                wallet_readers={"okx": SimpleNamespace(wallet=wallet)},
+            )
+            await assistant.handle(1, "/start", as_of=STAMP)
+            await assistant.handle(2, "OKX", as_of=STAMP)
+            reply = await assistant.handle(3, WALLET_IMPORT_BUTTON, as_of=STAMP)
+            assert reply is not None
+            self.assertIn("только с разрешением Read", reply.text)
+            self.assertNotIn("no key details", reply.text)
+            draft = sessions.get(ROUTE, as_of=STAMP)
+            assert draft is not None
+            self.assertIsNone(draft.available_usdt)
+            await assistant.handle(4, "25", as_of=STAMP)
+            manual = sessions.get(ROUTE, as_of=STAMP)
+            assert manual is not None
+            self.assertEqual(manual.phase, "budget")
+            self.assertEqual(manual.available_usdt, Decimal(25))
+
     async def test_typed_venue_requires_verified_market_before_settings_are_saved(self):
         with TemporaryDirectory() as root:
             journal = LiveJournal(Path(root) / "live.sqlite3")

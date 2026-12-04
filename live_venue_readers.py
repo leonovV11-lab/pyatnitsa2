@@ -8,13 +8,20 @@ import os
 import re
 import time
 from collections.abc import Callable
-from decimal import Decimal
+from dataclasses import dataclass
+from decimal import Decimal, localcontext
 from urllib.parse import urlencode
 
 import aiohttp
 
 from live_execution_ledger import Fill, OrderLink, OrderState, VerifiedAccount
-from live_session_pnl import FillHistoryUnavailable, OkxFills, _number, read_okx_fills
+from live_session_pnl import (
+    FillHistoryUnavailable,
+    OkxFills,
+    SessionPnl,
+    _number,
+    read_okx_fills,
+)
 from market import MarketError, SpotIdentity, spot_identity, valid_asset_code
 
 _ID = re.compile(r"[0-9]{1,24}")
@@ -25,12 +32,35 @@ _BINANCE_ORDER = "/api/v3/order"
 _BINANCE_FEES = "/api/v3/account/commission"
 _OKX_ORDER = "/api/v5/trade/order"
 _OKX_ACCOUNT = "/api/v5/account/config"
+_OKX_BALANCE = "/api/v5/account/balance"
 _OKX_FEES = "/api/v5/account/trade-fee"
 _BINANCE_PAGE_SIZE = 1000
 _PAGE_LIMIT = 10
 _COVERAGE_SECONDS = 89 * 86400
 _IDENTITY_TTL = 300
 _ZERO = Decimal(0)
+
+
+@dataclass(frozen=True)
+class WalletSnapshot:
+    available_usdt: Decimal
+    holdings: tuple[tuple[str, Decimal], ...]
+
+
+class ReadPermissionRequired(FillHistoryUnavailable):
+    pass
+
+
+def _wallet_rows(rows, field: str) -> dict[str, dict]:
+    if not isinstance(rows, list):
+        raise FillHistoryUnavailable("Invalid exchange balances")
+    balances: dict[str, dict] = {}
+    for row in rows:
+        asset = row.get(field) if isinstance(row, dict) else None
+        if not valid_asset_code(asset) or asset in balances:
+            raise FillHistoryUnavailable("Invalid or ambiguous exchange asset")
+        balances[asset] = row
+    return balances
 
 
 def _account(venue: str, host: str, key: str) -> str:
@@ -232,6 +262,9 @@ class OkxVenueReader(OkxFills):
         rows = await self._read_private(_OKX_ACCOUNT, {})
         if not isinstance(rows, list) or len(rows) != 1 or not isinstance(row := rows[0], dict):
             raise FillHistoryUnavailable("Exchange account identity is unavailable")
+        permissions = row.get("perm")
+        if not isinstance(permissions, str) or [item.strip() for item in permissions.split(",")] != ["read_only"]:
+            raise ReadPermissionRequired("OKX key must have only Read permission")
         identity = _verified_identity("okx", self.account, row.get("uid"))
         self._verified = (time.monotonic(), identity)
         return identity
@@ -251,7 +284,7 @@ class OkxVenueReader(OkxFills):
     async def balance(self, asset: str) -> Decimal:
         if not valid_asset_code(asset):
             raise FillHistoryUnavailable("Invalid balance currency")
-        accounts = await self._read_private("/api/v5/account/balance", {"ccy": asset})
+        accounts = await self._read_private(_OKX_BALANCE, {"ccy": asset})
         if not isinstance(accounts, list) or len(accounts) != 1 or not isinstance(accounts[0], dict):
             raise FillHistoryUnavailable("Invalid account balance response")
         available, row = _balance_row(accounts[0].get("details"), asset, asset_field="ccy", quantity_field="availBal")
@@ -265,6 +298,32 @@ class OkxVenueReader(OkxFills):
         except ValueError:
             raise FillHistoryUnavailable("Available cash cannot be established") from None
         return available
+
+
+    async def report(self, *, start: float, end: float) -> SessionPnl:
+        await self.verified_account()
+        return await super().report(start=start, end=end)
+
+    async def wallet(self) -> WalletSnapshot:
+        await self.verified_account()
+        accounts = await self._read_private(_OKX_BALANCE, {})
+        if not isinstance(accounts, list) or len(accounts) != 1 or not isinstance(accounts[0], dict):
+            raise FillHistoryUnavailable("Invalid account balance response")
+        rows = _wallet_rows(accounts[0].get("details"), "ccy")
+        holdings = []
+        available = _ZERO
+        try:
+            for asset, row in sorted(rows.items()):
+                cash = _number(row.get("cashBal"))
+                if cash > 0:
+                    holdings.append((asset, cash))
+                    if asset == "USDT":
+                        liability = row.get("liab")
+                        if liability in (None, "") or _number(liability) == 0:
+                            available = max(_ZERO, min(cash, _number(row.get("availBal"))))
+        except ValueError:
+            raise FillHistoryUnavailable("Invalid trading wallet balance") from None
+        return WalletSnapshot(available, tuple(holdings))
 
 
 class BinanceVenueReader:
@@ -418,6 +477,29 @@ class BinanceVenueReader:
         if not isinstance(account, dict):
             raise FillHistoryUnavailable("Invalid account balance response")
         return _balance_row(account.get("balances"), asset, asset_field="asset", quantity_field="free")[0]
+
+
+    async def wallet(self) -> WalletSnapshot:
+        account = await self._read_private(_BINANCE_BALANCE, {})
+        if not isinstance(account, dict):
+            raise FillHistoryUnavailable("Invalid account balance response")
+        rows = _wallet_rows(account.get("balances"), "asset")
+        holdings = []
+        available = _ZERO
+        with localcontext() as context:
+            context.prec = 56
+            try:
+                for asset, row in sorted(rows.items()):
+                    free, locked = _number(row.get("free")), _number(row.get("locked"))
+                    if min(free, locked) < 0:
+                        raise ValueError("Negative balance")
+                    if free + locked > 0:
+                        holdings.append((asset, free + locked))
+                    if asset == "USDT":
+                        available = free
+            except ValueError:
+                raise FillHistoryUnavailable("Invalid spot wallet balance") from None
+        return WalletSnapshot(available, tuple(holdings))
 
 
 VenueReader = OkxVenueReader | BinanceVenueReader

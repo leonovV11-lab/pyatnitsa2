@@ -1,5 +1,7 @@
 """Persist the owner's Telegram onboarding and trading session deadlines."""
 
+from __future__ import annotations
+
 import json
 import re
 from collections.abc import Callable
@@ -8,7 +10,10 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from sqlite3 import Connection
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from live_venue_readers import WalletSnapshot
 
 _MOSCOW_TIME = timezone(timedelta(hours=3))
 _UPDATE_RETENTION = 48 * 60 * 60
@@ -36,6 +41,7 @@ START_BUTTON = "Начать"
 EDIT_BUTTON = "Изменить"
 HOLDINGS_NONE_BUTTON = "Нет активов"
 HOLDINGS_SKIP_BUTTON = "Пропустить"
+WALLET_IMPORT_BUTTON = "Взять данные с биржи"
 _HOLDINGS_FIELD = "Стартовые активы"
 EDIT_FIELDS = ("Биржа", _BALANCE_FIELD, "Бюджет", "Время", _HOLDINGS_FIELD)
 _DURATION_PROMPT = "Сколько работаем? Выбери готовый вариант или нажми «Своё время»."
@@ -214,7 +220,7 @@ def _describe(session: Session | None) -> str:
     assert session.venue is not None and session.budget is not None
     label = venue_name(session.venue)
     balance = format(session.budget, "f")
-    available = f"Доступно {session.available_usdt:f} USDT по твоим данным. " if session.available_usdt is not None else ""
+    available = f"Доступно {session.available_usdt:f} USDT. " if session.available_usdt is not None else ""
     amounts = f"{available}Бюджет сессии {balance} USDT."
     if session.phase == "confirm":
         if session.duration_seconds is not None:
@@ -320,7 +326,10 @@ class SessionJournal:
                 enqueue(db, session)
             return session
 
-    def handle(self, route: str, update_id: int, text: str, *, as_of: float) -> SessionReply | None:
+    def handle(
+        self, route: str, update_id: int, text: str, *, as_of: float,
+        wallet: tuple[Session, WalletSnapshot] | None = None,
+    ) -> SessionReply | None:
         """Record the Telegram update and its session change in one SQLite transaction."""
         text = text.strip()
         if not text:
@@ -336,7 +345,26 @@ class SessionJournal:
             if receipt.rowcount == 0:
                 return None
             session = _latest(db, route, as_of)
+            if wallet is not None:
+                expected, snapshot = wallet
+                if session != expected:
+                    return self._reply(db, route, session, "Настройки сессии изменились. Повтори действие.")
+                return self._import_wallet(db, route, expected, snapshot)
             return self._apply(db, route, session, command, text, as_of)
+
+    def _import_wallet(
+        self, db: Connection, route: str, session: Session, snapshot: WalletSnapshot,
+    ) -> SessionReply:
+        if session.phase == "balance":
+            if snapshot.available_usdt <= 0:
+                return self._reply(
+                    db, route, session, "На торговом счёте нет свободных USDT. "
+                    "Если работаешь с другой валютой, укажи её остаток в пересчёте на USDT.",
+                )
+            session = replace(session, available_usdt=snapshot.available_usdt)
+        elif session.phase != "holdings":
+            return self._reply(db, route, session)
+        return self._save(db, route, replace(session, starting_holdings=snapshot.holdings, holdings_answered=True))
 
     def _apply(
         self, db: Connection, route: str, session: Session | None, command: str, text: str, as_of: float,

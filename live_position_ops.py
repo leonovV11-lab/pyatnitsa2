@@ -4,7 +4,7 @@ import asyncio
 import json
 import re
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -47,6 +47,7 @@ from market_evidence import load_fresh_quotes
 _ACTION = re.compile(r"ps:([rbski]):([a-f0-9]{32})(?::([0-9]{1,24}))?")
 _ZERO = Decimal(0)
 _ONE = Decimal(1)
+_PURCHASE_DISCOVERY_GRACE = 120
 
 
 @dataclass(frozen=True)
@@ -603,6 +604,108 @@ class PositionOperations:
     def _fill_boundary(card: dict) -> float:
         return max(float(card["issued_at"]), float(card["delivered_at"] or card["issued_at"]))
 
+    def _recent_purchase_cards(self, venue: str, now: float) -> dict[str, list[dict]]:
+        cards: dict[str, list[dict]] = defaultdict(list)
+        with closing(self.ledger.connect()) as db:
+            rows = db.execute("""
+                SELECT s.id
+                FROM live_setups s JOIN telegram_deliveries d ON d.signal_id=s.id
+                WHERE s.venue=? AND d.route=? AND d.state='sent' AND d.sent_at<=?
+                  AND s.status IN ('active','expired') AND s.expires_at>? AND s.expires_at>d.sent_at
+                  AND NOT EXISTS (
+                      SELECT 1 FROM signal_owner_skips k WHERE k.route=d.route AND k.signal=s.id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM signal_positions p WHERE p.route=d.route AND p.signal=s.id
+                  )
+            """, (venue, self.route, now, now - _PURCHASE_DISCOVERY_GRACE)).fetchall()
+            for row in rows:
+                if card := self._card(row["id"], db=db):
+                    cards[card["symbol"]].append(card)
+        return cards
+
+    @staticmethod
+    def _purchase_in_entry_range(card: dict, first: Fill) -> bool:
+        try:
+            low = Decimal(str(card["plan"]["entry_min"]))
+            high = Decimal(str(card["plan"]["entry_max"]))
+            return low.is_finite() and high.is_finite() and 0 < low <= first.price <= high
+        except (KeyError, DecimalException):
+            return False
+
+    async def _find_buys(
+        self, reader: VenueReader, venue: str, account: str, symbol: str, cards: list[dict], now: float,
+    ) -> None:
+        start = min(self._fill_boundary(card) for card in cards)
+        try:
+            async with asyncio.timeout(10):
+                rows = await reader.read(symbol, start=start, end=now)
+        except (TimeoutError, FillHistoryUnavailable):
+            return
+        orders: dict[str, list[Fill]] = defaultdict(list)
+        for fill in rows:
+            if fill.side == "buy" and start <= fill.stamp <= now:
+                orders[fill.order].append(fill)
+        unknown = self.ledger.unlinked_orders(venue, symbol, account, orders)
+        matches = {}
+        unresolved: Counter[str] = Counter()
+        for order in sorted(unknown):
+            fills = sorted(orders[order], key=lambda fill: (fill.stamp, int(fill.id)))
+            first = fills[0]
+            eligible = [card for card in cards if self._fill_boundary(card) <= first.stamp < card["expires_at"]]
+            if not eligible:
+                continue
+            try:
+                async with asyncio.timeout(8):
+                    state = await reader.order_state(symbol, order)
+            except (TimeoutError, FillHistoryUnavailable):
+                unresolved.update(card["id"] for card in eligible)
+                continue
+            eligible = [card for card in eligible if state.created_at is None
+                        or self._fill_boundary(card) <= state.created_at <= first.stamp]
+            if eligible and (state.order, state.side) == (order, "buy"):
+                matches[order] = (fills, eligible, state)
+
+        uses = Counter(card["id"] for _, eligible, _ in matches.values() for card in eligible)
+        for order, (fills, eligible, state) in matches.items():
+            card = eligible[0]
+            notice_id = f"purchase:{venue}:{account}:{symbol}:{order}"
+            quantity = sum((fill.quantity for fill in fills), _ZERO)
+            if unresolved[card["id"]]:
+                continue
+            if (len(eligible) == 1 and uses[card["id"]] == 1 and state.created_at is not None
+                    and state.executed == quantity and self._purchase_in_entry_range(card, fills[0])):
+                def notify(db: Connection, position: Position, notice_id: str = notice_id) -> None:
+                    if db.execute("SELECT 1 FROM signal_owner_skips WHERE route=? AND signal=?",
+                                  (self.route, position.signal)).fetchone():
+                        raise PositionError("Карточка отмечена как пропущенная.")
+                    status = db.execute("SELECT status FROM live_setups WHERE id=?", (position.signal,)).fetchone()
+                    if status is None or status["status"] not in ("active", "expired"):
+                        raise PositionError("Карточка отозвана.")
+                    if db.execute("SELECT 1 FROM trade_notices WHERE route=? AND identity=?",
+                                  (self.route, notice_id)).fetchone():
+                        raise PositionError("Покупка ждёт подтверждения.")
+                    base, quote = position.symbol.split("/")
+                    self._queue_position(position, "opened",
+                                         f"Вижу покупку {position.symbol} на {position.venue.upper()} · "
+                                         f"{_fixed(position.quantity)} {base} по {_fixed(position.entry_price)} {quote}. "
+                                         "Она совпала с сигналом. Жду продажу.", db=db)
+
+                try:
+                    self.ledger.bind(self.route, card["id"], card["session_id"], venue, symbol, account, "buy",
+                                     fills, start=self._fill_boundary(card), order_state=state, on_change=notify)
+                    self.marks.pop(card["id"], None)
+                    continue
+                except PositionError:
+                    pass
+
+            choices = tuple((f"К сигналу {candidate['id'][:6]}", f"ps:b:{candidate['id']}:{order}")
+                            for candidate in eligible[:4])
+            self.notices.enqueue(self.route, notice_id, {
+                "text": f"Вижу покупку {symbol} на {venue.upper()}, ордер №{order}. Она относится к сигналу?",
+                "reply_to": card["telegram_message_id"], "choices": choices,
+            }, as_of=now)
+
     async def _find_sales(self, reader: VenueReader, positions: list[Position]) -> bool:
         first = positions[0]
         cards = []
@@ -675,6 +778,15 @@ class PositionOperations:
                 db.execute("UPDATE execution_sync SET checked_at=?,matched=0,total=MAX(1,total) WHERE route=? AND venue=?",
                            (now, self.route, venue))
             return
+        limiter = asyncio.Semaphore(4)
+
+        async def purchases(symbol: str, cards: list[dict]) -> None:
+            async with limiter:
+                await self._find_buys(reader, venue, account, symbol, cards, now)
+
+        # Discover purchases before reconciling so new positions can be checked for subsequent sales.
+        await asyncio.gather(*(purchases(symbol, cards)
+                               for symbol, cards in self._recent_purchase_cards(venue, now).items()))
         active = [link for link in self.ledger.linked_orders(self.route, pending_only=True)
                   if (link.venue, link.account) == (venue, account)]
         opened = [position for position in self.ledger.open_positions(self.route)
@@ -682,7 +794,6 @@ class PositionOperations:
         groups: dict[str, list[Position]] = defaultdict(list)
         for position in opened:
             groups[position.symbol].append(position)
-        limiter = asyncio.Semaphore(4)
 
         async def reconcile(link: OrderLink) -> bool:
             async with limiter:

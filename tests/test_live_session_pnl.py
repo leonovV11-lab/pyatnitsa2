@@ -101,3 +101,20 @@ class SessionPnlTests(unittest.IsolatedAsyncioTestCase):
         response.status = 301
         with self.assertRaises(FillHistoryUnavailable):
             await client._request({"instType": "SPOT"})
+
+    async def test_okx_signs_the_exact_account_path_without_an_empty_query(self):
+        session = MagicMock()
+        response = session.get.return_value.__aenter__.return_value
+        response.status = 200
+        response.json = AsyncMock(return_value={"code": "0", "data": []})
+        client = OkxFills(session, "openapi.okx.com", "fixture-key", "fixture-secret", "fixture-passphrase")
+        for path in ("/api/v5/account/config", "/api/v5/account/balance"):
+            with self.subTest(path=path):
+                self.assertEqual(await client._read_private(path, {}), [])
+                args, kwargs = session.get.call_args
+                headers = kwargs["headers"]
+                expected = hmac.digest(
+                    b"fixture-secret", f"{headers['OK-ACCESS-TIMESTAMP']}GET{path}".encode(), "sha256",
+                )
+                self.assertEqual(headers["OK-ACCESS-SIGN"], base64.b64encode(expected).decode())
+                self.assertEqual(args[0], "https://openapi.okx.com" + path)

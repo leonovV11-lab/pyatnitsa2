@@ -1,6 +1,7 @@
 import time
 import unittest
 from contextlib import closing
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,8 +20,9 @@ from live_execution_ledger import (
 )
 from live_position_ops import PositionOperations, _fixed, _modeled_size
 from live_session import SessionJournal
+from live_session_pnl import FillHistoryUnavailable
 from live_telegram import DeliveryResult
-from live_venue_readers import BinanceVenueReader
+from live_venue_readers import BinanceVenueReader, OkxVenueReader
 from market import InstrumentRules, Market, MarketError, OrderBook
 from news_live import LiveJournal, LiveMonitor
 
@@ -33,6 +35,149 @@ def start_session(journal, venue, first, now, *, holdings="Нет активов
     active = journal.active("owner", as_of=now)
     assert active is not None
     return active
+
+
+class BuyDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    def make_case(self, folder, now):
+        live = LiveJournal(Path(folder) / "live.sqlite3")
+        sessions = SessionJournal(live.connect)
+        active = start_session(sessions, "OKX", 1, now)
+        ledger = ExecutionLedger(live.connect)
+        reader = Mock(spec=OkxVenueReader)
+        reader.verified_account = AsyncMock(
+            return_value=VerifiedAccount("okx", "okx-key", "uid:" + "a" * 64),
+        )
+        ops = PositionOperations(ledger, sessions, "owner", {}, {"okx": reader}, live.setup_current)
+        return live, sessions, active, ledger, reader, ops
+
+    def send_card(self, live, session, issued_at, *, message_id=9):
+        release_item = replace(release(issued_at), id=f"release-{message_id}")
+        event = live.observe(release_item)
+        assert event is not None
+        card = live.issue_setup(event, "okx", "BTC/USDT", technical_plan(issued_at),
+                                as_of=issued_at, telegram_route="owner", session=session)
+        assert card is not None
+        live.telegram.claim_send("owner", issued_at)
+        live.telegram.finish_send(card["id"], DeliveryResult("sent", message_id=message_id), issued_at + 2)
+        return card
+
+    def set_purchases(self, reader, now, *purchases):
+        async def read(symbol, *, start, order=None, end=None):
+            self.assertEqual(symbol, "BTC/USDT")
+            return [
+                fill for fill, _ in purchases
+                if fill.stamp >= start and (order is None or fill.order == order)
+                and (end is None or fill.stamp <= end)
+            ]
+
+        states = {
+            fill.order: OrderState(fill.order, "buy", Decimal(0), True, now,
+                                   fill.quantity, created_at=created)
+            for fill, created in purchases
+        }
+        reader.read = AsyncMock(side_effect=read)
+        reader.order_state = AsyncMock(side_effect=lambda symbol, order: states[order])
+
+    async def test_reconcile_links_confirmed_purchase_and_replies_once_after_restart(self):
+        now = int(time.time()) - 8
+        with TemporaryDirectory() as folder:
+            live, sessions, active, ledger, reader, ops = self.make_case(folder, now)
+            card = self.send_card(live, active, now)
+            buy = Fill("1", "11", "buy", Decimal("0.2"), Decimal(100), Decimal(0), "", now + 4)
+            self.set_purchases(reader, now + 8, (buy, now + 3))
+
+            await ops._reconcile_venue("okx", reader)
+
+            self.assertEqual(ledger.orders("owner", card["id"]), [("11", "buy")])
+            self.assertEqual(ops.notices.health("owner"), {"pending": 1})
+            notice = ops.notices.claim("owner", as_of=time.time())
+            assert notice is not None
+            self.assertEqual(notice.payload["reply_to"], 9)
+            message = notice.payload["text"].casefold()
+            self.assertIn("вижу покупку", message)
+            self.assertIn("жду продажу", message)
+            ops.notices.complete("owner", notice, "sent", as_of=time.time())
+
+            restarted = PositionOperations(ExecutionLedger(live.connect), sessions, "owner", {},
+                                           {"okx": reader}, live.setup_current)
+            await restarted._reconcile_venue("okx", reader)
+
+            self.assertEqual(restarted.notices.health("owner"), {"sent": 1})
+            self.assertEqual(ledger.orders("owner", card["id"]), [("11", "buy")])
+
+    async def test_reconcile_does_not_link_stale_out_of_band_or_skipped_purchases(self):
+        now = int(time.time()) - 75
+        for label, created_at, fill_at, price in (
+            ("placed_before_delivery", now + 1, now + 4, Decimal(100)),
+            ("filled_at_expiry", now + 3, now + 60, Decimal(100)),
+            ("price_above_entry", now + 3, now + 4, Decimal("100.01")),
+            ("skipped", now + 3, now + 4, Decimal(100)),
+            ("cancelled", now + 3, now + 4, Decimal(100)),
+        ):
+            with self.subTest(case=label), TemporaryDirectory() as folder:
+                live, _, active, ledger, reader, ops = self.make_case(folder, now)
+                card = self.send_card(live, active, now)
+                if label == "skipped":
+                    await ops.callback(f"ps:k:{card['id']}", 9)
+                elif label == "cancelled":
+                    cancelled, = live.invalidate({"fed": "ok"}, now + 2.5, listed=set())
+                    self.assertEqual(cancelled["status"], "cancelled")
+                buy = Fill("1", "11", "buy", Decimal("0.2"), price, Decimal(0), "", fill_at)
+                self.set_purchases(reader, now + 75, (buy, created_at))
+
+                await ops._reconcile_venue("okx", reader)
+
+                self.assertEqual(ledger.orders("owner", card["id"]), [])
+
+    async def test_reconcile_does_not_guess_between_matching_cards_or_orders(self):
+        now = int(time.time()) - 8
+        for second_card in (False, True):
+            with self.subTest(second_card=second_card), TemporaryDirectory() as folder:
+                live, _, active, ledger, reader, ops = self.make_case(folder, now)
+                first = self.send_card(live, active, now)
+                buy = Fill("1", "11", "buy", Decimal("0.2"), Decimal(100), Decimal(0), "", now + 5)
+                if second_card:
+                    second = self.send_card(live, active, now + 1, message_id=10)
+                    self.set_purchases(reader, now + 8, (buy, now + 4))
+                    expected_choices = {f"ps:b:{card['id']}:11" for card in (first, second)}
+                    expected_notices = 1
+                else:
+                    other = replace(buy, id="2", order="12")
+                    self.set_purchases(reader, now + 8, (buy, now + 4), (other, now + 4))
+                    expected_choices = {f"ps:b:{first['id']}:{order}" for order in ("11", "12")}
+                    expected_notices = 2
+
+                await ops._reconcile_venue("okx", reader)
+                await ops._reconcile_venue("okx", reader)
+
+                self.assertEqual(ledger.open_positions("owner"), [])
+                self.assertEqual(ops.notices.health("owner"), {"pending": expected_notices})
+                choices = set()
+                for _ in range(expected_notices):
+                    notice = ops.notices.claim("owner", as_of=time.time())
+                    assert notice is not None
+                    choices.update(callback for _, callback in notice.payload["choices"])
+                self.assertEqual(choices, expected_choices)
+
+    async def test_unavailable_second_order_does_not_make_first_purchase_unique(self):
+        now = int(time.time()) - 8
+        with TemporaryDirectory() as folder:
+            live, _, active, ledger, reader, ops = self.make_case(folder, now)
+            card = self.send_card(live, active, now)
+            buy = Fill("1", "11", "buy", Decimal("0.2"), Decimal(100), Decimal(0), "", now + 5)
+            other = replace(buy, id="2", order="12")
+            self.set_purchases(reader, now + 8, (buy, now + 4), (other, now + 4))
+            resolve = reader.order_state.side_effect
+
+            def state_for(symbol, order):
+                if order == "12":
+                    raise FillHistoryUnavailable("Order details temporarily unavailable")
+                return resolve(symbol, order)
+
+            reader.order_state.side_effect = state_for
+            await ops._reconcile_venue("okx", reader)
+
+            self.assertEqual(ledger.orders("owner", card["id"]), [])
 
 
 class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
