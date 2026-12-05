@@ -321,7 +321,7 @@ async def run_replies(
                                 body += "\n" + positions.status()
                             if positions is not None and command == "/help":
                                 body += "\n/positions — открытые позиции. /stats OKX — результат по площадке."
-                                body += "\n/day OKX — чистый итог за сегодня и сравнение с ориентиром 5%."
+                                body += "\n/day OKX — чистый итог по сделкам за день и прогресс к цели."
                                 body += "\n/buy_id ID_карточки ID_ордера и /sell_id — привязка по номеру."
                             if await _send_owner_text(bot, chat_id, body, keyboard=reply.keyboard):
                                 _log("command_replied")

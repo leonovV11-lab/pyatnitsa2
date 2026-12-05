@@ -439,7 +439,7 @@ class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
             invalid = await ops.command("/day unlisted")
             assert default is not None and selected is not None and invalid is not None
             self.assertIn("BINANCE", default.text)
-            self.assertIn("ориентир 5% = 5 USDT", default.text)
+            self.assertIn("+15% = 15 USDT · +20% = 20 USDT", default.text)
             self.assertIn("OKX", selected.text)
             self.assertIn("нужен бюджет первой подтверждённой сессии", selected.text)
             self.assertIn("Укажи площадку", invalid.text)

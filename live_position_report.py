@@ -19,7 +19,7 @@ from live_execution_ledger import (
     PositionValuation,
     execution_sync_is_fresh,
 )
-from live_session import _MOSCOW_TIME, DAILY_PROFIT_TARGET, Session, SessionJournal
+from live_session import _MOSCOW_TIME, DAILY_PROFIT_TARGETS, Session, SessionJournal
 from live_session_pnl import RealizedFlow, calculate_pnl
 from market import DEFAULT_QUOTE_MAX_AGE, SUPPORTED_EXCHANGES
 
@@ -367,7 +367,7 @@ def _daily_sync_current(
 def daily_target_report(
     ledger: ExecutionLedger, route: str, *, venue: str, as_of: float, read_configured: bool,
 ) -> str:
-    """Compare confirmed, linked sales against 5% of the first venue session's budget."""
+    """Compare the day's net linked sales with targets on the first venue session's budget."""
     day = moscow_day_start(as_of)
     date = datetime.fromtimestamp(day, _MOSCOW_TIME).strftime("%d.%m.%Y")
     lines = [f"📊 {venue.upper()} · {date} МСК"]
@@ -379,7 +379,6 @@ def daily_target_report(
     with closing(ledger.connect()) as db, db:
         db.execute("BEGIN")
         budget = SessionJournal.first_budget(db, route, venue, start=day, end=as_of)
-        goal = budget * DAILY_PROFIT_TARGET if budget else None
         for position in ledger.positions(route, venue=venue, closed_since=day, db=db):
             fills = [Fill.from_record(row) for row in ledger.records(route, position.signal, db=db)]
             fills = [fill for fill in fills if fill.stamp <= as_of]
@@ -404,9 +403,10 @@ def daily_target_report(
             db, route, venue, next(iter(accounts)), as_of=as_of, latest_sale=latest_sale,
         )
 
-    if goal is not None and budget is not None:
-        lines.append(f"Бюджет первой сессии {_plain(budget)} USDT · ориентир {DAILY_PROFIT_TARGET:.0%} = "
-                     f"{_plain(goal)} USDT.")
+    if budget is not None:
+        lines.append(f"Дневной бюджет первой сессии {_plain(budget)} USDT.")
+        goals = " · ".join(f"+{rate:.0%} = {_plain(budget * rate)} USDT" for rate in DAILY_PROFIT_TARGETS)
+        lines.append(f"Пороги чистого результата · {goals}.")
     else:
         lines.append("Для ориентира нужен бюджет первой подтверждённой сессии за сегодня.")
     if not read_configured:
@@ -423,10 +423,14 @@ def daily_target_report(
         net = sum((flow.amount for flow in exact), _ZERO)
         label = "привязанных" if complete else "известных"
         lines.append(f"Чистый итог {label} продаж {_plain(net, signed=True)} USDT · {len(exact)} из {sold} исп.")
-        if complete and goal is not None and budget is not None:
-            lines.append(f"{net / budget * 100:+.2f}% от бюджета первой сессии.")
-            lines.append("Ориентир достигнут по привязанным продажам." if net >= goal
-                         else f"До ориентира {_plain(goal - net)} USDT чистого результата.")
+        if complete and budget is not None:
+            lines.append(f"{net / budget * 100:+.2f}% от дневного бюджета.")
+            for rate in DAILY_PROFIT_TARGETS:
+                gap = budget * rate - net
+                if gap <= 0:
+                    lines.append(f"Порог +{rate:.0%} достигнут.")
+                else:
+                    lines.append(f"До +{rate:.0%} осталось {_plain(gap)} USDT.")
     if estimated:
         lines.append(f"Продажи с оценкой комиссии ≈{_plain(sum((f.amount for f in estimated), _ZERO), signed=True)} USDT.")
     if missing:

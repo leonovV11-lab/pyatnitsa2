@@ -190,11 +190,31 @@ class PositionReportTests(unittest.TestCase):
         with closing(self.journal.connect()) as db, db:
             db.execute("UPDATE signal_order_links SET reconciled=1")
         result = daily_target_report(self.ledger, "owner", venue="okx", as_of=day + 30, read_configured=True)
-        self.assertIn("Бюджет первой сессии 100 USDT", result)
-        self.assertIn("ориентир 5% = 5 USDT", result)
+        self.assertIn("Дневной бюджет первой сессии 100 USDT", result)
+        self.assertIn("+15% = 15 USDT · +20% = 20 USDT", result)
         self.assertIn("Чистый итог привязанных продаж +6 USDT", result)
-        self.assertIn("+6.00% от бюджета", result)
-        self.assertIn("Ориентир достигнут", result)
+        self.assertIn("+6.00% от дневного бюджета", result)
+        self.assertIn("До +15% осталось 9 USDT", result)
+        self.assertIn("До +20% осталось 14 USDT", result)
+
+    def test_day_reaches_each_target_at_the_exact_net_amount(self):
+        day = self.prepare_day()
+        self.trade("targets", [(day + 2, "buy", 2, 100), (day + 4, "sell", 1, 115),
+                               (day + 24, "sell", 1, 105)])
+        with closing(self.journal.connect()) as db, db:
+            db.execute("UPDATE signal_order_links SET reconciled=1")
+            db.execute("UPDATE execution_sync SET checked_at=?, last_success=?", (day + 6, day + 6))
+
+        first = daily_target_report(self.ledger, "owner", venue="okx", as_of=day + 8, read_configured=True)
+        self.assertIn("Порог +15% достигнут", first)
+        self.assertIn("До +20% осталось 5 USDT", first)
+
+        with closing(self.journal.connect()) as db, db:
+            db.execute("UPDATE execution_sync SET checked_at=?, last_success=?", (day + 25, day + 25))
+        second = daily_target_report(self.ledger, "owner", venue="okx", as_of=day + 30, read_configured=True)
+        self.assertIn("+20.00% от дневного бюджета", second)
+        self.assertIn("Порог +15% достигнут", second)
+        self.assertIn("Порог +20% достигнут", second)
 
     def test_day_marks_missing_fees_stale_sync_and_foreign_quote_as_partial(self):
         day = self.prepare_day()
@@ -208,7 +228,8 @@ class PositionReportTests(unittest.TestCase):
         self.assertIn("Без оценки комиссий", result)
         self.assertIn("В других валютах", result)
         self.assertIn("Сверка исполнений неполная или устарела", result)
-        self.assertNotIn("Ориентир достигнут", result)
+        self.assertNotIn("достигнут", result)
+        self.assertNotIn("осталось", result)
 
     def test_day_without_linked_sales_distinguishes_missing_read_from_zero_result(self):
         day = self.prepare_day()
@@ -225,4 +246,5 @@ class PositionReportTests(unittest.TestCase):
         result = daily_target_report(self.ledger, "owner", venue="okx", as_of=day + 34, read_configured=True)
         self.assertIn("Чистый итог известных продаж +10 USDT", result)
         self.assertIn("Сверка исполнений неполная или устарела", result)
-        self.assertNotIn("Ориентир достигнут", result)
+        self.assertNotIn("достигнут", result)
+        self.assertNotIn("осталось", result)

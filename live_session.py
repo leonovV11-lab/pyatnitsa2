@@ -37,7 +37,7 @@ _BALANCE_FIELD = "Баланс"
 _BUDGET_LIMIT_MESSAGE = "Бюджет больше указанного остатка. Введи сумму в пределах остатка."
 _NO_FREE_USDT = ("На торговом счёте нет свободных USDT. "
                  "Если работаешь с другой валютой, укажи её остаток в пересчёте на USDT.")
-DAILY_PROFIT_TARGET = Decimal("0.05")
+DAILY_PROFIT_TARGETS = (Decimal("0.15"), Decimal("0.20"))
 CUSTOM_TIME_BUTTON = "Своё время"
 START_BUTTON = "Начать"
 EDIT_BUTTON = "Изменить"
@@ -232,8 +232,9 @@ def _describe(session: Session | None) -> str:
             assert session.ends_at is not None
             target = datetime.fromtimestamp(session.ends_at, _MOSCOW_TIME)
             timing = f"до {target:%d.%m %H:%M} МСК"
+        low, high = DAILY_PROFIT_TARGETS
         return (f"{label} · спот · {timing}.\n{amounts}\n{_holdings_text(session)}\n"
-                f"Дневной ориентир · +{DAILY_PROFIT_TARGET:.0%} от бюджета первой сессии · /day.\nНачинаем?")
+                f"Дневные пороги · +{low:.0%} и +{high:.0%} от дневного бюджета · /day.\nНачинаем?")
     assert session.ends_at is not None and session.budget is not None
     deadline = datetime.fromtimestamp(session.ends_at, _MOSCOW_TIME)
     return (f"Сессия на {label} активна до {deadline:%d.%m %H:%M} МСК. "
