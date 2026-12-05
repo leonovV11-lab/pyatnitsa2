@@ -10,6 +10,7 @@ from telegram import Bot, Update
 from telegram.constants import ChatType
 from telegram.error import Conflict, RetryAfter, TimedOut
 
+from live_account_risk import moscow_day_start
 from live_reply_worker import check_reply_transport, run_replies, run_trade_notices
 from live_session import SessionJournal
 from live_session_assistant import SessionAssistant
@@ -29,6 +30,12 @@ def callback(update_id, code, *, user=CHAT_ID, target=None, message_id=MESSAGE_I
     message = SimpleNamespace(chat=target or chat(), message_id=message_id)
     query = SimpleNamespace(id=f"q{update_id}", data=f"lq:{code}:signal-01", from_user=chat(user), message=message)
     return SimpleNamespace(update_id=update_id, callback_query=query, message=None)
+
+
+def goal_callback(update_id, action, session_id, day, **kwargs):
+    update = callback(update_id, "", **kwargs)
+    update.callback_query.data = f"goal:{action}:{session_id}:{int(day)}"
+    return update
 
 
 def command(update_id, text="/skip_pending", *, user=CHAT_ID, target=None):
@@ -131,6 +138,56 @@ class LiveReplyTests(unittest.IsolatedAsyncioTestCase):
             with closing(live.connect()) as db:
                 self.assertEqual(db.execute("SELECT phase FROM live_sessions").fetchone()[0], "ended")
             self.assertEqual(TradeNotices(live.connect).health(ROUTE), {"sent": 1})
+
+    async def test_daily_goal_buttons_require_private_owner_current_day_and_session(self):
+        now = 1_800_000_000
+        day = moscow_day_start(now)
+        with TemporaryDirectory() as folder:
+            live = LiveJournal(Path(folder) / "live.sqlite3")
+            journal = SessionJournal(live.connect)
+            journal.handle(ROUTE, 1, "/start", as_of=now - 4)
+            journal.handle(ROUTE, 2, "OKX, 100 USDT, 1ч", as_of=now - 3)
+            journal.handle(ROUTE, 3, "Нет активов", as_of=now - 2)
+            journal.handle(ROUTE, 4, "Начать", as_of=now - 1)
+            session = journal.active(ROUTE, as_of=now)
+            assistant = SessionAssistant(journal, ROUTE, None, live.telegram.count_session_sent)
+            positions = AsyncMock()
+            self.bot.get_webhook_info.return_value = SimpleNamespace(url="")
+
+            def updates(*, offset, **_):
+                if offset is None:
+                    return [
+                        goal_callback(5, "stop", session.id, day, user=CHAT_ID + 1),
+                        goal_callback(6, "stop", session.id, day, target=chat(chat_type=ChatType.GROUP)),
+                        goal_callback(7, "stop", session.id, day - 86400),
+                        goal_callback(8, "stop", session.id + 1, day),
+                        goal_callback(9, "continue", session.id, day),
+                    ]
+                if offset == 10:
+                    self.assertEqual(journal.active(ROUTE, as_of=now), session)
+                    self.assertFalse(self.wake.is_set())
+                    return [goal_callback(10, "stop", session.id, day), goal_callback(11, "stop", session.id, day)]
+                raise asyncio.CancelledError
+
+            self.bot.get_updates.side_effect = updates
+            with (
+                patch("live_reply_worker.time.time", return_value=now),
+                patch("live_reply_worker.emit"),
+                self.assertRaises(asyncio.CancelledError),
+            ):
+                await run_replies(self.bot, CHAT_ID, ROUTE, None, self.wake, assistant=assistant, positions=positions)
+
+            answers = [item.kwargs for item in self.bot.answer_callback_query.await_args_list]
+            self.assertEqual([item["callback_query_id"] for item in answers], ["q7", "q8", "q9", "q10", "q11"])
+            self.assertIn("недоступен", answers[0]["text"])
+            self.assertIn("другой сессии", answers[1]["text"])
+            self.assertIn("Продолжаю", answers[2]["text"])
+            self.assertIn("другой сессии", answers[4]["text"])
+            self.assertIsNone(journal.active(ROUTE, as_of=now))
+            self.assertTrue(self.wake.is_set())
+            self.bot.send_message.assert_awaited_once()
+            self.assertIn("Сессия завершена", self.bot.send_message.await_args.kwargs["text"])
+            positions.callback.assert_not_awaited()
 
     async def test_technical_mode_answers_private_commands_without_processing_trade_replies(self):
         self.bot.get_webhook_info.return_value = SimpleNamespace(url="")

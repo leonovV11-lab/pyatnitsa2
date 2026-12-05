@@ -133,7 +133,9 @@ class SessionAssistant:
             return chosen
         return None
 
-    async def handle(self, update_id: int, text: str, *, as_of: float) -> AssistantReply | None:
+    async def handle(
+        self, update_id: int, text: str, *, as_of: float, expected_session_id: int | None = None,
+    ) -> AssistantReply | None:
         command, _, argument = text.strip().partition(" ")
         command = command.casefold()
         draft = self.journal.get(self.route, as_of=as_of)
@@ -199,7 +201,9 @@ class SessionAssistant:
                     text = "/status"
         elif manual_import:
             text = "/status"
-        reply = self.journal.handle(self.route, update_id, text, as_of=as_of, wallet=wallet)
+        reply = self.journal.handle(
+            self.route, update_id, text, as_of=as_of, wallet=wallet, expected_session_id=expected_session_id,
+        )
         if reply is None:
             return None
         body = reply.text

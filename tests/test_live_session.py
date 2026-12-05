@@ -196,6 +196,22 @@ class SessionJournalTests(unittest.TestCase):
         self.assertEqual(required(overnight.session).ends_at, deadline)
         self.assertIn("30.11 00:30 МСК", overnight.text)
 
+    def test_guarded_stop_preserves_a_replacement_session(self):
+        for offset, commands in ((0, ("/start", "OKX, 100 USDT, 30м", "Нет активов", "Начать", "/stop")),
+                                 (10, ("/start", "OKX, 50 USDT, 30м", "Нет активов", "Начать"))):
+            for update, command in enumerate(commands, 1 + offset):
+                self.handle(update, command, offset=offset)
+        current = required(self.journal.active(ROUTE, as_of=START + 20))
+        stale = required(self.journal.handle(ROUTE, 90, "/stop", as_of=START + 20,
+                                             expected_session_id=current.id - 1))
+        self.assertIn("другой сессии", stale.text)
+        self.assertEqual(self.journal.active(ROUTE, as_of=START + 20), current)
+
+        ended = required(self.journal.handle(ROUTE, 91, "/stop", as_of=START + 20,
+                                             expected_session_id=current.id))
+        self.assertEqual(ended.event, "stopped")
+        self.assertIsNone(self.journal.active(ROUTE, as_of=START + 20))
+
     def test_stop_records_end_and_keeps_completed_session_until_new_start(self):
         self.handle(1, "/start")
         self.choose_okx()

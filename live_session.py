@@ -38,6 +38,7 @@ _BUDGET_LIMIT_MESSAGE = "Бюджет больше указанного оста
 _NO_FREE_USDT = ("На торговом счёте нет свободных USDT. "
                  "Если работаешь с другой валютой, укажи её остаток в пересчёте на USDT.")
 DAILY_PROFIT_TARGETS = (Decimal("0.15"), Decimal("0.20"))
+DAILY_CONTINUATION_PERCENT = int(DAILY_PROFIT_TARGETS[-1] * 100)
 CUSTOM_TIME_BUTTON = "Своё время"
 START_BUTTON = "Начать"
 EDIT_BUTTON = "Изменить"
@@ -258,6 +259,11 @@ class SessionJournal:
                 CREATE INDEX IF NOT EXISTS live_sessions_route_id ON live_sessions(route, id DESC);
                 CREATE INDEX IF NOT EXISTS live_sessions_due ON live_sessions(route, ends_at)
                     WHERE phase='active';
+                CREATE TABLE IF NOT EXISTS live_daily_targets (
+                    route TEXT NOT NULL, venue TEXT NOT NULL, day_start REAL NOT NULL,
+                    percent INTEGER NOT NULL, reached_at REAL NOT NULL,
+                    PRIMARY KEY (route, venue, day_start)
+                );
                 CREATE TABLE IF NOT EXISTS live_session_updates (
                     route TEXT NOT NULL, update_id INTEGER NOT NULL, processed_at REAL NOT NULL,
                     PRIMARY KEY (route, update_id)
@@ -287,6 +293,14 @@ class SessionJournal:
     def active(self, route: str, *, as_of: float, db: Connection | None = None) -> Session | None:
         session = _latest(db, route, as_of) if db is not None else self.get(route, as_of=as_of)
         return session if session is not None and session.phase == "active" else None
+
+    @staticmethod
+    def daily_target_level(db: Connection, route: str, venue: str, *, day_start: float) -> int:
+        row = db.execute(
+            "SELECT percent FROM live_daily_targets WHERE route=? AND venue=? AND day_start=?",
+            (route, venue, day_start),
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
 
     @staticmethod
     def first_budget(db: Connection, route: str, venue: str, *, start: float, end: float) -> Decimal | None:
@@ -333,6 +347,7 @@ class SessionJournal:
     def handle(
         self, route: str, update_id: int, text: str, *, as_of: float,
         wallet: tuple[Session, WalletSnapshot | None] | None = None,
+        expected_session_id: int | None = None,
     ) -> SessionReply | None:
         """Record the Telegram update and its session change in one SQLite transaction."""
         text = text.strip()
@@ -349,6 +364,10 @@ class SessionJournal:
             if receipt.rowcount == 0:
                 return None
             session = _latest(db, route, as_of)
+            if expected_session_id is not None and (
+                session is None or session.id != expected_session_id or session.phase != "active"
+            ):
+                return self._reply(db, route, session, "Этот выбор относится к другой сессии.")
             if wallet is None:
                 return self._apply(db, route, session, command, text, as_of)
             expected, snapshot = wallet

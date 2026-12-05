@@ -9,7 +9,11 @@ from live_account_risk import AccountRiskBook, moscow_day_start
 from live_execution_ledger import ExecutionLedger, Fill
 from live_fx import FxLeg, HistoricalRate
 from live_position_ops import PositionOperations
-from live_position_report import daily_target_report, position_statistics
+from live_position_report import (
+    daily_target_report,
+    position_statistics,
+    verified_daily_profit,
+)
 from live_session import Session, SessionJournal
 from news_live import LiveJournal
 
@@ -196,6 +200,10 @@ class PositionReportTests(unittest.TestCase):
         self.assertIn("+6.00% от дневного бюджета", result)
         self.assertIn("До +15% осталось 9 USDT", result)
         self.assertIn("До +20% осталось 14 USDT", result)
+        self.assertEqual(
+            verified_daily_profit(self.ledger, "owner", venue="okx", as_of=day + 30),
+            (Decimal(100), Decimal(6)),
+        )
 
     def test_day_reaches_each_target_at_the_exact_net_amount(self):
         day = self.prepare_day()
@@ -208,6 +216,10 @@ class PositionReportTests(unittest.TestCase):
         first = daily_target_report(self.ledger, "owner", venue="okx", as_of=day + 8, read_configured=True)
         self.assertIn("Порог +15% достигнут", first)
         self.assertIn("До +20% осталось 5 USDT", first)
+        self.assertEqual(
+            verified_daily_profit(self.ledger, "owner", venue="okx", as_of=day + 8),
+            (Decimal(100), Decimal(15)),
+        )
 
         with closing(self.journal.connect()) as db, db:
             db.execute("UPDATE execution_sync SET checked_at=?, last_success=?", (day + 25, day + 25))
@@ -215,6 +227,10 @@ class PositionReportTests(unittest.TestCase):
         self.assertIn("+20.00% от дневного бюджета", second)
         self.assertIn("Порог +15% достигнут", second)
         self.assertIn("Порог +20% достигнут", second)
+        self.assertEqual(
+            verified_daily_profit(self.ledger, "owner", venue="okx", as_of=day + 30),
+            (Decimal(100), Decimal(20)),
+        )
 
     def test_day_marks_missing_fees_stale_sync_and_foreign_quote_as_partial(self):
         day = self.prepare_day()
@@ -226,6 +242,11 @@ class PositionReportTests(unittest.TestCase):
         result = daily_target_report(self.ledger, "owner", venue="okx", as_of=day + 150, read_configured=True)
         self.assertIn("Чистый итог известных продаж +20 USDT", result)
         self.assertIn("Без оценки комиссий", result)
+        self.assertIsNone(verified_daily_profit(self.ledger, "owner", venue="okx", as_of=day + 150))
+        with closing(self.journal.connect()) as db, db:
+            db.execute("UPDATE signal_order_links SET reconciled=1")
+            db.execute("UPDATE execution_sync SET checked_at=?, last_success=?", (day + 149, day + 149))
+        self.assertIsNone(verified_daily_profit(self.ledger, "owner", venue="okx", as_of=day + 150))
         self.assertIn("В других валютах", result)
         self.assertIn("Сверка исполнений неполная или устарела", result)
         self.assertNotIn("достигнут", result)
@@ -235,6 +256,7 @@ class PositionReportTests(unittest.TestCase):
         day = self.prepare_day()
         result = daily_target_report(self.ledger, "owner", venue="okx", as_of=day + 30, read_configured=False)
         self.assertIn("Привязанных продаж за сегодня пока нет", result)
+        self.assertIsNone(verified_daily_profit(self.ledger, "owner", venue="okx", as_of=day + 30))
         self.assertIn("Подключи Read", result)
         self.assertNotIn("0.00%", result)
 
@@ -245,6 +267,41 @@ class PositionReportTests(unittest.TestCase):
             db.execute("UPDATE signal_order_links SET reconciled=1")
         result = daily_target_report(self.ledger, "owner", venue="okx", as_of=day + 34, read_configured=True)
         self.assertIn("Чистый итог известных продаж +10 USDT", result)
+        self.assertIsNone(verified_daily_profit(self.ledger, "owner", venue="okx", as_of=day + 34))
         self.assertIn("Сверка исполнений неполная или устарела", result)
         self.assertNotIn("достигнут", result)
         self.assertNotIn("осталось", result)
+
+    def test_verified_daily_profit_observes_pending_sale_in_its_caller_transaction(self):
+        day = self.prepare_day()
+        self.trade("sold", [(day + 2, "buy", 1, 100), (day + 4, "sell", 1, 120)])
+        with closing(self.journal.connect()) as db, db:
+            db.execute("UPDATE signal_order_links SET reconciled=1")
+            self.assertEqual(
+                verified_daily_profit(self.ledger, "owner", venue="okx", as_of=day + 30, db=db),
+                (Decimal(100), Decimal(20)),
+            )
+            db.execute("INSERT INTO unlinked_sales VALUES('owner','okx','acct','ETH/USDT','pending','pending')")
+            self.assertIsNone(verified_daily_profit(self.ledger, "owner", venue="okx", as_of=day + 30, db=db))
+            db.rollback()
+
+        self.assertIsNone(verified_daily_profit(self.ledger, "owner", venue="okx", as_of=day + 200))
+
+    def test_day_remembers_the_achieved_goal_after_later_loss_or_stale_sync(self):
+        day = self.prepare_day()
+        self.trade("profit", [(day + 1, "buy", 1, 100), (day + 10, "sell", 1, 120)])
+        self.trade("loss", [(day + 2, "buy", 1, 100), (day + 25, "sell", 1, 95)])
+        with closing(self.journal.connect()) as db, db:
+            db.execute("UPDATE signal_order_links SET reconciled=1")
+            db.execute("INSERT INTO live_daily_targets VALUES('owner','okx',?,20,?)", (day, day + 20))
+
+        report = daily_target_report(self.ledger, "owner", venue="okx", as_of=day + 30, read_configured=True)
+        self.assertIn("+15.00% от дневного бюджета", report)
+        self.assertIn("Дневная цель +20% была достигнута", report)
+
+        stale = daily_target_report(self.ledger, "owner", venue="okx", as_of=day + 200, read_configured=True)
+        self.assertIn("Сверка исполнений неполная или устарела", stale)
+        self.assertIn("Дневная цель +20% была достигнута", stale)
+
+        tomorrow = daily_target_report(self.ledger, "owner", venue="okx", as_of=day + 86400, read_configured=True)
+        self.assertNotIn("Дневная цель +20% была достигнута", tomorrow)

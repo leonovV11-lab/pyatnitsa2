@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 import unittest
 from contextlib import closing
@@ -13,6 +14,8 @@ from unittest.mock import AsyncMock, Mock, patch
 import pandas as pd
 
 from live_delivery import TelegramPublisher
+from live_execution_ledger import ExecutionLedger
+from live_position_ops import PositionOperations
 from live_session import SessionJournal
 from live_session_pnl import FillHistoryUnavailable
 from live_telegram import DeliveryResult
@@ -372,6 +375,122 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([call.args[0]["symbol"] for call in output.call_args_list], symbols[-10:][::-1])
             self.assertEqual(journal.report()["technical_setups"], {"active": 10})
             publisher.flush.assert_awaited_once()
+
+    async def test_reaching_daily_targets_prompts_once_without_interrupting_entries(self):
+        now = datetime(2026, 12, 5, 20, 58, tzinfo=UTC).timestamp()
+        options = SimpleNamespace(venue="okx", symbols=["BTC/USDT"], history_file=None, team=False, budget=None)
+        with TemporaryDirectory() as root:
+            path = Path(root) / "live.sqlite3"
+
+            def runtime():
+                journal = LiveJournal(path)
+                sessions = SessionJournal(journal.connect)
+                markets = {"okx": Market(None, "okx")}
+                positions = PositionOperations(ExecutionLedger(journal.connect), sessions, "owner", markets,
+                                               {"okx": Mock()}, journal.setup_current)
+                publisher = TelegramPublisher(Mock(), 42, "owner", journal.telegram, session_only=True)
+                monitor = LiveMonitor(None, None, journal, options, publisher=publisher, technical_fee_rate=0.001,
+                                      sessions=sessions, markets=markets, position_ops=positions)
+                return journal, sessions, positions.notices, monitor
+
+            def start_session(sessions, stamp, next_update):
+                messages = ("/start", "OKX, 100 USDT, 1ч", "Нет активов", "Начать")
+                for update_id, command in enumerate(messages, next_update):
+                    sessions.handle("owner", update_id, command, as_of=stamp)
+                session = sessions.active("owner", as_of=stamp)
+                assert session is not None
+                return session
+
+            journal, sessions, notices, monitor = runtime()
+            active = start_session(sessions, now, 1)
+            event = journal.observe(release(now))
+            assert event is not None
+
+            def issue(journal, symbol, session, stamp=now):
+                return journal.issue_setup(event, "okx", symbol, technical_plan(stamp), as_of=stamp,
+                                           telegram_route="owner", session=session)
+
+            def source_fixture(current_monitor):
+                return patch.object(
+                    current_monitor, "refresh_sources", new=AsyncMock(return_value=(
+                        [release(now)], {"fed": "ok"}, {(event["id"], event["revision"])},
+                    )),
+                )
+
+            with (
+                patch("news_live.time.time", return_value=now),
+                patch("news_live.verified_daily_profit", return_value=None, create=True) as profit,
+                patch("news_live.fetch_discovery_news", new=AsyncMock(return_value=([], {}))),
+                patch("news_live.emit"),
+                source_fixture(monitor),
+                patch.object(monitor, "scan_symbols", new=AsyncMock(return_value=())) as scan,
+            ):
+                await monitor.scan_once()
+                self.assertEqual(notices.health("owner"), {})
+                scan.assert_awaited_once()
+
+                profit.return_value = (Decimal(100), Decimal(15))
+                await monitor.scan_once()
+                await monitor.scan_once()
+                self.assertEqual(notices.health("owner"), {"pending": 1})
+                self.assertEqual(scan.await_count, 3)
+
+                sent = issue(journal, "BTC/USDT", active)
+                assert sent is not None
+                self.assertEqual(journal.telegram.claim_send("owner", now, session_only=True), sent)
+                journal.telegram.finish_send(sent["id"], DeliveryResult("sent", message_id=10), now)
+
+                sending = issue(journal, "ETH/USDT", active)
+                assert sending is not None
+                self.assertEqual(journal.telegram.claim_send("owner", now, session_only=True), sending)
+                pending = issue(journal, "SOL/USDT", active)
+                self.assertIsNotNone(pending)
+
+                profit.return_value = (Decimal(100), Decimal("19.99"))
+                await monitor.scan_once()
+                self.assertEqual(notices.health("owner"), {"pending": 1})
+                self.assertEqual(scan.await_count, 4)
+
+                profit.return_value = (Decimal(100), Decimal(20))
+                await monitor.scan_once()
+                self.assertEqual(scan.await_count, 5)
+                self.assertEqual(notices.health("owner"), {"pending": 2})
+                self.assertIsNotNone(issue(journal, "XRP/USDT", active))
+                self.assertEqual(journal.telegram.claim_send("owner", now, session_only=True), pending)
+
+            with closing(journal.connect()) as db:
+                states = dict(db.execute("SELECT symbol, status FROM live_setups"))
+                self.assertEqual(set(states.values()), {"active"})
+                notice = json.loads(db.execute(
+                    "SELECT payload FROM trade_notices WHERE identity LIKE 'daily-target:okx:%:20'",
+                ).fetchone()[0])
+                self.assertIn("Продолжаем?", notice["text"])
+                self.assertEqual([choice[0] for choice in notice["choices"]], ["Да, продолжаем", "Нет, завершить"])
+
+            journal.telegram.finish_send(sending["id"], DeliveryResult("sent", message_id=11), now)
+            self.assertIsNone(journal.telegram.claim_update("owner", now))
+
+            journal, sessions, notices, monitor = runtime()
+            sessions.handle("owner", 10, "/stop", as_of=now + 1)
+            second_session = start_session(sessions, now + 1, 11)
+            self.assertNotEqual(second_session.id, active.id)
+            with (
+                patch("news_live.time.time", return_value=now + 1),
+                patch("news_live.verified_daily_profit", return_value=(Decimal(100), Decimal(10)), create=True),
+                patch("news_live.fetch_discovery_news", new=AsyncMock(return_value=([], {}))),
+                patch("news_live.emit"),
+                source_fixture(monitor),
+                patch.object(monitor, "scan_symbols", new=AsyncMock(return_value=())) as scan,
+            ):
+                await monitor.scan_once()
+                scan.assert_awaited_once()
+                self.assertEqual(notices.health("owner"), {"pending": 2})
+                self.assertIsNotNone(issue(journal, "DOT/USDT", second_session, now + 1))
+
+            tomorrow = now + 120
+            sessions.handle("owner", 20, "/stop", as_of=tomorrow)
+            next_session = start_session(sessions, tomorrow, 21)
+            self.assertIsNotNone(issue(journal, "ADA/USDT", next_session, tomorrow))
 
     async def test_connected_wallet_is_checked_before_cards_and_filters_unfunded_quotes(self):
         now = time.time()

@@ -21,6 +21,7 @@ from telegram import Bot
 from telegram.error import InvalidToken, TelegramError
 
 import config
+from live_account_risk import moscow_day_start
 from live_delivery import TelegramOutbox, TelegramPublisher
 from live_evidence import assess_recorded_history, read_recorded_history
 from live_execution_ledger import ExecutionLedger
@@ -34,6 +35,7 @@ from live_market_check import (
 )
 from live_portfolio import MAX_PORTFOLIO_AGE_SECONDS, read_portfolio
 from live_position_ops import PositionOperations
+from live_position_report import verified_daily_profit
 from live_public_venues import PublicVenueRegistry
 from live_readiness import readiness_report
 from live_reply_worker import (
@@ -41,7 +43,13 @@ from live_reply_worker import (
     run_replies,
     run_trade_notices,
 )
-from live_session import Session, SessionJournal, has_active_session
+from live_session import (
+    DAILY_CONTINUATION_PERCENT,
+    DAILY_PROFIT_TARGETS,
+    Session,
+    SessionJournal,
+    has_active_session,
+)
 from live_session_assistant import LoadVenue, SessionAssistant
 from live_session_pnl import FillHistoryUnavailable
 from live_slots import SlotJournal
@@ -862,6 +870,50 @@ class LiveMonitor:
             await self.sampler.collect(event, family, evidence_symbols)
         return candidates
 
+    def update_daily_targets(self, session: Session, *, as_of: float) -> None:
+        """Retain the highest verified target for the day and ask about continuing at the upper target."""
+        publisher, positions = self.publisher, self.position_ops
+        venue = session.venue
+        if publisher is None or venue is None:
+            return
+        route, day = publisher.route, moscow_day_start(as_of)
+        with closing(self.journal.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            reached = SessionJournal.daily_target_level(db, route, venue, day_start=day)
+            if reached >= DAILY_CONTINUATION_PERCENT:
+                return
+            if positions is None or venue not in positions.readers:
+                return
+            if not has_active_session(db, route, session.id, as_of=as_of):
+                return
+            result = verified_daily_profit(positions.ledger, route, venue=venue, as_of=as_of, db=db)
+            if result is None:
+                return
+            budget, net = result
+            level = max((int(rate * 100) for rate in DAILY_PROFIT_TARGETS if net >= budget * rate), default=0)
+            if level <= reached:
+                return
+
+            db.execute("""
+                INSERT INTO live_daily_targets(route,venue,day_start,percent,reached_at) VALUES(?,?,?,?,?)
+                ON CONFLICT(route,venue,day_start) DO UPDATE
+                SET percent=excluded.percent,reached_at=excluded.reached_at
+            """, (route, venue, day, level, as_of))
+            date = datetime.fromtimestamp(day, MOSCOW_TIME).strftime("%d.%m")
+            text = (f"{venue.upper()} · {date} МСК · Порог +{level}% достигнут. "
+                    f"Чистый итог {net / budget * 100:+.2f}% от дневного бюджета.")
+            payload = {"text": text}
+            if level >= DAILY_CONTINUATION_PERCENT:
+                payload = {
+                    "text": f"{text} Продолжаем?",
+                    "choices": (
+                        ("Да, продолжаем", f"goal:continue:{session.id}:{int(day)}"),
+                        ("Нет, завершить", f"goal:stop:{session.id}:{int(day)}"),
+                    ),
+                }
+            positions.notices.enqueue(route, f"daily-target:{venue}:{int(day)}:{level}", payload,
+                                     as_of=as_of, db=db)
+
     async def publish_technical_setups(self, candidates, *, selected_session: Session | None = None):
         publisher, fee_rate = self.publisher, self.technical_fee_rate
         if not candidates or publisher is None or fee_rate is None:
@@ -1059,6 +1111,8 @@ class LiveMonitor:
                 emit({"type": "scan_idle", "source_health": health, "source_transports": source_transports,
                       "reason": "no_confirmed_venue_session"})
                 return
+            if self.technical_fee_rate is not None:
+                self.update_daily_targets(selected_session, as_of=now)
             if not await self.restore_session_venue(selected_session.venue):
                 emit({"type": "scan_idle", "source_health": health, "source_transports": source_transports,
                       "reason": "selected_venue_unavailable", "venue": selected_session.venue})

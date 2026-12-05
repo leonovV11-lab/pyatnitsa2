@@ -1,6 +1,7 @@
 """Receive commands and manual execution confirmations from the Telegram owner."""
 
 import asyncio
+import re
 import time
 from datetime import timedelta
 from sqlite3 import Connection, OperationalError
@@ -25,6 +26,7 @@ from telegram.error import (
     TelegramError,
 )
 
+from live_account_risk import moscow_day_start
 from live_position_ops import PositionOperations
 from live_session import Session
 from live_session_assistant import SessionAssistant
@@ -40,6 +42,7 @@ from news_journal import emit
 
 _POLL_TIMEOUT = 20
 _POLL_TYPES = (Update.CALLBACK_QUERY, Update.MESSAGE)
+_GOAL_CALLBACK = re.compile(r"goal:(continue|stop):([1-9][0-9]{0,18}):([0-9]{1,12})")
 _TECHNICAL_COMMANDS = {
     "/start": "Пятница 2 на связи. /status — режим работы, /help — список команд.",
     "/help": "/start — проверить связь.\n/status — посмотреть режим работы.\n/help — список команд.",
@@ -175,6 +178,33 @@ async def _skip_pending(bot: Bot, chat_id: int, route: str, slots: ReplySlots, w
     await _send_owner_text(bot, chat_id, text)
 
 
+async def _goal_callback(
+    bot: Bot, query, update_id: int, chat_id: int, wake: asyncio.Event, assistant: SessionAssistant | None,
+) -> None:
+    match = _GOAL_CALLBACK.fullmatch(query.data)
+    now = time.time()
+    if assistant is None or match is None or int(match[3]) != moscow_day_start(now):
+        await _answer(bot, query.id, "Этот выбор больше недоступен.")
+        return
+    action, raw_session_id, _ = match.groups()
+    session_id = int(raw_session_id)
+    session = assistant.journal.active(assistant.route, as_of=now)
+    if session is None or session.id != session_id:
+        await _answer(bot, query.id, "Этот выбор относится к другой сессии.")
+        return
+    if action == "continue":
+        await _answer(bot, query.id, "Продолжаю искать сигналы.")
+        return
+
+    await _answer(bot, query.id, "Сверяю сессию.")
+    reply = await assistant.handle(update_id, "/stop", as_of=now, expected_session_id=session_id)
+    if reply is not None:
+        if reply.wake:
+            wake.set()
+        if await _send_owner_text(bot, chat_id, reply.text, keyboard=reply.keyboard):
+            _log("command_replied")
+
+
 def _choices_keyboard(choices: tuple[tuple[str, str], ...]) -> InlineKeyboardMarkup | None:
     return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=data)]
                                  for label, data in choices]) if choices else None
@@ -245,7 +275,9 @@ async def run_replies(
     """Poll private owner commands or manual replies without modifying webhook settings."""
     chat_id = parse_chat_id(chat_id)
     lock = edit_lock if edit_lock is not None else asyncio.Lock()
-    allowed_updates = _POLL_TYPES if slots is not None or positions is not None else (Update.MESSAGE,)
+    allowed_updates = (
+        _POLL_TYPES if slots is not None or positions is not None or assistant is not None else (Update.MESSAGE,)
+    )
     if slots is None:
         while (status := await check_reply_transport(bot)) == "telegram_unavailable":
             emit({"type": "telegram_commands_check", "status": status})
@@ -286,19 +318,22 @@ async def run_replies(
             try:
                 if update.callback_query is not None and slots is not None:
                     await _callback(bot, update.callback_query, chat_id, route, slots, wake, lock)
-                elif (query := update.callback_query) is not None and positions is not None:
+                elif (query := update.callback_query) is not None:
                     if query.message is not None and _private_owner(query.message.chat, query.from_user, chat_id):
-                        await _answer(bot, query.id, "Сверяю данные.")
-                        action = await positions.callback(query.data, query.message.message_id)
-                        if action:
-                            keyboard = _choices_keyboard(action.choices)
-                            state, _ = await _send_confirmed(
-                                bot, chat_id, action.text, keyboard=keyboard, reply_to=action.reply_to,
-                            )
-                            if state == "sent":
-                                positions.confirm_shown(action, as_of=time.time())
-                            else:
-                                _log(f"position_reply_{state}")
+                        if isinstance(query.data, str) and query.data.startswith("goal:"):
+                            await _goal_callback(bot, query, update.update_id, chat_id, wake, assistant)
+                        elif positions is not None:
+                            await _answer(bot, query.id, "Сверяю данные.")
+                            action = await positions.callback(query.data, query.message.message_id)
+                            if action:
+                                keyboard = _choices_keyboard(action.choices)
+                                state, _ = await _send_confirmed(
+                                    bot, chat_id, action.text, keyboard=keyboard, reply_to=action.reply_to,
+                                )
+                                if state == "sent":
+                                    positions.confirm_shown(action, as_of=time.time())
+                                else:
+                                    _log(f"position_reply_{state}")
                 elif (
                     (message := update.message) is not None
                     and _private_owner(message.chat, message.from_user, chat_id)

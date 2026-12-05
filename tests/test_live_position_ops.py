@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from test_news_live import release, technical_plan
 
 from live_account_risk import AccountScope
+from live_checked_plan import CheckedPlan
 from live_execution_ledger import (
     ExecutionLedger,
     Fill,
@@ -23,7 +24,7 @@ from live_session import SessionJournal
 from live_session_pnl import FillHistoryUnavailable
 from live_telegram import DeliveryResult
 from live_venue_readers import BinanceVenueReader, OkxVenueReader
-from market import InstrumentRules, Market, MarketError, OrderBook
+from market import InstrumentRules, Market, MarketError, OrderBook, Quote
 from news_live import LiveJournal, LiveMonitor
 
 
@@ -178,6 +179,131 @@ class BuyDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             await ops._reconcile_venue("okx", reader)
 
             self.assertEqual(ledger.orders("owner", card["id"]), [])
+
+
+
+class ExitNoticeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.now = int(time.time()) - 15
+        folder = self.enterContext(TemporaryDirectory())
+        self.live = LiveJournal(Path(folder) / "live.sqlite3")
+        self.sessions = SessionJournal(self.live.connect)
+        self.session = start_session(self.sessions, "OKX", 1, self.now)
+        event = self.live.observe(release(self.now))
+        assert event is not None
+        card = self.live.issue_setup(event, "okx", "BTC/USDT", technical_plan(self.now),
+                                     as_of=self.now, telegram_route="owner", session=self.session)
+        assert card is not None
+        self.signal = card["id"]
+        self.live.telegram.claim_send("owner", self.now)
+        self.live.telegram.finish_send(self.signal, DeliveryResult("sent", message_id=9), self.now + 1)
+        self.market = Market(None, "okx")
+        self.ledger = ExecutionLedger(self.live.connect)
+        self.ops = self.operations()
+        buy = Fill("1", "11", "buy", Decimal("0.2"), Decimal(100), Decimal(0), "", self.now + 2)
+        self.ledger.bind("owner", self.signal, self.session.id, "okx", "BTC/USDT", "acct", "buy", [buy])
+
+    def operations(self):
+        return PositionOperations(self.ledger, self.sessions, "owner", {"okx": self.market}, {},
+                                  self.live.setup_current)
+
+    def quote(self, bid, observed_at=None):
+        return {"BTC/USDT": Quote("BTC/USDT", "okx", bid, bid + 0.01, 3, 3, observed_at or time.time())}
+
+    def confirm_plan(self):
+        plan = CheckedPlan(
+            price=Decimal(100), quantity=Decimal("0.2"), average_price=Decimal(100), stop=Decimal(98),
+            tp1=Decimal(103), tp2=Decimal(105), tp1_quantity=Decimal("0.1"), tp2_quantity=Decimal("0.1"),
+            worst_bid=Decimal("99.99"), worst_ask=Decimal(100), fee_rate=Decimal("0.002"),
+            notional_with_cost=Decimal("20.04"), stressed_loss=Decimal("0.48"),
+            stressed_reward=Decimal("0.75"), stressed_ratio=Decimal("1.56"),
+        )
+        with closing(self.live.connect()) as db, db:
+            version = self.ops.risk.save_plan(db, "owner", self.signal, plan, self.now)
+        self.ops.risk.mark_shown("owner", self.signal, version, self.now + 1)
+
+    def sell(self, amount, *, price=104):
+        fill = Fill("2", "12", "sell", Decimal(amount), Decimal(price), Decimal(0), "", self.now + 4)
+        self.ledger.bind("owner", self.signal, self.session.id, "okx", "BTC/USDT", "acct", "sell", [fill])
+
+    async def watch(self, bid, *, ops=None, observed_at=None):
+        ops = ops or self.ops
+        with (
+            patch("live_position_ops.load_fresh_quotes", new=AsyncMock(return_value=self.quote(bid, observed_at))),
+            patch.object(ops, "_mark_position", new=AsyncMock()),
+        ):
+            await ops._watch_prices_once()
+
+    async def test_direct_crossing_sends_only_second_target_and_restart_cannot_send_first(self):
+        self.sessions.handle("owner", 5, "/stop", as_of=self.now + 3)
+        await self.watch(106)
+
+        notice = self.ops.notices.claim("owner", as_of=time.time())
+        assert notice is not None
+        self.assertTrue(notice.identity.endswith(":tp2"))
+        self.assertEqual(notice.payload["reply_to"], 9)
+        self.assertIn("BTC/USDT · OKX · Вторая цель 105 USDT", notice.payload["text"])
+        self.assertIn("Лучшая цена в стакане для продажи 106 USDT", notice.payload["text"])
+        self.assertIn("ручную продажу остатка 0.2 BTC", notice.payload["text"])
+        self.ops.notices.complete("owner", notice, "sent", as_of=time.time())
+
+        restarted = self.operations()
+        await self.watch(104, ops=restarted)
+        await self.watch(106, ops=restarted)
+        self.assertEqual(restarted.notices.health("owner"), {"sent": 1})
+        self.assertEqual(self.ledger.orders("owner", self.signal), [("11", "buy")])
+
+    async def test_second_target_supersedes_prepared_first_notice_after_partial_sale(self):
+        self.confirm_plan()
+        await self.watch(104)
+        first = self.ops.notices.claim("owner", as_of=time.time())
+        assert first is not None
+        self.assertTrue(first.identity.endswith(":tp1"))
+        self.assertIn("По плану осталось продать 0.1 BTC", first.payload["text"])
+        self.sell("0.1")
+
+        await self.watch(106)
+
+        self.assertFalse(self.ops.notices.mark_sending("owner", first, as_of=time.time()))
+        replacement = self.ops.notices.claim("owner", as_of=time.time())
+        assert replacement is not None
+        self.assertTrue(replacement.identity.endswith(":tp2"))
+        self.assertIn("остаток позиции 0.1 BTC", replacement.payload["text"])
+
+    async def test_first_target_accounts_for_a_sale_confirmed_during_quote_lookup(self):
+        self.confirm_plan()
+
+        async def quotes(*_args):
+            self.sell("0.03")
+            return self.quote(104)
+
+        with (
+            patch("live_position_ops.load_fresh_quotes", new=AsyncMock(side_effect=quotes)),
+            patch.object(self.ops, "_mark_position", new=AsyncMock()),
+        ):
+            await self.ops._watch_prices_once()
+
+        notice = self.ops.notices.claim("owner", as_of=time.time())
+        assert notice is not None
+        self.assertIn("остаток позиции 0.17 BTC", notice.payload["text"])
+        self.assertIn("По плану осталось продать 0.07 BTC", notice.payload["text"])
+
+    async def test_stale_bid_does_not_trigger_stop_and_unchecked_first_target_has_no_size(self):
+        await self.watch(97, observed_at=self.now - 100)
+        self.assertEqual(self.ops.notices.health("owner"), {})
+        await self.watch(104)
+
+        first = self.ops.notices.claim("owner", as_of=time.time())
+        assert first is not None
+        self.assertIn("Точный объём первой цели недоступен", first.payload["text"])
+
+        await self.watch(97)
+        stop = self.ops.notices.claim("owner", as_of=time.time())
+        assert stop is not None
+        self.assertTrue(stop.identity.endswith(":stop"))
+        self.assertIn("Стоп 98 USDT", stop.payload["text"])
+        self.assertIn("Лучшая цена в стакане для продажи 97 USDT", stop.payload["text"])
+        self.assertEqual(self.ledger.orders("owner", self.signal), [("11", "buy")])
 
 
 class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):

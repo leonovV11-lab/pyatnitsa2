@@ -279,8 +279,9 @@ class PositionOperations:
 
     async def _recheck(self, card: dict) -> PositionReply:
         venue, symbol, plan = card["venue"], card["symbol"], dict(card["plan"])
-        active = self.sessions.active(self.route, as_of=time.time())
-        if active is None or active.id != card["session_id"] or not self.is_current(card, time.time()):
+        now = time.time()
+        active = self.sessions.active(self.route, as_of=now)
+        if active is None or active.id != card["session_id"] or not self.is_current(card, now):
             return PositionReply("Срок входа по карточке истёк. Поиск сигналов продолжается.")
         if active.budget is None:
             return PositionReply("Сначала укажи бюджет сессии.")
@@ -543,15 +544,19 @@ class PositionOperations:
         return position_statistics(self.ledger, self.route, venue=venue, session=session,
                                    as_of=time.time(), marks=self.marks)
 
+    def _position_notice_exists(self, signal: str, kind: str, *, db: Connection) -> bool:
+        if db.execute("SELECT 1 FROM trade_notices WHERE route=? AND identity=?",
+                      (self.route, f"position:{signal}:{kind}")).fetchone():
+            return True
+        prior = db.execute("SELECT 1 FROM sqlite_master WHERE name='signal_position_notices'").fetchone()
+        return bool(prior and db.execute("""
+            SELECT 1 FROM signal_position_notices WHERE route=? AND signal=? AND kind=?
+        """, (self.route, signal, kind)).fetchone())
+
     def _queue_position(self, position: Position, kind: str, text: str, *, db: Connection,
                         choices: tuple[tuple[str, str], ...] = ()) -> None:
         card = self._card(position.signal, db=db)
-        if card is None:
-            return
-        prior = db.execute("SELECT 1 FROM sqlite_master WHERE name='signal_position_notices'").fetchone()
-        if prior and db.execute("""
-            SELECT 1 FROM signal_position_notices WHERE route=? AND signal=? AND kind=?
-        """, (self.route, position.signal, kind)).fetchone():
+        if card is None or self._position_notice_exists(position.signal, kind, db=db):
             return
         self.notices.enqueue(self.route, f"position:{position.signal}:{kind}", {
             "text": text, "reply_to": card["telegram_message_id"], "choices": choices,
@@ -873,22 +878,60 @@ class PositionOperations:
             quotes = await load_fresh_quotes(market, (position.symbol for position in selected))
             with closing(self.ledger.connect()) as db, db:
                 db.execute("BEGIN IMMEDIATE")
-                for position in selected:
-                    if (quote := quotes.get(position.symbol)) is None or not quote.is_fresh():
+                for snapshot in selected:
+                    if (quote := quotes.get(snapshot.symbol)) is None or not quote.is_fresh():
+                        continue
+                    # Read again after the network wait. A sale may already have reduced the tracked position.
+                    position = self.ledger.get(self.route, snapshot.signal)
+                    if position is None or position.closed_at is not None:
                         continue
                     levels = self._levels(position.signal, db=db)
                     if levels is None:
                         continue
                     marks.append((position, market, levels["fee_rate"]))
                     price = _decimal(quote.bid)
-                    for kind, label, touched in (
-                        ("stop", "цена продажи на уровне стопа", price <= levels["stop"]),
-                        ("tp1", "цена продажи достигла первой цели", price >= levels["tp1"]),
-                        ("tp2", "цена продажи достигла второй цели", price >= levels["tp2"]),
-                    ):
-                        if touched:
-                            self._queue_position(position, kind, (
-                                f"{position.symbol} · {venue.upper()} · {label} {_fixed(levels[kind])}. "
-                                f"Остаток {_fixed(position.quantity)}."
-                            ), db=db)
+                    if price <= levels["stop"]:
+                        kind = "stop"
+                    elif price >= levels["tp2"]:
+                        kind = "tp2"
+                    elif price >= levels["tp1"] and not self._position_notice_exists(position.signal, "tp2", db=db):
+                        kind = "tp1"
+                    else:
+                        continue
+                    if self._position_notice_exists(position.signal, kind, db=db):
+                        continue
+                    fills = self.ledger.records(self.route, position.signal, db=db)
+                    if any(int(fill["fillTime"]) / 1000 > quote.observed_at for fill in fills):
+                        continue
+                    if kind != "tp1":
+                        superseded = ("tp1", "tp2") if kind == "stop" else ("tp1",)
+                        db.executemany("""
+                            UPDATE trade_notices SET state='superseded' WHERE route=? AND identity=?
+                            AND state IN ('pending','prepared')
+                        """, ((self.route, f"position:{position.signal}:{target}") for target in superseded))
+                    text = self._exit_notice_text(position, kind, price, levels, fills)
+                    self._queue_position(position, kind, text, db=db)
         await asyncio.gather(*(self._mark_position(position, market, rate) for position, market, rate in marks))
+
+    @staticmethod
+    def _exit_notice_text(
+        position: Position, kind: str, price: Decimal, levels: Mapping[str, Decimal], fills: list[dict],
+    ) -> str:
+        base, quote = position.symbol.split("/")
+        label = {"stop": "Стоп", "tp1": "Первая цель", "tp2": "Вторая цель"}[kind]
+        remaining = f"{_fixed(position.quantity)} {base}"
+        text = (f"{position.symbol} · {position.venue.upper()} · {label} {_fixed(levels[kind])} {quote}. "
+                f"Лучшая цена в стакане для продажи {_fixed(price)} {quote}. "
+                f"Подтверждённый остаток позиции {remaining}.")
+        if kind != "tp1":
+            return f"{text} Проверь ручную продажу остатка {remaining}."
+        if "tp1_quantity" not in levels or "quantity" not in levels:
+            return f"{text} Проверь ручную продажу части позиции. Точный объём первой цели недоступен."
+        sales = (Fill.from_record(row) for row in fills if row["side"] == "sell")
+        sold = sum((fill.quantity - (fill.fee if fill.fee_currency == base else _ZERO) for fill in sales), _ZERO)
+        first = levels["tp1_quantity"]
+        if position.quantity + sold != levels["quantity"] or not _ZERO < first < levels["quantity"]:
+            return f"{text} Проверь ручную продажу части позиции. Точный объём первой цели недоступен."
+        if sold >= first:
+            return f"{text} Объём первой цели уже покрыт подтверждёнными продажами."
+        return f"{text} По плану осталось продать {_fixed(first - sold)} {base} на первой цели."
