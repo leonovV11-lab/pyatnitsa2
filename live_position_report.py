@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from sqlite3 import Connection, Row
 from statistics import median
 
@@ -20,7 +20,7 @@ from live_execution_ledger import (
     execution_sync_is_fresh,
 )
 from live_session import _MOSCOW_TIME, DAILY_PROFIT_TARGET, Session, SessionJournal
-from live_session_pnl import RealizedFlow
+from live_session_pnl import RealizedFlow, calculate_pnl
 from market import DEFAULT_QUOTE_MAX_AGE, SUPPORTED_EXCHANGES
 
 _ZERO = Decimal(0)
@@ -78,9 +78,12 @@ def _known_drawdown(flows: Sequence[RealizedFlow]) -> Decimal:
 
 def _cards(db: Connection, route: str, venue: str | None, session_id: int | None, as_of: float) -> list[Row]:
     return list(db.execute("""
-        SELECT s.id,s.venue,s.issued_at,s.expires_at,s.status,d.state,d.sent_at,k.stamp AS skip_at,
+        SELECT s.id,s.venue,s.symbol,s.issued_at,s.expires_at,s.status,d.state,d.sent_at,k.stamp AS skip_at,
                json_extract(s.payload,'$.published_at') AS published_at,
-               json_extract(s.payload,'$.plan.quote_observed_at') AS quote_at
+               json_extract(s.payload,'$.plan.quote_observed_at') AS quote_at,
+               json_extract(s.payload,'$.plan.quote_asset') AS quote_asset,
+               CASE WHEN json_type(s.payload,'$.plan.price') IN ('real','integer')
+                    THEN json_extract(s.payload,'$.plan.price') END AS card_price
         FROM live_setups s JOIN telegram_deliveries d ON d.signal_id=s.id
         LEFT JOIN signal_owner_skips k ON k.signal=s.id AND k.route=d.route AND k.stamp<=?
         WHERE d.route=? AND s.issued_at<=? AND json_extract(s.payload,'$.session_id') IS NOT NULL
@@ -89,7 +92,39 @@ def _cards(db: Connection, route: str, venue: str | None, session_id: int | None
     """, (as_of, route, as_of, venue, venue, session_id, session_id)))
 
 
-def _delivery(cards: Sequence[Row], first_buys: Mapping[str, float], as_of: float) -> list[str]:
+def _entry_costs(
+    card: Row, symbol: str, buys: Sequence[Fill], first: float, as_of: float,
+) -> tuple[Decimal, Decimal | None] | None:
+    base, quote = symbol.split("/")
+    sent = card["sent_at"]
+    if (card["state"] != "sent" or sent is None or not card["issued_at"] <= sent <= first <= as_of
+            or card["symbol"] != symbol or (card["quote_asset"] or "USDT") != quote
+            or card["card_price"] is None):
+        return None
+    reference = Decimal(str(card["card_price"]))
+    if not reference.is_finite() or reference <= 0:
+        return None
+    with localcontext() as ctx:
+        ctx.prec = 60
+        quantity = sum((fill.quantity for fill in buys), _ZERO)
+        paid = sum((fill.quote_amount if fill.quote_amount is not None else fill.quantity * fill.price
+                    for fill in buys), _ZERO)
+        price_change = (paid / (quantity * reference) - 1) * 100
+        if _foreign_fee(buys, base, quote):
+            return price_change, None
+        net_quantity = quantity + sum((fill.fee for fill in buys if fill.fee_currency == base), _ZERO)
+        pnl = calculate_pnl((fill.record(symbol) for fill in buys), start=0, end=as_of)
+        cost = pnl.open_cost if quote == "USDT" else next(
+            (total.open_cost for total in pnl.other_quotes if total.currency == quote), _ZERO,
+        )
+        net_change = (cost / (net_quantity * reference) - 1) * 100 if cost > 0 and net_quantity > 0 else None
+        return price_change, net_change
+
+
+def _delivery(
+    cards: Sequence[Row], first_buys: Mapping[str, float], entry_costs: Mapping[str, tuple[Decimal, Decimal | None]],
+    as_of: float,
+) -> list[str]:
     counts: Counter[str] = Counter()
     send_delays, entry_delays = [], []
     news_quote, news_sent, news_buy = [], [], []
@@ -142,12 +177,26 @@ def _delivery(cards: Sequence[Row], first_buys: Mapping[str, float], as_of: floa
             f"· в очереди {counts['queued']}."
         ),
     ]
+    if counts["sent"]:
+        lines.append(f"Подтверждённые покупки {counts['bound']}/{counts['sent']} доставленных. "
+                     f"Доля пропусков владельцем {counts['owner_skip'] / counts['sent']:.1%} "
+                     f"({counts['owner_skip']}/{counts['sent']} доставленных).")
     if counts["late"]:
         lines.append(f"Покупок после срока карточки {counts['late']}.")
     if send_delays:
         lines.append(f"Медиана от выпуска до доставки {median(send_delays):.1f} с ({len(send_delays)} карт.).")
     if entry_delays:
         lines.append(f"Медиана от доставки до первой покупки {median(entry_delays):.1f} с ({len(entry_delays)} вх.).")
+    if counts["bound"]:
+        lines.append(f"Покрытие задержки до покупки {len(entry_delays)}/{counts['bound']}.")
+        prices = [price for price, _ in entry_costs.values()]
+        costs = [cost for _, cost in entry_costs.values() if cost is not None]
+        if prices:
+            lines.append(f"Отклонение цены входа от карточки {median(prices):+.2f}% · медиана без комиссии.")
+        if costs:
+            lines.append(f"Отклонение стоимости с комиссиями {median(costs):+.2f}% · медиана от цены карточки.")
+        lines.append(f"Цена {len(prices)}/{counts['bound']} · цена и комиссии {len(costs)}/{counts['bound']} "
+                     "привязанных покупок. Учтены известные исполнения.")
     publication_delays = [
         f"{name} {median(samples):.1f} с ({len(samples)})"
         for name, samples in (("до котировки", news_quote), ("до доставки", news_sent), ("до покупки", news_buy))
@@ -247,6 +296,7 @@ def position_statistics(
     cutoff = min(as_of, session.ends_at) if session is not None and session.ends_at is not None else as_of
     groups: dict[tuple[str, str], _Group] = defaultdict(_Group)
     first_buys: dict[str, float] = {}
+    entry_costs: dict[str, tuple[Decimal, Decimal | None]] = {}
     with closing(ledger.connect()) as db, db:
         db.execute("BEGIN")
         cards = _cards(db, route, venue, session_id, as_of)
@@ -257,9 +307,12 @@ def position_statistics(
                 continue
             fills = [Fill.from_record(row) for row in ledger.records(route, position.signal, db=db)]
             fills = [fill for fill in fills if fill.stamp <= as_of]
-            if not (buys := [fill.stamp for fill in fills if fill.side == "buy"]):
+            if not (buys := [fill for fill in fills if fill.side == "buy"]):
                 continue
-            first_buys[position.signal] = min(buys)
+            first = min(fill.stamp for fill in buys)
+            first_buys[position.signal] = first
+            if (costs := _entry_costs(card, position.symbol, buys, first, as_of)) is not None:
+                entry_costs[position.signal] = costs
             asset, quote = position.symbol.split("/")
             group = groups[position.venue, quote]
             current = ledger.valuation(route, position, db=db, end=as_of)
@@ -282,7 +335,7 @@ def position_statistics(
                             and max(fill.stamp for fill in fills) <= stamp <= as_of
                             and as_of - stamp <= DEFAULT_QUOTE_MAX_AGE):
                         group.marks.append(amount)
-    lines = _delivery(cards, first_buys, as_of)
+    lines = _delivery(cards, first_buys, entry_costs, as_of)
     for (exchange, quote), group in sorted(groups.items())[:_REPORT_GROUPS]:
         lines.extend(_currency_lines(group, exchange, quote, session_cutoff=session_cutoff))
     if len(groups) > _REPORT_GROUPS:

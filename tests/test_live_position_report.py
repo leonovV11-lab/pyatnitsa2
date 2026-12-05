@@ -28,12 +28,13 @@ class PositionReportTests(unittest.TestCase):
             )""")
 
     def card(self, signal, *, issued=101.0, sent: float | None = 102.0, expires=125.0, state="sent", session=1, venue="okx",
-             route="owner", status="active", published=None, quoted=None):
-        payload = {"session_id": session, "published_at": published, "plan": {"quote_observed_at": quoted}}
+             route="owner", status="active", published=None, quoted=None, price=None, symbol="BTC/USDT"):
+        payload = {"session_id": session, "published_at": published,
+                   "plan": {"quote_observed_at": quoted, "price": price, "quote_asset": symbol.split("/")[1]}}
         with closing(self.journal.connect()) as db, db:
             db.execute("""INSERT INTO live_setups(id,event_id,revision,source,venue,symbol,issued_at,
                 expires_at,status,payload) VALUES(?,?,?,?,?,?,?,?,?,?)""",
-                       (signal, signal, "r", "official", venue, "BTC/USDT", issued, expires, status,
+                       (signal, signal, "r", "official", venue, symbol, issued, expires, status,
                         json.dumps(payload)))
             db.execute("""INSERT INTO telegram_deliveries(signal_id,route,state,next_attempt_at,sent_at)
                 VALUES(?,?,?,?,?)""", (signal, route, state, issued, sent))
@@ -76,9 +77,11 @@ class PositionReportTests(unittest.TestCase):
         self.trade("position", [(110, "buy", 1, 100)], other_fee=True)
         with closing(self.journal.connect()) as db, db:
             db.execute("INSERT INTO signal_owner_skips VALUES('owner','skip',111)")
+            db.execute("INSERT INTO signal_owner_skips VALUES('owner','rejected',111)")
         rendered = self.report(marks={"position": (269.0, Decimal(7))})
         self.assertIn("Карточек 6 · доставлено 4 · привязано 1", rendered)
         self.assertIn("Пропущено владельцем 1 · истекло без связи 1 · отменено 1", rendered)
+        self.assertIn("Доля пропусков владельцем 25.0% (1/4 доставленных)", rendered)
         self.assertIn("Не доставлено 1 · доставка не подтверждена 1", rendered)
         self.assertIn("Без оценки комиссий 1", rendered)
         self.assertNotIn("+7", rendered)
@@ -132,6 +135,34 @@ class PositionReportTests(unittest.TestCase):
         result = self.report()
         self.assertIn("Медиана от публикации · до котировки 1.0 с (1) · до доставки 3.0 с (1) "
                       "· до покупки 11.0 с (1)", result)
+
+    def test_compares_weighted_fills_and_actual_base_and_quote_fees_to_the_card(self):
+        self.card("eur", symbol="BTC/EUR", price=100)
+        self.ledger.bind("owner", "eur", 1, "okx", "BTC/EUR", "acct", "buy", [
+            Fill("1", "1", "buy", Decimal(1), Decimal(103), Decimal(-2), "EUR", 110),
+            Fill("2", "1", "buy", Decimal(3), Decimal("100.67"), Decimal("-0.1"), "BTC", 111, Decimal(302)),
+        ])
+        result = self.report()
+        self.assertIn("Покрытие задержки до покупки 1/1", result)
+        self.assertIn("Отклонение цены входа от карточки +1.25%", result)
+        self.assertIn("Отклонение стоимости с комиссиями +4.36%", result)
+        self.assertIn("Цена 1/1 · цена и комиссии 1/1", result)
+
+    def test_reports_price_and_fee_coverage_without_guessing_missing_values(self):
+        self.card("unpriced")
+        self.trade("unpriced", [(110, "buy", 1, 100)])
+        self.card("other-fee", price=100)
+        self.trade("other-fee", [(110, "buy", 1, 102)], other_fee=True)
+        self.card("missing-delivery-time", sent=None, price=100)
+        self.trade("missing-delivery-time", [(110, "buy", 1, 99)])
+        self.card("future-fill", price=100)
+        self.trade("future-fill", [(271, "buy", 1, 99)])
+        result = self.report()
+        self.assertIn("Подтверждённые покупки 3/4 доставленных", result)
+        self.assertIn("Покрытие задержки до покупки 2/3", result)
+        self.assertIn("Отклонение цены входа от карточки +2.00%", result)
+        self.assertNotIn("Отклонение стоимости с комиссиями", result)
+        self.assertIn("Цена 1/3 · цена и комиссии 0/3", result)
 
     def prepare_day(self) -> float:
         day = moscow_day_start(1800000000)
