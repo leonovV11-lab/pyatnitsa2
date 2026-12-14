@@ -67,6 +67,15 @@ def _grid(value: object, rules: InstrumentRules) -> Decimal:
     return (_decimal(value) // rules.tick_size) * rules.tick_size
 
 
+def require_entry_confirmation(plan: Mapping[str, object], bid: Decimal | float) -> Decimal | None:
+    if "confirmation_level" not in plan:
+        return None
+    level = _decimal(plan["confirmation_level"])
+    if _decimal(bid) <= level:
+        raise MarketError("Уровень подтверждения входа потерян")
+    return level
+
+
 def checked_plan(
     rules: InstrumentRules, depth: OrderBook, plan: Mapping[str, object], *,
     spendable: Decimal, risk: Decimal,
@@ -76,6 +85,7 @@ def checked_plan(
         raise MarketError("Order book market mismatch")
     spendable, risk = _decimal(spendable), _decimal(risk)
     bid, ask = depth.bids[0][0], depth.asks[0][0]
+    require_entry_confirmation(plan, bid)
     floor, ceiling, raw_stop = (_decimal(plan.get(key)) for key in ("entry_min", "entry_max", "stop"))
     if not floor <= ask <= ceiling or bid <= raw_stop:
         raise MarketError("Current price outside signal range")

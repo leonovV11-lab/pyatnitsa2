@@ -21,15 +21,18 @@ from telegram import Bot
 from telegram.error import InvalidToken, TelegramError
 
 import config
+from continuation_strategy import MINUTE_CONFIRMED_CONTINUATION
 from live_account_risk import moscow_day_start
 from live_delivery import TelegramOutbox, TelegramPublisher
 from live_evidence import assess_recorded_history, read_recorded_history
 from live_execution_ledger import ExecutionLedger
+from live_expectancy import ExecutionExpectancy, read_live_expectancy
 from live_market_check import (
     FIFTEEN_MINUTES,
     FIVE_MINUTES,
     analyze_reaction,
     minimum_order_block_reason,
+    prepare_chart_candidate,
     refresh_plan,
     refresh_technical_setup,
 )
@@ -53,10 +56,11 @@ from live_session import (
 from live_session_assistant import LoadVenue, SessionAssistant
 from live_session_pnl import FillHistoryUnavailable
 from live_slots import SlotJournal
-from live_telegram import MOSCOW_TIME, parse_chat_id, verify_chat
+from live_telegram import MARKET_CHART_SOURCE, MOSCOW_TIME, parse_chat_id, verify_chat
 from live_venue_readers import OkxVenueReader, configured_readers
 from market import DEFAULT_QUOTE_MAX_AGE, SUPPORTED_EXCHANGES, Market, MarketError
 from market_evidence import MarketSampler, QuoteEvidenceJournal, load_fresh_quotes
+from market_sweep import EntryWatch, MarketSweep, SweepResult
 from news_agent_team import ROLE_GROUPS, analyze_team
 from news_journal import (
     DISCOVERY_WINDOW,
@@ -69,9 +73,12 @@ from news_journal import (
 from official_news import NewsSource, fetch_official_news, source_transport_status
 from strategies import (
     BASELINE,
+    EMPTY_ENTRY_RANGE,
     EXTRA_COST_PER_SIDE,
     MAX_POSITION_FRACTION,
     MIN_NET_PAYOFF,
+    PRICE_OUTSIDE_RANGE,
+    entry_bounds,
 )
 
 SIGNAL_TTL = 5
@@ -83,7 +90,7 @@ CATALOG_PRIORITY_LIMIT = 8
 CATALOG_VOLUME_TTL = 300
 CATALOG_VOLUME_RETRY = 30
 CHART_MINUTES_SECONDS = FIVE_MINUTES
-SCAN_CANDLE_INTERVALS = {"5m": FIVE_MINUTES, "15m": FIFTEEN_MINUTES}
+SCAN_CANDLE_INTERVALS = {"1m": 60, "5m": FIVE_MINUTES, "15m": FIFTEEN_MINUTES}
 MAX_REVIEWS_PER_SCAN = 4
 TECHNICAL_SETUP_TTL = 60
 MAX_TECHNICAL_SETUPS_PER_SCAN = 10
@@ -300,10 +307,13 @@ class LiveJournal(HeadlineJournal):
     def setup_current(self, card: dict, as_of: float) -> bool:
         with closing(self.connect()) as db:
             row = db.execute(
-                "SELECT 1 FROM live_setups WHERE id=? AND status='active' AND expires_at>?",
+                "SELECT source FROM live_setups WHERE id=? AND status='active' AND expires_at>?",
                 (card["id"], as_of),
             ).fetchone()
-            return row is not None and self.current_revision(db, card["event_id"], as_of) == card["revision"]
+            return row is not None and (
+                row["source"] == MARKET_CHART_SOURCE
+                or self.current_revision(db, card["event_id"], as_of) == card["revision"]
+            )
 
     @staticmethod
     def _technical_slots(db, route, as_of) -> int:
@@ -323,8 +333,12 @@ class LiveJournal(HeadlineJournal):
         quote_time = plan["quote_observed_at"]
         if not telegram_route or not 0 <= as_of - quote_time <= DEFAULT_QUOTE_MAX_AGE:
             return None
-        expiry = min(quote_time + TECHNICAL_SETUP_TTL, plan["valid_until"],
-                     event["published_at"] + REACTION_WINDOW)
+        chart_only = event["source"] == MARKET_CHART_SOURCE
+        expiry = min(quote_time + TECHNICAL_SETUP_TTL, plan["valid_until"])
+        if chart_only and session is None:
+            return None
+        if not chart_only:
+            expiry = min(expiry, event["published_at"] + REACTION_WINDOW)
         if session is not None:
             if session.ends_at is None or session.venue != venue:
                 return None
@@ -348,7 +362,7 @@ class LiveJournal(HeadlineJournal):
             db.execute("BEGIN IMMEDIATE")
             if session is not None and not has_active_session(db, telegram_route, session.id, as_of=as_of):
                 return None
-            if self.current_revision(db, event["id"], as_of) != event["revision"]:
+            if not chart_only and self.current_revision(db, event["id"], as_of) != event["revision"]:
                 return None
             if not self._technical_slots(db, telegram_route, as_of):
                 return None
@@ -426,6 +440,8 @@ class LiveJournal(HeadlineJournal):
                     status, reason = "cancelled", ""
                     if row["expires_at"] <= as_of:
                         status, reason = "expired", "alert_expired"
+                    elif table == "live_setups" and row["source"] == MARKET_CHART_SOURCE:
+                        continue
                     elif health is not None and health.get(row["source"]) != "ok":
                         reason = "source_unavailable"
                     elif self.current_revision(db, row["event_id"], as_of) != row["revision"]:
@@ -480,7 +496,8 @@ class LiveJournal(HeadlineJournal):
                 "latest_review": last_review, "recent_reactions": latest_reactions,
                 "recent_headlines": self.current_news(now)[:10], "discovery_candidates": discoveries,
                 "telegram_deliveries": self.telegram.counts(), "manual_slots": self.slots.report(),
-                "market_quote_evidence": self.market_evidence.report()}
+                "market_quote_evidence": self.market_evidence.report(),
+                "entry_observations": self.market_evidence.entry_observation_counts()}
 
 
 def review_verdict(results):
@@ -600,11 +617,19 @@ class LiveMonitor:
         self.manual_replies = manual_replies
         self.daily_risk_cap = daily_risk_cap
         self.technical_fee_rate = technical_fee_rate
+        self.experimental_continuation = getattr(options, "experimental_continuation", False)
+        self.confirmed_continuation = getattr(options, "experimental_confirmed_continuation", False)
+        self.minute_confirmed_continuation = getattr(options, "experimental_minute_continuation", False)
+        self.entry_headroom = (getattr(options, "entry_headroom", False) or self.experimental_continuation
+                               or self.confirmed_continuation or self.minute_confirmed_continuation)
         self.sessions = sessions
         self.position_ops = position_ops
         self.load_venue = load_venue
         self.market_cursor = 0
         self.catalog_size = len(options.symbols)
+        self.sweep = MarketSweep(self.venue)
+        self.sweep_result: SweepResult | None = None
+        self.sweep_session = None
         self.liquid_pairs = ()
         self.liquidity_refresh_at = 0.0
         self.scan_market = ScanMarket(self.market)
@@ -621,6 +646,8 @@ class LiveMonitor:
         if venue != self.venue:
             self.venue = venue
             self.market = self.markets[venue]
+            self.sweep = MarketSweep(venue)
+            self.sweep_result = None
             if self.collect_market_evidence and venue not in self.samplers:
                 sampler = MarketSampler(self.market, self.journal.market_evidence)
                 self.samplers[venue] = sampler
@@ -648,6 +675,7 @@ class LiveMonitor:
             return False
 
     async def scan_symbols(self, priority_assets=()):
+        self.sweep_result = None
         if not self.all_pairs and self.venue in SUPPORTED_EXCHANGES:
             return tuple(self.options.symbols)
         symbols = await self.market.spot_symbols()
@@ -667,6 +695,18 @@ class LiveMonitor:
         priority = tuple(priorities)[:CATALOG_PRIORITY_LIMIT]
         # Release-linked priorities change independently of the catalog rotation.
         rotating = tuple(symbol for symbol in symbols if symbol not in CATALOG_REFERENCE_PAIRS)
+        regular = self.rotate_pairs(rotating, priority)
+        if (not active or self.technical_fee_rate is None or self.sessions is None
+                or self.venue not in SUPPORTED_EXCHANGES):
+            return regular
+        try:
+            books = await self.market.quotes(symbols)
+        except MarketError:
+            return regular
+        self.sweep_result = self.sweep.select(active, books, regular, now=time.time())
+        return (*priority, *self.sweep_result.extra, *regular[len(priority):])
+
+    def rotate_pairs(self, rotating, priority):
         if not rotating:
             self.market_cursor = 0
             return priority
@@ -914,24 +954,67 @@ class LiveMonitor:
             positions.notices.enqueue(route, f"daily-target:{venue}:{int(day)}:{level}", payload,
                                      as_of=as_of, db=db)
 
-    async def publish_technical_setups(self, candidates, *, selected_session: Session | None = None):
+    async def chart_setups(self, symbols):
+        options = {}
+        title = "Сигнал тренда по закрытым свечам 5м и 15м."
+        if self.minute_confirmed_continuation:
+            options["minute_confirmed_continuation"] = True
+            title = "Экспериментальный вход после двух закрытых минут над уровнем."
+        elif self.confirmed_continuation:
+            options["confirmed_continuation"] = True
+            title = "Экспериментальный сигнал после удержания уровня на следующей закрытой свече."
+        elif self.experimental_continuation:
+            options["experimental_continuation"] = True
+            title = "Экспериментальный сигнал продолжения по закрытым свечам 5м и 15м."
+        outcomes = await asyncio.gather(*(
+            prepare_chart_candidate(self.scan_market, symbol, **options) for symbol in symbols
+        ))
+        candidates = []
+        rejected = Counter()
+        for symbol, (draft, reason) in zip(symbols, outcomes, strict=True):
+            if draft is None:
+                rejected[reason] += 1
+                continue
+            closed_at = draft["setup"]["snapshot_5m_close"]
+            if self.sweep.cancelled.get(symbol, 0) > closed_at:
+                rejected["Цена достигла уровня отмены до повторной проверки"] += 1
+                continue
+            chart = {
+                "id": key(MARKET_CHART_SOURCE, self.venue, symbol, closed_at),
+                "revision": draft["setup"].get("strategy", BASELINE),
+                "source": MARKET_CHART_SOURCE,
+                "title": title,
+                "url": None,
+                "published_at": closed_at,
+                "known_at": draft["setup"].get("confirmed_at", closed_at),
+            }
+            candidates.append((chart, symbol, draft))
+        return candidates, rejected
+
+    def technical_blocker(self, event):
+        return "" if event["source"] == MARKET_CHART_SOURCE else self.review_blocker(event)
+
+    async def publish_technical_setups(
+        self, candidates, *, selected_session: Session | None = None,
+    ) -> tuple[int, str]:
         publisher, fee_rate = self.publisher, self.technical_fee_rate
         if not candidates or publisher is None or fee_rate is None:
-            return
+            return 0, "Кандидатов для отправки нет."
         limit = min(MAX_TECHNICAL_SETUPS_PER_SCAN, self.journal.technical_slots(publisher.route, time.time()))
         if not limit:
-            return
+            return 0, "Достигнут лимит выдачи карточек. Поиск продолжается."
         session = self.sessions.active(publisher.route, as_of=time.time()) if self.sessions is not None else None
-        if self.sessions is not None:
-            if session is None or session.venue != self.venue:
-                return
-            if selected_session is not None and selected_session.id != session.id:
-                return
+        if self.sessions is not None and (
+            session is None or session.venue != self.venue or (
+                selected_session is not None and selected_session.id != session.id
+            )
+        ):
+            return 0, "Сессия изменилась."
         eligible = [(event, symbol, draft) for event, symbol, draft in candidates
-                    if not self.review_blocker(event)
+                    if not self.technical_blocker(event)
                     and not self.journal.has_setup(event["id"], self.venue, symbol)]
         if not eligible:
-            return
+            return 0, "Новых актуальных карточек нет."
         available = None
         reader = self.position_ops.readers.get(self.venue) if self.position_ops is not None and session else None
         if reader is not None:
@@ -940,46 +1023,112 @@ class LiveMonitor:
                     wallet = await reader.wallet(include_funding=False)
             except (TimeoutError, FillHistoryUnavailable):
                 emit({"type": "technical_setups_paused", "venue": self.venue, "reason": "wallet_read_unavailable"})
-                return
+                return 0, "Биржа не подтвердила доступный баланс."
             available = dict(wallet.available_by_asset)
         eligible.sort(key=lambda row: (-row[2]["setup"].get("score", 0), row[1], row[0]["id"]))
+        cohorts = (
+            read_live_expectancy(self.position_ops.ledger, publisher.route, venue=self.venue, as_of=time.time())
+            if self.position_ops is not None else {}
+        )
         books = await load_fresh_quotes(self.market, (symbol for _, symbol, _ in eligible))
         priced = []
+        observations = []
+        empty_ranges = 0
         for event, symbol, draft in eligible:
-            if (book := books.get(symbol)) is None:
-                self.watch(event, symbol, "quote_unavailable")
-                continue
-            plan, reason = await refresh_technical_setup(self.market, draft["setup"], fee_rate, quote=book)
-            if plan is None:
-                self.watch(event, symbol, reason)
-                continue
-            blocked = await minimum_order_block_reason(
-                self.market, symbol, plan, session.budget if session is not None else None,
-                available_quote=available.get(plan["quote_asset"], Decimal(0)) if available is not None else None,
+            book = books.get(symbol)
+            entry_plan, decision = await self.price_technical_setup(
+                event, symbol, draft, book, fee_rate, session, available,
             )
-            if blocked:
-                self.watch(event, symbol, blocked)
-                continue
-            priced.append((plan, event, symbol, draft))
-        priced.sort(key=lambda row: (-row[0]["stressed_ratio"], -row[3]["setup"].get("score", 0),
-                                     row[2], row[1]["id"]))
+            if decision == EMPTY_ENTRY_RANGE:
+                empty_ranges += 1
+            if entry_plan is not None:
+                cohort = (symbol, event["source"], entry_plan["strategy"])
+                entry_plan["execution_expectancy"] = cohorts.get(cohort, ExecutionExpectancy()).public()
+                priced.append((entry_plan, event, symbol, draft))
+            if self.sampler is not None:
+                observations.append({
+                    "event_id": event["id"], "revision": event["revision"], "source": event["source"],
+                    "known_at": event["known_at"], "symbol": symbol, "decision": decision,
+                    "snapshot_5m_close": draft["setup"].get("snapshot_5m_close"),
+                    "strategy": draft["setup"].get("strategy", BASELINE), "plan": entry_plan,
+                    "quote": None if book is None else {
+                        "observed_at": book.observed_at, "bid": book.bid, "ask": book.ask,
+                        "bid_size": book.bid_size, "ask_size": book.ask_size,
+                    },
+                })
+                if book is not None and event["source"] == MARKET_CHART_SOURCE and entry_plan is not None:
+                    self.journal.market_evidence.record(event, "market_chart", book, as_of=time.time())
+        if observations:
+            self.journal.market_evidence.record_entry_observations(self.venue, observations, as_of=time.time())
+        def rank(row):
+            plan, event, symbol, draft = row
+            evidence = plan["execution_expectancy"]
+            tiers = {"supported": 0, "unknown": 1, "weak": 2}
+            return (tiers[evidence["status"]], -(evidence["lower_net_pct"] or 0.0),
+                    -plan["stressed_ratio"], -draft["setup"].get("score", 0), symbol, event["id"])
+
+        priced.sort(key=rank)
+        chart_pairs = {symbol for _, event, symbol, _ in priced if event["source"] == MARKET_CHART_SOURCE}
+        news_pairs = {symbol for _, event, symbol, _ in priced if event["source"] != MARKET_CHART_SOURCE}
+        competing_pairs = chart_pairs & news_pairs
+        issued_pairs = set()
         issued = 0
         for plan, event, symbol, draft in priced:
             if issued >= limit:
                 break
-            if self.review_blocker(event):
+            if self.technical_blocker(event):
+                continue
+            if symbol in competing_pairs and symbol in issued_pairs:
                 continue
             market = draft["market"]
             alert = self.journal.issue_setup(
                 event, self.venue, symbol, plan, as_of=time.time(), telegram_route=publisher.route,
-                details={"reaction_pct": market.get("reaction_pct"), "btc_reaction_pct": market.get("btc_reaction_pct")},
+                details={"reaction_pct": market.get("reaction_pct"), "btc_reaction_pct": market.get("btc_reaction_pct"),
+                         "execution_expectancy": plan["execution_expectancy"]},
                 session=session, chart_bars=market.get("bars_5m"),
             )
             if alert is not None:
+                if event["source"] == MARKET_CHART_SOURCE:
+                    self.sweep.waiting.pop(symbol, None)
                 issued += 1
+                issued_pairs.add(symbol)
                 emit({field: value for field, value in alert.items() if field not in {"chart_bars", "session_id"}})
         if issued:
             await publisher.flush()
+            return issued, ""
+        if empty_ranges:
+            return 0, (f"После расходов нет допустимой цены входа у {empty_ranges} из {len(eligible)} "
+                       "проверенных вариантов.")
+        return 0, "Цена, расходы или доступный объём не дали оформить новую карточку."
+
+    async def price_technical_setup(self, event, symbol, draft, book, fee_rate, session, available):
+        if book is None:
+            self.watch(event, symbol, "quote_unavailable")
+            return None, "quote_unavailable"
+        options = {"allow_entry_headroom": True} if self.entry_headroom else {}
+        plan, reason = await refresh_technical_setup(self.market, draft["setup"], fee_rate, quote=book, **options)
+        if plan is None:
+            if event["source"] == MARKET_CHART_SOURCE:
+                self.sweep.check_stop(symbol, book, now=time.time())
+            if (reason == PRICE_OUTSIDE_RANGE and self.all_pairs and self.venue in SUPPORTED_EXCHANGES
+                    and event["source"] == MARKET_CHART_SOURCE):
+                setup = draft["setup"]
+                low, high = entry_bounds(setup, fee_rate + EXTRA_COST_PER_SIDE)
+                self.sweep.waiting[symbol] = EntryWatch(
+                    low, high, setup["stop"], setup["snapshot_5m_close"] + FIVE_MINUTES, book.observed_at,
+                )
+            self.watch(event, symbol, reason)
+            return None, reason
+        depth_check = {"quote": book} if draft["setup"].get("strategy") == MINUTE_CONFIRMED_CONTINUATION else {}
+        blocked = await minimum_order_block_reason(
+            self.market, symbol, plan, session.budget if session is not None else None,
+            available_quote=available.get(plan["quote_asset"], Decimal(0)) if available is not None else None,
+            **depth_check,
+        )
+        if blocked:
+            self.watch(event, symbol, blocked)
+            return None, blocked
+        return {**plan, "strategy": draft["setup"].get("strategy", BASELINE)}, "eligible"
 
     def schedule_reviews(self, candidates):
         # Keep only the latest batch while the single review worker is occupied.
@@ -1108,12 +1257,19 @@ class LiveMonitor:
         if self.sessions is not None and self.publisher is not None:
             selected_session = self.sessions.active(self.publisher.route, as_of=now)
             if selected_session is None or selected_session.venue is None:
+                if self.position_ops is not None:
+                    self.position_ops.scan_summary = None
                 emit({"type": "scan_idle", "source_health": health, "source_transports": source_transports,
                       "reason": "no_confirmed_venue_session"})
                 return
             if self.technical_fee_rate is not None:
+                if self.sweep_session != selected_session.id:
+                    self.sweep_session = selected_session.id
+                    self.sweep = MarketSweep(selected_session.venue)
                 self.update_daily_targets(selected_session, as_of=now)
             if not await self.restore_session_venue(selected_session.venue):
+                if self.position_ops is not None:
+                    self.position_ops.scan_summary = (selected_session.id, "Данные выбранной биржи недоступны.")
                 emit({"type": "scan_idle", "source_health": health, "source_transports": source_transports,
                       "reason": "selected_venue_unavailable", "venue": selected_session.venue})
                 return
@@ -1124,6 +1280,8 @@ class LiveMonitor:
         except MarketError:
             if self.position_ops is not None:
                 self.position_ops.catalog_health[self.venue] = "недоступен"
+                if selected_session is not None:
+                    self.position_ops.scan_summary = (selected_session.id, "Каталог пар выбранной биржи недоступен.")
             emit({"type": "catalog_unavailable", "venue": self.venue, "source_health": health,
                   "source_transports": source_transports})
             if background_reviews:
@@ -1131,7 +1289,10 @@ class LiveMonitor:
             return
         if self.position_ops is not None:
             self.position_ops.catalog_health[self.venue] = "доступен"
+        sweep = self.sweep_result
         emit({"type": "scan", "venue": self.venue, "source_health": health, "received": len(items), "recent": len(events),
+              "quote_sweep": ({"fresh": sweep.fresh, "tight": sweep.tight, "rising": sweep.rising,
+                               "extra_charts": len(sweep.extra), "returned": sweep.returned} if sweep is not None else None),
               "source_transports": source_transports,
               "discovery_health": discovery_health, "discovery_candidates": discovered,
               "history_rows": len(history), "sizing_configured": options.budget is not None,
@@ -1159,7 +1320,23 @@ class LiveMonitor:
         emit({"type": "scan_market_coverage", "venue": self.venue, "verified_events": len(verified_events),
               "checked": observed + sum(coverage.values()), "observed": observed, "unavailable": dict(coverage),
               "technical_candidates": len(technical_setups or ())})
-        await self.publish_technical_setups(technical_setups, selected_session=selected_session)
+        if technical_setups is not None and selected_session is not None:
+            market_setups, rejected = await self.chart_setups(symbols)
+            technical_setups.extend(market_setups)
+            emit({"type": "chart_scan_coverage", "venue": self.venue, "checked": len(symbols),
+                  "candidates": len(market_setups), "rejected": dict(rejected)})
+            issued, reason = await self.publish_technical_setups(technical_setups, selected_session=selected_session)
+            if self.position_ops is not None:
+                summary = (f"{self.venue.upper()} · графики {len(symbols)}, прошло техотбор {len(market_setups)}. "
+                           f"Подтверждённых релизов в окне {len(verified_events)}. Новых карточек {issued}.")
+                if sweep is not None:
+                    summary += (f" Свежие котировки {sweep.fresh} из {self.catalog_size}, "
+                                f"спред в норме у {sweep.tight}, вне очереди {len(sweep.extra)}.")
+                elif self.all_pairs and self.venue in SUPPORTED_EXCHANGES:
+                    summary += " Обзор котировок недоступен, идёт обычный обход."
+                self.position_ops.scan_summary = (selected_session.id, f"{summary} {reason}".strip())
+        else:
+            await self.publish_technical_setups(technical_setups, selected_session=selected_session)
         if self.all_pairs:
             chart_close = int(time.time() // CHART_MINUTES_SECONDS) * CHART_MINUTES_SECONDS
             current_symbols = set(symbols)
@@ -1212,7 +1389,7 @@ async def run_monitor(options, journal, publisher=None):
             assistant = SessionAssistant(
                 sessions, publisher.route, okx if isinstance(okx, OkxVenueReader) else None,
                 journal.telegram.count_session_sent, position_report=positions.report, read_venues=readers,
-                load_venue=registry.load, wallet_readers=readers,
+                load_venue=registry.load, wallet_readers=readers, window_report=positions.window_report,
             )
             emit({"type": "session_assistant", "venues": sorted(markets), "fill_sources_configured": sorted(readers)})
         monitor = LiveMonitor(public, private, journal, options, publisher=publisher,
@@ -1315,7 +1492,7 @@ def main():
     mode.add_argument("--telegram-check", action="store_true", help="Проверить доступ к личному чату без отправки")
     parser.add_argument("--venue", choices=SUPPORTED_EXCHANGES, default="okx")
     universe = parser.add_mutually_exclusive_group()
-    universe.add_argument("--symbols", nargs="+", default=["BTC/USDT"], metavar="PAIR")
+    universe.add_argument("--symbols", nargs="+", metavar="PAIR")
     universe.add_argument("--all-pairs", action="store_true", help="По очереди сканировать весь каталог спота биржи")
     parser.add_argument("--data-dir", type=Path, default=Path("data/live"))
     parser.add_argument("--history-file", type=Path)
@@ -1337,6 +1514,15 @@ def main():
                         help="Отправлять технические карточки с уровнями и расчётными издержками")
     parser.add_argument("--session-assistant", action="store_true",
                         help="Настраивать сессии, отправлять графики и считать PnL в личном Telegram")
+    parser.add_argument("--entry-headroom", action="store_true",
+                        help="Разрешить технической карточке часть допустимого запаса цены")
+    continuation_mode = parser.add_mutually_exclusive_group()
+    continuation_mode.add_argument("--experimental-continuation", action="store_true",
+                                   help="Проверять пробой и откат с относительной силой")
+    continuation_mode.add_argument("--experimental-confirmed-continuation", action="store_true",
+                                   help="Ждать следующую закрытую свечу, удержавшую уровень пробоя или отката")
+    continuation_mode.add_argument("--experimental-minute-continuation", action="store_true",
+                                   help="Проверять удержание уровня по двум закрытым минутным свечам")
     parser.add_argument("--setup-fee-rate", type=float, default=0.001,
                         help="Оценка комиссии за сторону для технической карточки, доля")
     parser.add_argument("--concurrency", type=int, choices=range(1, 51), default=10, metavar="N")
@@ -1344,6 +1530,15 @@ def main():
                         help="Сколько кандидатов можно передать команде за цикл")
     parser.add_argument("--interval", type=int, default=60, help="Интервал между циклами в секундах")
     options = parser.parse_args()
+    if options.symbols is None:
+        options.all_pairs = options.all_pairs or options.session_assistant
+        options.symbols = ["BTC/USDT"]
+    if options.entry_headroom and not options.technical_signals:
+        parser.error("--entry-headroom требует --technical-signals.")
+    continuation_selected = (options.experimental_continuation or options.experimental_confirmed_continuation
+                             or options.experimental_minute_continuation)
+    if continuation_selected and not (options.technical_signals and options.session_assistant):
+        parser.error("Режим продолжения требует --technical-signals и --session-assistant.")
     if options.manual_replies and options.daily_risk_cap is None:
         options.daily_risk_cap = options.risk_cap
     if options.telegram_check or (options.telegram and not options.report):

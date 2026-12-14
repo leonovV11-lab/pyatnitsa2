@@ -32,6 +32,16 @@ class RiskUsage:
     open_risk_usdt: Decimal = _ZERO
     pending_risk_usdt: Decimal = _ZERO
     realized_losses_usdt: Decimal = _ZERO
+    committed_by_base: tuple[tuple[str, Decimal], ...] = ()
+
+
+def common_shock(used: RiskUsage, base: str, proposed_cost: Decimal) -> tuple[Decimal, Decimal, list[tuple[str, Decimal]]]:
+    """Estimate a 5% simultaneous move down using committed buy costs, including the new plan."""
+    exposure = dict(used.committed_by_base)
+    exposure[base] = exposure.get(base, _ZERO) + proposed_cost
+    total_cost = used.committed_usdt + proposed_cost
+    biggest = sorted(exposure.items(), key=lambda row: (-row[1], row[0]))[:3]
+    return total_cost, total_cost * Decimal("0.05"), biggest
 
 
 def moscow_day_start(stamp: float) -> float:

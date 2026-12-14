@@ -11,6 +11,7 @@ from live_market_check import (
     inspect_market,
     observe_reaction,
     prepare_candidate,
+    prepare_chart_candidate,
     refresh_plan,
     refresh_technical_setup,
 )
@@ -98,6 +99,67 @@ class LiveMarketTests(unittest.IsolatedAsyncioTestCase):
         frame = self.market.frames[SYMBOL, "5m"]
         frame.loc[frame.index[-1], "open"] = frame["close"].iloc[-1] + 0.05
         draft, reason = await prepare_candidate(self.market, SYMBOL, NOW - 500)
+        self.assertIsNone(draft)
+        self.assertIn("рост", reason)
+        self.assertEqual(self.market.quote_calls, 0)
+
+    async def test_chart_candidate_uses_closed_market_and_keeps_candle_expiry(self):
+        draft, reason = await prepare_chart_candidate(self.market, SYMBOL)
+        self.assertEqual(reason, "")
+        assert draft is not None
+        setup, observed = draft["setup"], draft["market"]
+        self.assertEqual(setup["strategy"], "trend_v1")
+        self.assertEqual(setup["snapshot_5m_close"], NOW - 60)
+        self.assertEqual(observed["benchmark_symbol"], "BTC/USDT")
+        self.assertTrue(observed["btc_bullish"])
+        self.assertNotIn("event_known_at", setup)
+        self.assertNotIn("reaction_pct", observed)
+        self.assertEqual(self.market.quote_calls, 0)
+
+        self.market.book = replace(self.market.book, bid=104.69, ask=104.70)
+        plan, reason = await refresh_technical_setup(self.market, setup, FEE)
+        self.assertEqual(reason, "")
+        assert plan is not None
+        self.assertEqual(plan["valid_until"], NOW + 240)
+        self.clock.return_value = NOW + 240
+        plan, reason = await refresh_technical_setup(self.market, setup, FEE)
+        self.assertIsNone(plan)
+        self.assertIn("свеч", reason)
+
+    async def test_minute_mode_waits_then_uses_only_closed_minutes_above_support(self):
+        setup = {"pattern_level": 104.2, "tp1": 105.5, "symbol": SYMBOL}
+        with patch("live_market_check.continuation_candidate", return_value=setup):
+            candidate, reason = await prepare_chart_candidate(self.market, SYMBOL, minute_confirmed_continuation=True)
+            self.assertIsNone(candidate)
+            self.assertIn("Ожидаются", reason)
+            self.clock.return_value = NOW + 60
+            frame = candles(60).tail(4).copy()
+            frame["ts"] += pd.Timedelta(minutes=1)
+            frame["low"], frame["close"] = 104.3, 104.5
+            self.market.frames[SYMBOL, "1m"] = frame
+            candidate, reason = await prepare_chart_candidate(self.market, SYMBOL, minute_confirmed_continuation=True)
+            self.assertEqual(reason, "")
+            assert candidate is not None
+            self.assertEqual(candidate["setup"]["snapshot_5m_close"], NOW - 60)
+            self.assertEqual(candidate["setup"]["confirmed_at"], NOW + 60)
+            self.assertEqual(candidate["setup"]["strategy"], "continuation_v4")
+            self.market.frames[SYMBOL, "1m"] = frame.iloc[:-1]
+            candidate, reason = await prepare_chart_candidate(self.market, SYMBOL, minute_confirmed_continuation=True)
+            self.assertIsNone(candidate)
+            self.assertIn("последовательных", reason)
+
+    async def test_chart_candidate_rejects_stale_benchmark(self):
+        key = ("BTC/USDT", "15m")
+        self.market.frames[key] = self.market.frames[key].iloc[:-1]
+        draft, reason = await prepare_chart_candidate(self.market, SYMBOL)
+        self.assertIsNone(draft)
+        self.assertIn("BTC/USDT", reason)
+        self.assertEqual(self.market.quote_calls, 0)
+
+    async def test_chart_candidate_rejects_fresh_bearish_candle(self):
+        frame = self.market.frames[SYMBOL, "5m"]
+        frame.loc[frame.index[-1], "open"] = frame["close"].iloc[-1] + 0.05
+        draft, reason = await prepare_chart_candidate(self.market, SYMBOL)
         self.assertIsNone(draft)
         self.assertIn("рост", reason)
         self.assertEqual(self.market.quote_calls, 0)
@@ -289,6 +351,69 @@ class LiveMarketTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(levels["valid_until"], NOW + 240)
         self.assertEqual(self.market.quote_calls, 1)
         json.dumps(levels, allow_nan=False)
+
+    async def test_optional_headroom_stays_between_snapshot_and_economic_cap(self):
+        setup = self.technical_fixture()
+        levels, reason = await refresh_technical_setup(self.market, setup, FEE, allow_entry_headroom=True)
+        self.assertEqual(reason, "")
+        assert levels is not None
+        self.assertEqual(levels["price"], 100)
+        self.assertTrue(levels["entry_headroom"])
+        self.assertGreater(levels["entry_max"], levels["price"])
+        maximum = (102 + 99) * (1 - 0.002) / (2 * (1 + 0.002))
+        self.assertLess(levels["entry_max"], maximum)
+        self.assertEqual(levels["valid_until"], NOW + 240)
+
+    async def test_continuation_requires_relative_strength_and_structural_targets(self):
+        blank, _ = await prepare_chart_candidate(self.market, SYMBOL, experimental_continuation=True)
+        self.assertIsNone(blank)
+
+        btc = self.market.frames[("BTC/USDT", "15m")]
+        btc["close"] = 100 + (btc["close"] - 100) / 10
+        result, reason = await prepare_chart_candidate(self.market, SYMBOL, experimental_continuation=True)
+        self.assertEqual(reason, "")
+        assert result is not None
+        setup = result["setup"]
+        self.assertEqual(setup["strategy"], "continuation_v2")
+        self.assertEqual(setup["pattern"], "breakout")
+        self.assertGreater(setup["relative_return_pct"], 0)
+        self.assertLess(setup["stop"], setup["reference"])
+        self.assertLess(setup["reference"], setup["tp1"])
+
+    async def test_confirmed_continuation_uses_the_next_closed_candle_and_rejects_lost_support(self):
+        btc = self.market.frames[("BTC/USDT", "15m")]
+        btc["close"] = 100 + (btc["close"] - 100) / 10
+        original, _ = await prepare_chart_candidate(self.market, SYMBOL, experimental_continuation=True)
+        assert original is not None
+        seed = original["setup"]
+        support = seed["pattern_level"]
+        self.assertGreater(seed["tp1"], support)
+        five = self.market.frames[(SYMBOL, "5m")]
+        next_open = five["ts"].iloc[-1] + pd.Timedelta(minutes=5)
+        next_close = (support + seed["tp1"]) / 2
+        holding = {
+            "ts": next_open, "open": next_close, "close": next_close,
+            "high": next_close, "low": support, "volume": 100,
+        }
+        expanded = pd.concat([five, pd.DataFrame([holding])], ignore_index=True)
+        self.market.frames[(SYMBOL, "5m")] = expanded
+        self.market.frames[("BTC/USDT", "5m")] = expanded
+        self.clock.return_value = NOW + 300
+
+        draft, reason = await prepare_chart_candidate(self.market, SYMBOL, confirmed_continuation=True)
+        self.assertEqual(reason, "")
+        assert draft is not None
+        setup = draft["setup"]
+        self.assertEqual(setup["strategy"], "continuation_v3")
+        self.assertEqual(setup["confirmation_level"], support)
+        self.assertEqual(setup["stop"], seed["stop"])
+        self.assertEqual(setup["tp1"], seed["tp1"])
+        self.assertEqual(setup["snapshot_5m_close"], (next_open + pd.Timedelta(minutes=5)).timestamp())
+
+        expanded.loc[expanded.index[-1], "low"] = support - 0.01
+        rejected, reason = await prepare_chart_candidate(self.market, SYMBOL, confirmed_continuation=True)
+        self.assertIsNone(rejected)
+        self.assertIn("уровня", reason)
 
     async def test_technical_setup_rejects_base_edge_that_vanishes_under_stress(self):
         setup = {**self.technical_fixture(), "tp1": 101.2, "tp2": 101.8}

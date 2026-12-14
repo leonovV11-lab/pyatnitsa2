@@ -1,6 +1,7 @@
 """Measure subsequent public prices for candidates without creating any trade records."""
 
 import asyncio
+import json
 import math
 import time
 from contextlib import closing
@@ -164,6 +165,14 @@ class QuoteEvidenceJournal:
                 CREATE INDEX IF NOT EXISTS market_quote_checks_due ON market_quote_checks(status, due_at);
             """)
             self._migrate_samples(db)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS market_entry_observations (
+                    venue TEXT NOT NULL, symbol TEXT NOT NULL, source TEXT NOT NULL,
+                    event_id TEXT NOT NULL, revision TEXT NOT NULL, minute REAL NOT NULL,
+                    observed_at REAL NOT NULL, decision TEXT NOT NULL, payload TEXT NOT NULL,
+                    PRIMARY KEY(venue,symbol,source,event_id,revision,minute)
+                )
+            """)
 
     @staticmethod
     def _migrate_samples(db):
@@ -186,6 +195,24 @@ class QuoteEvidenceJournal:
         db.execute("ALTER TABLE market_quote_samples_revised RENAME TO market_quote_samples")
         db.execute("ALTER TABLE market_quote_checks_revised RENAME TO market_quote_checks")
         db.execute("CREATE INDEX market_quote_checks_due ON market_quote_checks(status, due_at)")
+
+    def record_entry_observations(self, venue: str, rows: list[dict], *, as_of: float) -> None:
+        """Freeze the first measured result for each opportunity and minute."""
+        if not rows:
+            return
+        with closing(self.connect()) as db, db:
+            db.executemany("""
+                INSERT OR IGNORE INTO market_entry_observations
+                VALUES(?,?,?,?,?,?,?,?,?)
+            """, ((venue, row["symbol"], row["source"], row["event_id"], row["revision"], as_of // 60 * 60,
+                  as_of, row["decision"], json.dumps(row, ensure_ascii=False, allow_nan=False)) for row in rows))
+
+    def entry_observation_counts(self) -> list[dict]:
+        with closing(self.connect()) as db:
+            return [dict(row) for row in db.execute("""
+                SELECT venue,source,decision,COUNT(*) AS n FROM market_entry_observations
+                GROUP BY venue,source,decision ORDER BY venue,source,decision
+            """)]
 
     def has_capture(self, event_id, venue, symbol, *, revision=None) -> bool:
         with closing(self.connect()) as db:

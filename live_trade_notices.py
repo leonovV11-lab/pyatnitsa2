@@ -28,6 +28,10 @@ class TradeNotices:
                 );
                 CREATE INDEX IF NOT EXISTS trade_notices_due ON trade_notices(route,state,ready_at);
             """)
+            db.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(trade_notices)")}
+            if "sent_at" not in columns:
+                db.execute("ALTER TABLE trade_notices ADD COLUMN sent_at REAL")
 
     def enqueue(
         self, route: str, identity: str, payload: dict, *, as_of: float, db: Connection | None = None,
@@ -78,9 +82,10 @@ class TradeNotices:
             raise ValueError("Unknown notice delivery state")
         with closing(self.connect()) as db, db:
             db.execute("""
-                UPDATE trade_notices SET state=?,ready_at=? WHERE route=? AND identity=?
+                UPDATE trade_notices SET state=?,ready_at=?,sent_at=? WHERE route=? AND identity=?
                 AND state IN ('prepared','sending') AND attempts=?
-            """, (result, as_of + max(1, delay), route, notice.identity, notice.attempts))
+            """, (result, as_of + max(1, delay), as_of if result == "sent" else None,
+                  route, notice.identity, notice.attempts))
 
     def health(self, route: str) -> dict[str, int]:
         with closing(self.connect()) as db:

@@ -34,13 +34,17 @@ _SESSION_KEYS = {
     "duration": (("30м", "1ч", "2ч"), (CUSTOM_TIME_BUTTON, "/stop")),
     "holdings": ((HOLDINGS_NONE_BUTTON, HOLDINGS_SKIP_BUTTON), ("/stop",)),
     "confirm": ((START_BUTTON, EDIT_BUTTON), ("/stop",)),
-    "active": (("/status", "/pnl", "/day"), ("/stop",)),
-    "ended": (("/start", "/pnl", "/day"),),
+    "active": (("/status", "/pnl", "/day"), ("/12h", "/stop")),
+    "ended": (("/start", "/pnl", "/day"), ("/12h",)),
 }
 
 
 class FillReader(Protocol):
     async def report(self, *, start: float, end: float) -> SessionPnl: ...
+
+
+class WindowReport(Protocol):
+    def __call__(self, session: Session, *, as_of: float) -> str: ...
 
 
 class WalletReader(Protocol):
@@ -59,6 +63,7 @@ class SessionAssistant:
         self, journal: SessionJournal, route: str, fills: Mapping[str, FillReader] | FillReader | None,
         count_sent: Callable[[str, int], int], *, position_report: Callable[[Session], str] | None = None,
         read_venues: Collection[str] = (),
+        window_report: WindowReport | None = None,
         load_venue: LoadVenue | None = None,
         wallet_readers: Mapping[str, WalletReader] | None = None,
     ):
@@ -69,6 +74,7 @@ class SessionAssistant:
         )
         self.count_sent = count_sent
         self.position_report = position_report
+        self.window_report = window_report
         self.wallet_readers = wallet_readers or {}
         self.read_venues = set(read_venues) | self.fills.keys() | self.wallet_readers.keys()
         self.load_venue = load_venue
@@ -151,14 +157,20 @@ class SessionAssistant:
                 return AssistantReply("Укажи биржу. Например, /balance OKX.", self._keyboard(draft))
             _, body = await self._wallet(venue)
             return AssistantReply(body, self._keyboard(draft))
-        if command == "/pnl":
-            current = draft
+        if command in {"/pnl", "/12h"}:
             argument = argument.strip()
             if argument and not (argument.isascii() and argument.isdecimal() and len(argument) <= 18):
-                return AssistantReply("Укажи номер сессии, например /pnl 12.", self._keyboard(current))
+                return AssistantReply(f"Укажи номер сессии, например {command} 12.", self._keyboard(draft))
             session = self.journal.reportable(self.route, as_of=as_of, session_id=int(argument) if argument else None)
-            text = await self.report(session, as_of=as_of)
-            return AssistantReply(text, self._keyboard(current))
+            if command == "/pnl":
+                body = await self.report(session, as_of=as_of)
+            elif session is None:
+                body = "Запусти сессию через /start. Отчёт появится после её начала."
+            elif self.window_report is None:
+                body = "Отчёт за 12 часов сейчас недоступен."
+            else:
+                body = self.window_report(session, as_of=as_of)
+            return AssistantReply(body, self._keyboard(draft))
 
         if self.load_venue is not None and not command.startswith("/"):
             selection, separator, settings = text.strip().partition(",")
@@ -211,12 +223,18 @@ class SessionAssistant:
             body = f"{wallet_text}\n{body}"
         elif manual_import and wallet is None:
             body += "\nТекущие остатки доступны по /balance."
+        if (
+            command in {"/start", "/status"} and reply.session is not None
+            and reply.session.phase not in {"active", "ended"}
+        ):
+            body += "\nПоиск сигналов начнётся после подтверждения кнопкой «Начать»."
         if reply.event == "started":
             body = f"🟢 {body}\nКак появится подходящая ситуация, пришлю карточку с графиком."
         elif reply.event == "stopped" and reply.session is not None and reply.session.started_at is not None:
             body = await self.report(reply.session, as_of=as_of)
         elif command == "/help":
             body += "\n/pnl — отчёт по сделкам. /pnl 12 — отчёт по сессии №12."
+            body += "\n/12h — первые 12 часов сессии. /12h 12 — за сессию №12."
             body += "\n/balance — остатки на торговом счёте. /balance OKX — выбор биржи."
         if self.load_venue is not None and reply.session is not None and reply.session.phase == "venue":
             body += "\nМожешь ввести название другой биржи. Сначала проверю её публичные данные."

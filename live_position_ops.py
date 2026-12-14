@@ -15,10 +15,11 @@ from live_account_risk import (
     AccountRiskBook,
     AccountScope,
     RiskUsage,
+    common_shock,
     envelope,
     moscow_day_start,
 )
-from live_checked_plan import CheckedPlan, checked_plan
+from live_checked_plan import CheckedPlan, checked_plan, require_entry_confirmation
 from live_execution_ledger import (
     MAX_OPEN_POSITIONS,
     ExecutionLedger,
@@ -29,7 +30,12 @@ from live_execution_ledger import (
     execution_sync_is_fresh,
 )
 from live_fx import FxConverter
-from live_position_report import daily_target_report, position_statistics
+from live_position_report import (
+    daily_target_report,
+    position_statistics,
+    record_session_window_mark,
+    session_window_report,
+)
 from live_session import Session, SessionJournal
 from live_session_pnl import FillHistoryUnavailable
 from live_trade_notices import TradeNotices
@@ -97,7 +103,14 @@ class PositionOperations:
         self.marks: dict[str, tuple[float, Decimal]] = {}
         self.source_health: dict[str, str] = {}
         self.catalog_health: dict[str, str] = {}
+        self.scan_summary: tuple[int, str] | None = None
         with closing(self.ledger.connect()) as db, db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS session_window_marks (
+                    route TEXT NOT NULL, signal TEXT NOT NULL, observed_at REAL NOT NULL,
+                    quantity TEXT NOT NULL, proceeds TEXT NOT NULL, PRIMARY KEY(route,signal)
+                )
+            """)
             db.execute("""
                 CREATE TABLE IF NOT EXISTS signal_size_reservations (
                     route TEXT NOT NULL, signal TEXT NOT NULL, session INTEGER NOT NULL,
@@ -165,6 +178,13 @@ class PositionOperations:
     def status(self) -> str:
         rows = [f"{source}: {state}" for source, state in sorted(self.source_health.items()) if state != "ok"]
         lines = [f"Открытых привязанных позиций {len(self.ledger.open_positions(self.route))}/{MAX_OPEN_POSITIONS}."]
+        session = self.sessions.active(self.route, as_of=time.time())
+        if session is not None:
+            summary = self.scan_summary
+            if summary is not None and summary[0] == session.id:
+                lines.append(f"Последняя проверка · {summary[1]}")
+            else:
+                lines.append("Результат проверки рынка для этой сессии ещё недоступен.")
         if self.catalog_health:
             lines.append("Каталоги · " + ", ".join(
                 f"{venue.upper()} {state}" for venue, state in sorted(self.catalog_health.items())
@@ -302,8 +322,11 @@ class PositionOperations:
         if reader is None:
             depth = await market.depth(symbol)
             ask = depth.asks[0][0]
-            if not self.is_current(card, time.time()) or not _decimal(plan["entry_min"]) <= ask <= _decimal(plan["entry_max"]):
+            rechecked_at = time.time()
+            if (not self.is_current(card, rechecked_at) or not 0 <= rechecked_at - depth.observed_at <= DEFAULT_QUOTE_MAX_AGE
+                    or not _decimal(plan["entry_min"]) <= ask <= _decimal(plan["entry_max"])):
                 return PositionReply("Текущая цена вышла за условия входа.")
+            require_entry_confirmation(plan, depth.bids[0][0])
             access = ("Для расчёта объёма нужен Read." if venue in SUPPORTED_EXCHANGES
                       else "Подключены публичные данные. Размер позиции по счёту недоступен.")
             return PositionReply(f"{symbol} · {venue.upper()} · текущая цена покупки {_fixed(ask)} {quote}. "
@@ -314,6 +337,10 @@ class PositionOperations:
         day = moscow_day_start(time.time())
         currencies = {position.symbol.split("/")[1] for position in self.ledger.positions(self.route, venue=venue)
                       if position.account == account and (position.closed_at is None or position.closed_at >= day)}
+        currencies.update(
+            link.symbol.split("/")[1] for link in self.ledger.linked_orders(self.route, pending_only=True)
+            if (link.venue, link.account, link.side) == (venue, account, "buy")
+        )
         ordered_currencies = sorted(currencies | {rules.quote})
         try:
             plan["fee_rate"] = max(_decimal(plan["fee_rate"]), await reader.fee_rate(symbol))
@@ -326,14 +353,26 @@ class PositionOperations:
             asyncio.gather(*(self.fx[venue].quote_per_usdt(currency) for currency in ordered_currencies)),
         )
         conversion = dict(zip(ordered_currencies, rates, strict=True))
-        model, version = self._reserve(card, active, scope, rules, depth, plan, balance, conversion, wallet_started)
+        model, version, usage = self._reserve(card, active, scope, rules, depth, plan, balance, conversion,
+                                               wallet_started)
+        total, shock_loss, largest = common_shock(usage, base, model.notional_with_cost / conversion[quote])
+        breakdown = ", ".join(f"{asset} {_short(value)}" for asset, value in largest)
+        portfolio = (f"\nС новым входом суммарная стоимость покупок на этой бирже {_short(total)} USDT. "
+                     f"При общем падении на 5% сценарная потеря около {_short(shock_loss)} USDT. "
+                     f"Крупнейшие доли в USDT · {breakdown}.")
+        declared = sorted(asset for asset in initial if asset != "USDT")
+        if declared:
+            assets = ", ".join(declared[:5])
+            suffix = f" и ещё {len(declared) - 5}" if len(declared) > 5 else ""
+            portfolio += (f"\nВ начале сессии указаны {assets}{suffix}. "
+                          "Их текущую стоимость и пересечение с привязанными позициями нужно сверить отдельно.")
         text = (f"{symbol} · {venue.upper()}\nОбъём сценария {_fixed(model.quantity)} {rules.base}. "
                 f"Предел цены {_fixed(model.price)} {rules.quote}. Стакан даёт среднюю {_short(model.average_price)}. "
                 f"Потери по сценарию {_short(model.stressed_loss)} {rules.quote} · {fee_label}.\n"
                 f"Стоп {_fixed(model.stop)} · цели {_fixed(model.tp1)} и {_fixed(model.tp2)} {rules.quote}. "
                 f"К первой цели {_fixed(model.tp1_quantity)} {rules.base}, ко второй {_fixed(model.tp2_quantity)}. "
                 f"Доходность к риску после издержек {_short(model.stressed_ratio)}.")
-        return PositionReply(text + ownership, plan_ref=(card["id"], version))
+        return PositionReply(text + ownership + portfolio, plan_ref=(card["id"], version))
 
     def confirm_shown(self, reply: PositionReply, *, as_of: float) -> None:
         if reply.plan_ref:
@@ -342,7 +381,7 @@ class PositionOperations:
     def _reserve(
         self, card: dict, session: Session, scope: AccountScope, rules: InstrumentRules, depth: OrderBook,
         plan: dict, balance: Decimal, conversion: dict[str, Decimal], wallet_started: float,
-    ) -> tuple[CheckedPlan, str]:
+    ) -> tuple[CheckedPlan, str, RiskUsage]:
         budget = session.budget
         if budget is None:
             raise PositionError("Укажи бюджет сессии.")
@@ -363,7 +402,9 @@ class PositionOperations:
             held_signals = {position.signal for position in positions if position.closed_at is None}
             held_signals.update(link.signal for link in pending)
             holds = db.execute("""
-                SELECT * FROM signal_size_reservations h WHERE h.route=? AND h.signal!=?
+                SELECT h.*, s.symbol FROM signal_size_reservations h
+                LEFT JOIN live_setups s ON s.id=h.signal
+                WHERE h.route=? AND h.signal!=?
                 AND NOT EXISTS (SELECT 1 FROM signal_positions p WHERE p.route=h.route AND p.signal=h.signal)
             """, (self.route, signal)).fetchall()
             held_signals.update(hold["signal"] for hold in holds)
@@ -371,14 +412,18 @@ class PositionOperations:
                 raise PositionError("Все 16 мест заняты позициями, ордерами или резервами.")
             if any(hold["venue"] is None for hold in holds):
                 raise PositionError("Жду истечения резерва из предыдущей версии бота.")
-            own_holds = [hold for hold in holds if hold["venue"] == scope.venue and hold["account"] == scope.account]
-            usage = self._risk_usage(db, session, scope, positions, pending, own_holds, conversion, now)
+            pending_buys = {link.signal for link in pending
+                            if (link.venue, link.account, link.side) == (scope.venue, scope.account, "buy")}
+            own_holds = [hold for hold in holds if (hold["venue"], hold["account"]) == (scope.venue, scope.account)
+                         and hold["signal"] not in pending_buys]
+            usage = self._risk_usage(db, scope, positions, pending, own_holds, conversion, now)
             reserved = sum((Decimal(hold["native_value"]) for hold in own_holds if hold["quote"] == rules.quote), _ZERO)
             rate = conversion[rules.quote]
             first_budget = self.sessions.first_budget(db, self.route, scope.venue, start=moscow_day_start(now), end=now)
             allowance = self.risk.daily_limit(db, scope, now, first_budget or budget)
             try:
-                spendable, max_risk = envelope(budget, balance, reserved, rate, allowance, usage)
+                spendable, max_risk = envelope(min(budget, first_budget or budget), balance, reserved,
+                                                rate, allowance, usage)
             except MarketError as error:
                 raise PositionError(str(error)) from None
             model = checked_plan(rules, depth, plan, spendable=spendable, risk=max_risk)
@@ -396,12 +441,16 @@ class PositionOperations:
             """, (self.route, signal, session.id, rules.quote, *map(str, exposure),
                   card["expires_at"], scope.venue, scope.account))
             db.execute("DELETE FROM signal_owner_skips WHERE route=? AND signal=?", (self.route, signal))
-            return model, self.risk.save_plan(db, self.route, signal, model, now)
+            return model, self.risk.save_plan(db, self.route, signal, model, now), usage
 
-    def _risk_usage(self, db, session, scope, positions, pending, holds, conversion, now) -> RiskUsage:
+    def _risk_usage(self, db, scope, positions, pending, holds, conversion, now) -> RiskUsage:
         realized = open_risk = _ZERO
-        committed = sum((Decimal(hold["value_usdt"]) for hold in holds if hold["session"] == session.id), _ZERO)
+        committed = sum((Decimal(hold["value_usdt"]) for hold in holds), _ZERO)
         pending_risk = sum((Decimal(hold["risk_usdt"]) for hold in holds), _ZERO)
+        by_base: dict[str, Decimal] = defaultdict(Decimal)
+        for hold in holds:
+            if hold["symbol"]:
+                by_base[hold["symbol"].split("/")[0]] += Decimal(hold["value_usdt"])
         day = moscow_day_start(now)
         has_exposure = any(position.venue == scope.venue and position.account == scope.account
                            and position.quantity for position in positions)
@@ -430,7 +479,7 @@ class PositionOperations:
                 if not position.account.startswith("uid:"):
                     raise PositionError("Сначала подтверди аккаунт, к которому привязаны прежние сделки.")
                 continue
-            quote = position.symbol.split("/")[1]
+            base, quote = position.symbol.split("/")
             actual = self.ledger.valuation(self.route, position, db=db)
             if quote not in conversion or actual.open_cost is None or actual.missing_fees:
                 raise PositionError("Себестоимость открытых или недавних исполнений пока не подтверждена.")
@@ -439,8 +488,9 @@ class PositionOperations:
                 levels = self._levels(position.signal, db=db)
                 if levels is None:
                     raise PositionError("Для открытой позиции не найдены подтверждённые уровни.")
-                if position.session == session.id:
-                    committed += actual.open_cost / conversion[quote]
+                exposure = actual.open_cost / conversion[quote]
+                committed += exposure
+                by_base[base] += exposure
                 open_risk += max(actual.open_cost - position.quantity * levels["stop"]
                                  * (_ONE - levels["fee_rate"]), _ZERO) / conversion[quote]
         for link in pending:
@@ -451,7 +501,7 @@ class PositionOperations:
                 raise PositionError("Сверка ордеров устарела или неполна. Объём временно недоступен.")
             if link.side != "buy" or not link.remaining:
                 continue
-            quote = link.symbol.split("/")[1]
+            base, quote = link.symbol.split("/")
             levels = self.risk.shown_levels(db, self.route, link.signal)
             if levels is None or quote not in conversion or link.remaining + link.recorded_quantity > levels["quantity"]:
                 raise PositionError("Остаток ордера покупки требует сверки.")
@@ -460,9 +510,10 @@ class PositionOperations:
             cost = levels["price"] * (_ONE + levels["fee_rate"])
             exit_value = levels["stop"] * (_ONE - levels["fee_rate"])
             pending_risk += link.remaining * (cost - exit_value) / conversion[quote]
-            if link.session == session.id:
-                committed += link.remaining * cost / conversion[quote]
-        return RiskUsage(committed, open_risk, pending_risk, realized)
+            exposure = link.remaining * cost / conversion[quote]
+            committed += exposure
+            by_base[base] += exposure
+        return RiskUsage(committed, open_risk, pending_risk, realized, tuple(sorted(by_base.items())))
 
     def _levels(self, signal: str, *, db: Connection) -> dict[str, Decimal] | None:
         if levels := self.risk.shown_levels(db, self.route, signal):
@@ -540,6 +591,12 @@ class PositionOperations:
     def report(self, session: Session) -> str:
         return self._statistics(venue=session.venue, session=session)
 
+    def window_report(self, session: Session, *, as_of: float) -> str:
+        return session_window_report(
+            self.ledger, self.route, session=session, as_of=as_of, marks=self.marks,
+            read_configured=session.venue in self.readers,
+        )
+
     def _statistics(self, *, venue: str | None, session: Session | None = None) -> str:
         return position_statistics(self.ledger, self.route, venue=venue, session=session,
                                    as_of=time.time(), marks=self.marks)
@@ -554,13 +611,17 @@ class PositionOperations:
         """, (self.route, signal, kind)).fetchone())
 
     def _queue_position(self, position: Position, kind: str, text: str, *, db: Connection,
-                        choices: tuple[tuple[str, str], ...] = ()) -> None:
+                        choices: tuple[tuple[str, str], ...] = (),
+                        exit_quote: tuple[Decimal, float] | None = None) -> None:
         card = self._card(position.signal, db=db)
         if card is None or self._position_notice_exists(position.signal, kind, db=db):
             return
-        self.notices.enqueue(self.route, f"position:{position.signal}:{kind}", {
-            "text": text, "reply_to": card["telegram_message_id"], "choices": choices,
-        }, as_of=time.time(), db=db)
+        payload = {"text": text, "reply_to": card["telegram_message_id"], "choices": choices}
+        if exit_quote is not None:
+            price, stamp = exit_quote
+            payload.update(exit_signal=position.signal, exit_level=kind, exit_reference_bid=str(price),
+                           exit_quote_at=stamp)
+        self.notices.enqueue(self.route, f"position:{position.signal}:{kind}", payload, as_of=time.time(), db=db)
 
     def _closed(self, db: Connection, position: Position) -> None:
         if position.closed_at is not None and not self.ledger.linked_orders(
@@ -853,8 +914,11 @@ class PositionOperations:
                 return
             cost = self.ledger.valuation(self.route, current).open_cost
             if cost is not None:
-                self.marks[position.signal] = (depth.observed_at, executed.average_price * position.quantity
-                                               * (_ONE - fee) - cost)
+                proceeds = executed.average_price * position.quantity * (_ONE - fee)
+                self.marks[position.signal] = (depth.observed_at, proceeds - cost)
+                with closing(self.ledger.connect()) as db, db:
+                    record_session_window_mark(db, self.route, position, observed_at=depth.observed_at,
+                                               proceeds=proceeds)
         except (TimeoutError, MarketError):
             return
 
@@ -910,7 +974,7 @@ class PositionOperations:
                             AND state IN ('pending','prepared')
                         """, ((self.route, f"position:{position.signal}:{target}") for target in superseded))
                     text = self._exit_notice_text(position, kind, price, levels, fills)
-                    self._queue_position(position, kind, text, db=db)
+                    self._queue_position(position, kind, text, db=db, exit_quote=(price, quote.observed_at))
         await asyncio.gather(*(self._mark_position(position, market, rate) for position, market, rate in marks))
 
     @staticmethod

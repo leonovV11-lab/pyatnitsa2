@@ -12,9 +12,12 @@ from live_position_ops import PositionOperations
 from live_position_report import (
     daily_target_report,
     position_statistics,
+    record_session_window_mark,
+    session_window_report,
     verified_daily_profit,
 )
 from live_session import Session, SessionJournal
+from live_telegram import MARKET_CHART_SOURCE
 from news_live import LiveJournal
 
 
@@ -43,14 +46,14 @@ class PositionReportTests(unittest.TestCase):
             db.execute("""INSERT INTO telegram_deliveries(signal_id,route,state,next_attempt_at,sent_at)
                 VALUES(?,?,?,?,?)""", (signal, route, state, issued, sent))
 
-    def trade(self, signal, steps, *, other_fee=False):
+    def trade(self, signal, steps, *, other_fee=False, session=1):
         for index, (stamp, side, size, price) in enumerate(steps, 1):
             currency = "BNB" if other_fee and index == 1 else "USDT"
             fee = Decimal("-0.1") if currency == "BNB" else Decimal(0)
             identity = str(self.next_id)
             self.next_id += 1
             fill = Fill(identity, identity, side, Decimal(size), Decimal(price), fee, currency, stamp)
-            self.ledger.bind("owner", signal, 1, "okx", "BTC/USDT", "acct", side, [fill])
+            self.ledger.bind("owner", signal, session, "okx", "BTC/USDT", "acct", side, [fill])
 
     def report(self, *, marks=None):
         return position_statistics(self.ledger, "owner", venue="okx", session=self.session,
@@ -135,7 +138,11 @@ class PositionReportTests(unittest.TestCase):
         self.card("timed", published=99.0, quoted=100.0)
         self.card("legacy")
         self.card("bad-clock", published=110.0, quoted=100.0)
+        self.card("chart", published=90.0, quoted=100.0)
+        with closing(self.journal.connect()) as db, db:
+            db.execute("UPDATE live_setups SET source=? WHERE id='chart'", (MARKET_CHART_SOURCE,))
         self.trade("timed", [(110, "buy", 1, 100)])
+        self.trade("chart", [(110, "buy", 1, 100)])
         result = self.report()
         self.assertIn("Медиана от публикации · до котировки 1.0 с (1) · до доставки 3.0 с (1) "
                       "· до покупки 11.0 с (1)", result)
@@ -167,6 +174,52 @@ class PositionReportTests(unittest.TestCase):
         self.assertIn("Отклонение цены входа от карточки +2.00%", result)
         self.assertNotIn("Отклонение стоимости с комиссиями", result)
         self.assertIn("Цена 1/3 · цена и комиссии 0/3", result)
+
+    def test_twelve_hour_report_uses_fixed_budget_and_boundary_marks_after_restart(self):
+        start = 1_800_000_000.0
+        cutoff = start + 12 * 60 * 60
+        sessions = SessionJournal(self.journal.connect)
+        session = Session(1, "ended", Decimal(500), start, cutoff + 600, "okx")
+        PositionOperations(self.ledger, sessions, "owner", {}, {}, self.journal.setup_current)
+        with closing(self.journal.connect()) as db, db:
+            db.execute("""
+                INSERT INTO live_sessions(id,route,phase,budget,venue,started_at,ends_at)
+                VALUES(1,'owner','ended','500','okx',?,?)
+            """, (start, session.ends_at))
+        self.trade("carry", [(start - 100, "buy", 1, 100), (start + 400, "sell", 1, 200)], session=2)
+        self.trade("linked", [(start + 10, "buy", 2, 100), (start + 100, "sell", 1, 130)])
+        position = self.ledger.get("owner", "linked")
+        assert position is not None
+        with closing(self.journal.connect()) as db, db:
+            record_session_window_mark(db, "owner", position, observed_at=cutoff - 3, proceeds=Decimal(108))
+            record_session_window_mark(db, "owner", position, observed_at=cutoff + 1, proceeds=Decimal(900))
+        self.trade("linked", [(cutoff + 20, "sell", 1, 555)])
+        with closing(self.journal.connect()) as db, db:
+            db.execute("UPDATE signal_order_links SET reconciled=1")
+            db.execute("INSERT INTO execution_sync VALUES('owner','okx','acct',?,?,0,0)", (cutoff + 22, cutoff + 22))
+        reopened = ExecutionLedger(self.journal.connect)
+        result = session_window_report(reopened, "owner", session=session, as_of=cutoff + 25,
+                                       marks={}, read_configured=True)
+        self.assertIn("12 ч 00 мин.", result)
+        self.assertIn("Бюджет на старте 500 USDT · цель +20% = 100 USDT", result)
+        self.assertIn("Переходящие позиции прежних сессий 1", result)
+        self.assertIn("Чистый PnL привязанных продаж +30 USDT · 1 из 1", result)
+        self.assertIn("+6.00% от бюджета на старте", result)
+        self.assertIn("Оценка открытого PnL +8 USDT · 1/1 поз.", result)
+        self.assertNotIn("+455", result)
+        self.assertNotIn("+800", result)
+
+    def test_twelve_hour_report_labels_short_session_and_incomplete_reconciliation(self):
+        sessions = SessionJournal(self.journal.connect)
+        PositionOperations(self.ledger, sessions, "owner", {}, {}, self.journal.setup_current)
+        self.trade("unsynced", [(110, "buy", 2, 100), (130, "sell", 1, 220)])
+        result = session_window_report(self.ledger, "owner", session=self.session, as_of=270,
+                                       marks={"unsynced": (245, Decimal(80))}, read_configured=True)
+        self.assertIn("Сессия завершена раньше 12 часов", result)
+        self.assertIn("Чистый PnL известных продаж +120 USDT", result)
+        self.assertIn("Свежих оценок открытых позиций на границе окна 0/1", result)
+        self.assertNotIn("достиг +20%", result)
+        self.assertNotIn("+24.00%", result)
 
     def prepare_day(self) -> float:
         day = moscow_day_start(1800000000)

@@ -31,6 +31,7 @@ from live_signal_chart import render_signal_chart
 from market import SUPPORTED_EXCHANGES
 
 MOSCOW_TIME = timezone(timedelta(hours=3))
+MARKET_CHART_SOURCE = "market_chart"
 MAX_CHAT_ID = 2 ** 52 - 1
 _REPLY_ID = r"[A-Za-z0-9_-]{1,59}"
 _REPLY_ACTIONS = {"e": "enter", "s": "skip", "c": "close"}
@@ -211,6 +212,17 @@ def _evidence_lines(evidence: object) -> list[str]:
         value = evidence.get(field)
         if not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value):
             lines.append(f"{label}: {value:+.2f}%")
+    estimate = evidence.get("execution_expectancy")
+    if isinstance(estimate, dict):
+        count = estimate.get("executions")
+        status = estimate.get("status")
+        average = estimate.get("mean_net_pct")
+        if (status in ("supported", "weak") and _is_positive_int(count)
+                and isinstance(average, (int, float)) and math.isfinite(average)):
+            label = "положительная оценка" if status == "supported" else "преимущество не подтверждено"
+            lines.append(f"История исполнения · {label} · среднее {average:+.2f}% · сделок {count}.")
+        else:
+            lines.append("Для оценки преимущества пока мало сопоставимых исполнений.")
     agents = evidence.get("completed_agents")
     if _is_positive_int(agents):
         lines.append(f"Проверку завершили {agents} агентов.")
@@ -228,7 +240,8 @@ def _render(signal: dict, reason: str | None = None) -> tuple[str, float]:
     if quote_asset != plan.get("quote_asset", "USDT") or asset == quote_asset:
         raise ValueError("Invalid quote asset")
     headline = _headline(signal.get("headline"))
-    source_url = _url(signal.get("url"))
+    chart_only = technical and signal.get("source") == MARKET_CHART_SOURCE
+    source_url = None if chart_only else _url(signal.get("url"))
     expiry = _positive(signal.get("expires_at"))
     local_expiry = datetime.fromtimestamp(expiry, tz=MOSCOW_TIME).strftime("%d.%m.%Y %H:%M:%S")
     entry, stop, tp1, tp2 = (_positive(plan.get(key)) for key in ("price", "stop", "tp1", "tp2"))
@@ -236,7 +249,8 @@ def _render(signal: dict, reason: str | None = None) -> tuple[str, float]:
         raise ValueError("Invalid price order")
     market_label = f"{symbol} · {venue.upper()}"
     if technical:
-        market_label = f"Технический сигнал · {market_label}"
+        label = "По графику" if chart_only else "Технический сигнал"
+        market_label = f"{label} · {market_label}"
     if reason is None:
         title = market_label if technical else f"Покупка на споте · {market_label}"
         lines = [f"Пятница 2 · {title}"]
@@ -251,7 +265,8 @@ def _render(signal: dict, reason: str | None = None) -> tuple[str, float]:
     if technical or "entry_min" in plan or "entry_max" in plan:
         entry_min = _positive(plan.get("entry_min"))
         entry_max = _positive(plan.get("entry_max"))
-        if not entry_min <= entry <= entry_max <= tp1 or (technical and entry_max != entry):
+        fixed_technical = technical and plan.get("entry_headroom") is not True
+        if not entry_min <= entry <= entry_max <= tp1 or (fixed_technical and entry_max != entry):
             raise ValueError("Invalid entry range")
         lines.append(f"Диапазон входа: {_decimal_text(entry_min)}–{_decimal_text(entry_max)} {quote_asset}")
     lines += [
@@ -307,7 +322,10 @@ def _render(signal: dict, reason: str | None = None) -> tuple[str, float]:
         lines += ["", f"Срок действия сигнала: до {local_expiry} МСК."]
     if not technical and signal.get("reply_required") is True:
         lines += ["", "«Вошёл» подтверждает уже совершённый вручную вход. Кнопки не продлевают срок сигнала."]
-    lines += ["", headline, source_url, "", f"Пятница 2 · ID {signal_id}"]
+    lines += ["", headline]
+    if source_url is not None:
+        lines.append(source_url)
+    lines += ["", f"Пятница 2 · ID {signal_id}"]
     text = "\n".join(lines)
     if len(text.encode("utf-16-le")) // 2 > 4_096:
         raise ValueError("Signal too long")

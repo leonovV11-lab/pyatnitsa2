@@ -5,7 +5,13 @@ from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from live_account_risk import AccountRiskBook, AccountScope, RiskUsage, envelope
+from live_account_risk import (
+    AccountRiskBook,
+    AccountScope,
+    RiskUsage,
+    common_shock,
+    envelope,
+)
 from market import MarketError
 
 
@@ -21,6 +27,12 @@ class AccountRiskTests(unittest.TestCase):
                 Decimal(100), Decimal(60), Decimal(2), Decimal(1), Decimal(2),
                 RiskUsage(Decimal(20), Decimal(1), Decimal(2), Decimal(5)),
             )
+
+    def test_common_decline_shows_linked_cost_and_same_asset_concentration(self):
+        used = RiskUsage(committed_usdt=Decimal(80),
+                         committed_by_base=(("BTC", Decimal(45)), ("ETH", Decimal(20)), ("SOL", Decimal(15))))
+        self.assertEqual(common_shock(used, "SOL", Decimal(20)),
+                         (Decimal(100), Decimal(5), [("BTC", Decimal(45)), ("SOL", Decimal(35)), ("ETH", Decimal(20))]))
 
     def test_daily_limit_is_fixed_per_verified_account_and_moscow_day(self):
         with TemporaryDirectory() as folder:

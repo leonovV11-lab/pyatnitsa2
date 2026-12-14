@@ -185,6 +185,12 @@ class LiveTelegramTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Технический сигнал", kwargs["text"])
         self.assertIn("ИСТЁК", kwargs["text"])
 
+    async def test_opt_in_technical_range_displays_headroom(self):
+        card = technical_setup()
+        card["plan"].update(entry_headroom=True, entry_max=12551)
+        self.assertEqual((await send_signal(self.bot, CHAT_ID, card)).status, "sent")
+        self.assertIn("12500–12551 USDT", self.bot.send_message.await_args.kwargs["text"])
+
     async def test_technical_setup_rejects_above_snapshot_entry_or_invalid_fee(self):
         bad_entry = technical_setup()
         bad_entry["plan"]["entry_max"] += 1

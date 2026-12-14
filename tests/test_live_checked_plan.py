@@ -57,6 +57,14 @@ class LiveCheckedPlanTests(unittest.TestCase):
         self.assertGreaterEqual(result.tp1 * result.tp1_quantity, Decimal(30))
         self.assertGreaterEqual(result.tp2 * result.tp2_quantity, Decimal(30))
 
+    def test_confirmation_must_hold_at_current_bid_before_sizing(self):
+        with self.assertRaisesRegex(MarketError, "Уровень подтверждения"):
+            checked_plan(limits(), book(), card(confirmation_level="99.90"),
+                         spendable=Decimal(200), risk=Decimal(20))
+        result = checked_plan(limits(), book(), card(confirmation_level="99.80"),
+                              spendable=Decimal(200), risk=Decimal(20))
+        self.assertGreater(result.quantity, 0)
+
     def test_wide_current_spread_blocks_a_previously_valid_card(self):
         with self.assertRaisesRegex(MarketError, "spread"):
             checked_plan(limits(), book(bids=(("99.50", "2"),)), card(),

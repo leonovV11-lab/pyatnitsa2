@@ -288,6 +288,7 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Какая крипта", holdings.text)
             self.assertEqual(holdings.keyboard.keyboard[0][0].text, "Нет активов")
             self.assertIn("Пятница на связи", opening.text)
+            self.assertIn("Поиск сигналов начнётся после подтверждения кнопкой «Начать».", opening.text)
             self.assertEqual(opening.keyboard.keyboard[0][0].text, "OKX")
             self.assertIn("Сколько свободных USDT", chosen.text)
             self.assertIn("Сколько USDT выделяешь", allocation.text)
@@ -347,6 +348,28 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("+0", result.text)
             restarted = SessionAssistant(SessionJournal(journal.connect), ROUTE, None, journal.telegram.count_session_sent)
             self.assertIsNone(await restarted.finished(as_of=STAMP + 61))
+
+    async def test_twelve_hour_command_selects_earlier_session_explicitly(self):
+        with TemporaryDirectory() as root:
+            journal = LiveJournal(Path(root) / "live.sqlite3")
+            sessions = SessionJournal(journal.connect)
+            window_report = Mock(return_value="Итог окна")
+            assistant = SessionAssistant(
+                sessions, ROUTE, None, journal.telegram.count_session_sent, window_report=window_report,
+            )
+            for index, text in enumerate(("/start", "OKX, 75 USDT, 1", "Нет", "Начать"), 1):
+                await assistant.handle(index, text, as_of=STAMP)
+            older = sessions.reportable(ROUTE, as_of=STAMP)
+            assert older is not None
+            for index, text in enumerate(("/start", "Binance, 120 USDT, 1", "Нет", "Начать"), 5):
+                await assistant.handle(index, text, as_of=STAMP + 60)
+            result = await assistant.handle(21, f"/12h {older.id}", as_of=STAMP + 62)
+            assert result is not None
+            self.assertEqual(result.text, "Итог окна")
+            selected = sessions.reportable(ROUTE, as_of=STAMP + 62, session_id=older.id)
+            window_report.assert_called_once_with(selected, as_of=STAMP + 62)
+            self.assertIn(("/12h", "/stop"), tuple(tuple(button.text for button in row)
+                                                     for row in result.keyboard.keyboard))
 
     async def test_old_session_report_uses_its_venue_and_can_include_position_summary(self):
         with TemporaryDirectory() as root:

@@ -29,6 +29,17 @@ class QuoteEvidenceTests(unittest.TestCase):
         connect = HeadlineJournal(Path(directory) / "evidence.sqlite3").connect
         self.journal = QuoteEvidenceJournal(connect)
 
+    def test_entry_observations_keep_rejections_and_revisions(self):
+        row = {"symbol": "BTC/USDT", "source": "fed", "event_id": "release",
+               "revision": "r1", "decision": "price_outside_zone"}
+        self.journal.record_entry_observations("okx", [row], as_of=BASE)
+        self.journal.record_entry_observations("okx", [{**row, "decision": "eligible"}], as_of=BASE)
+        self.journal.record_entry_observations("okx", [{**row, "revision": "r2", "decision": "eligible"}], as_of=BASE)
+        self.assertEqual(self.journal.entry_observation_counts(), [
+            {"venue": "okx", "source": "fed", "decision": "eligible", "n": 1},
+            {"venue": "okx", "source": "fed", "decision": "price_outside_zone", "n": 1},
+        ])
+
     def test_records_real_quotes_once_and_does_not_replace_them_with_better_prices(self):
         self.assertTrue(self.journal.record(EVENT, "macro", quote(BASE), as_of=BASE))
         self.assertFalse(self.journal.record(EVENT, "macro", quote(BASE + 1, ask=101), as_of=BASE + 1))

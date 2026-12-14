@@ -11,6 +11,8 @@ MAX_POSITION_FRACTION = 0.20
 MIN_NET_PAYOFF = 1.0
 MAX_SPREAD = 0.003
 EXTRA_COST_PER_SIDE = 0.001
+EMPTY_ENTRY_RANGE = "После расходов нет допустимой цены входа"
+PRICE_OUTSIDE_RANGE = "Цена вне диапазона входа"
 
 
 def is_bullish(closes):
@@ -74,6 +76,17 @@ def candidate_setups(symbol, five, fifteen, btc_bullish):
     ]
 
 
+def entry_bounds(candidate, fee_rate):
+    """Intersect the technical range with the price allowed by net payoff."""
+    stop, tp1, tp2 = (candidate[key] for key in ("stop", "tp1", "tp2"))
+    target = (tp1 + tp2) / 2
+    upper = (target * (1 - fee_rate) + MIN_NET_PAYOFF * stop * (1 - fee_rate)) / (
+        (1 + MIN_NET_PAYOFF) * (1 + fee_rate)
+    )
+    lower = candidate["reference"] - min(candidate["atr"] * 0.5, (candidate["reference"] - stop) / 2)
+    return lower, min(upper, tp1, candidate["reference"] + candidate["atr"] * 0.5)
+
+
 def build_levels(candidate, quote, fee_rate):
     """Check the current price and calculate payoff per unit of the instrument."""
     if quote is None or not quote.is_fresh():
@@ -88,13 +101,11 @@ def build_levels(candidate, quote, fee_rate):
 
     # The reward case assumes both profit targets are reached. It is not expectancy.
     target = (tp1 + tp2) / 2
-    upper = (target * (1 - fee_rate) + MIN_NET_PAYOFF * stop * (1 - fee_rate)) / (
-        (1 + MIN_NET_PAYOFF) * (1 + fee_rate)
-    )
-    lower = candidate["reference"] - min(candidate["atr"] * 0.5, (candidate["reference"] - stop) / 2)
-    upper = min(upper, tp1, candidate["reference"] + candidate["atr"] * 0.5)
+    lower, upper = entry_bounds(candidate, fee_rate)
+    if lower > upper or lower >= tp1:
+        return None, EMPTY_ENTRY_RANGE
     if not lower <= ask <= upper or ask >= tp1:
-        return None, "Цена вне диапазона входа"
+        return None, PRICE_OUTSIDE_RANGE
     per_unit_loss = ask * (1 + fee_rate) - stop * (1 - fee_rate)
     per_unit_reward = target * (1 - fee_rate) - ask * (1 + fee_rate)
     return {

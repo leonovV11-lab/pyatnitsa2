@@ -303,10 +303,32 @@ class ExitNoticeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(stop.identity.endswith(":stop"))
         self.assertIn("Стоп 98 USDT", stop.payload["text"])
         self.assertIn("Лучшая цена в стакане для продажи 97 USDT", stop.payload["text"])
+        self.assertEqual(stop.payload["exit_signal"], self.signal)
+        self.assertEqual(stop.payload["exit_level"], "stop")
+        self.assertEqual(Decimal(stop.payload["exit_reference_bid"]), Decimal(97))
+        self.assertGreaterEqual(stop.payload["exit_quote_at"], self.now)
         self.assertEqual(self.ledger.orders("owner", self.signal), [("11", "buy")])
 
 
 class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
+    def test_scan_status_only_shows_current_session_result(self):
+        now = time.time()
+        with TemporaryDirectory() as folder:
+            live = LiveJournal(Path(folder) / "live.sqlite3")
+            sessions = SessionJournal(live.connect)
+            ledger = ExecutionLedger(live.connect)
+            operations = PositionOperations(ledger, sessions, "owner", {}, {}, live.setup_current)
+            active = start_session(sessions, "OKX", 1, now)
+            summary = "Графики: проверено 64, прошло фильтры 0. Новостных событий: 0."
+            self.assertIn("Результат проверки рынка для этой сессии ещё недоступен.", operations.status())
+            operations.scan_summary = (active.id, summary)
+            self.assertIn(summary, operations.status())
+
+            sessions.handle("owner", 5, "/stop", as_of=now)
+            self.assertNotIn(summary, operations.status())
+            start_session(sessions, "OKX", 6, now)
+            self.assertNotIn(summary, operations.status())
+
     async def test_one_order_confirmation_links_purchase_and_exit_after_switching_venues(self):
         now = time.time()
         with TemporaryDirectory() as folder:
@@ -456,11 +478,64 @@ class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
             first = {"id": "first", "expires_at": now + 30, "plan": plan}
             second = {**first, "id": "second"}
             arguments = (active, scope, rules, book, plan, Decimal(65), {"USDT": Decimal(1)}, now)
-            model, version = ops._reserve(first, *arguments)
+            model, version, usage = ops._reserve(first, *arguments)
             self.assertEqual(model.quantity, Decimal("0.6"))
-            self.assertEqual(ops._reserve(first, *arguments), (model, version))
+            self.assertEqual(ops._reserve(first, *arguments), (model, version, usage))
             with self.assertRaises(MarketError):
                 ops._reserve(second, *arguments)
+
+    def test_replacement_session_reuses_daily_capital_and_counts_older_reservations(self):
+        now = 1_800_000_015.0
+        with TemporaryDirectory() as folder, patch("live_position_ops.time.time", return_value=now):
+            journal = LiveJournal(Path(folder) / "live.sqlite3")
+            sessions = SessionJournal(journal.connect)
+            active = start_session(sessions, "OKX", 1, now)
+            scope = AccountScope("owner", "okx", "uid:" + "b" * 64)
+            ledger = ExecutionLedger(journal.connect)
+            ops = PositionOperations(ledger, sessions, "owner", {}, {}, lambda *_: True)
+            rules = InstrumentRules("okx", "BTC/USDT", "BTC-USDT", "BTC", "USDT", Decimal("0.01"),
+                                    Decimal("0.01"), Decimal("0.01"), None)
+            book = OrderBook("BTC/USDT", "okx", ((Decimal("99.99"), Decimal(3)),), ((Decimal(100), Decimal(3)),),
+                             now, None)
+            plan = {"entry_min": 99, "entry_max": 100, "stop": 99.5, "tp1": 102, "tp2": 105,
+                    "fee_rate": 0.001, "extra_cost_per_side": 0.001}
+            rates = {"USDT": Decimal(1)}
+            first = {"id": "first", "expires_at": now + 30}
+            held = {**first, "id": "held"}
+
+            # The user bought more manually than the displayed first sizing.
+            _, original_version, _ = ops._reserve(first, active, scope, rules, book, plan, Decimal(100), rates, now)
+            ops.risk.mark_shown("owner", "first", original_version, now)
+            fill = Fill("1", "11", "buy", Decimal("0.7"), Decimal(100), Decimal(0), "", now)
+            ledger.bind("owner", "first", active.id, "okx", "BTC/USDT", scope.account, "buy", [fill], start=now - 5,
+                        order_state=OrderState("11", "buy", Decimal(0), True, now, fill.quantity))
+            with closing(ledger.connect()) as db, db:
+                db.execute("INSERT INTO execution_sync VALUES(?,?,?,?,?,?,?)",
+                           ("owner", "okx", scope.account, now, now, 1, 1))
+
+            reserved, version, _ = ops._reserve(held, active, scope, rules, book, plan, Decimal(100), rates, now)
+            ops.risk.mark_shown("owner", "held", version, now)
+            partial = Fill("2", "12", "buy", Decimal("0.05"), Decimal(100), Decimal(0), "", now)
+            remaining = reserved.quantity - partial.quantity
+            ledger.bind("owner", "held", active.id, "okx", "BTC/USDT", scope.account, "buy", [partial], start=now - 5,
+                        order_state=OrderState("12", "buy", remaining, False, now, partial.quantity,
+                                               now - 1, limit_price=reserved.price))
+            with closing(ledger.connect()) as db, db:
+                db.execute("""
+                    INSERT INTO signal_size_reservations
+                    (route,signal,session,quote,value_usdt,risk_usdt,native_value,expires_at,venue,account)
+                    VALUES('owner','prior-reserve',?,'USDT','2','0.01','2',?,'okx',?)
+                """, (active.id, now + 30, scope.account))
+            sessions.handle("owner", 6, "/stop", as_of=now)
+            replacement = start_session(sessions, "OKX", 7, now + 1, budget=500)
+            with patch("live_position_ops.time.time", return_value=now + 1):
+                third, _, total = ops._reserve({**first, "id": "third"}, replacement, scope, rules, book, plan,
+                                                Decimal(500), rates, now + 1)
+            btc_committed = Decimal(75) + remaining * reserved.price * (1 + reserved.fee_rate)
+            self.assertEqual(total.committed_usdt, btc_committed + 2)
+            self.assertEqual(total.committed_by_base, (("BTC", btc_committed),))
+            self.assertEqual(third.quantity, Decimal("0.08"))
+            self.assertLessEqual(total.committed_usdt + third.notional_with_cost, Decimal(100))
 
     async def test_partial_remainder_survives_expiry_and_sizing_waits_for_fresh_sync(self):
         now = time.time()
@@ -481,7 +556,7 @@ class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
             first = {"id": "first", "expires_at": now + 30, "plan": plan}
             second = {**first, "id": "second"}
             args = (active, scope, rules, book, plan, Decimal(70), {"USDT": Decimal(1)}, now)
-            model, version = ops._reserve(first, *args)
+            model, version, _ = ops._reserve(first, *args)
             ops.risk.mark_shown("owner", "first", version, now)
             fill = Fill("1", "11", "buy", Decimal("0.2"), Decimal(100), Decimal(0), "", now)
             ledger.bind("owner", "first", active.id, "okx", "BTC/USDT", scope.account, "buy", [fill],
@@ -514,7 +589,7 @@ class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
                 ops._reserve(second, *args)
             link, = ledger.linked_orders("owner", "first")
             ledger.refresh(link, [], OrderState("11", "buy", Decimal(0), True, now, Decimal("0.2")))
-            smaller, _ = ops._reserve(second, *args)
+            smaller, _, _ = ops._reserve(second, *args)
             self.assertGreaterEqual(smaller.quantity, Decimal("0.2"))
 
     async def test_unlinked_sale_is_remembered_and_requires_owner_choice(self):

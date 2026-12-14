@@ -18,7 +18,7 @@ from live_execution_ledger import ExecutionLedger
 from live_position_ops import PositionOperations
 from live_session import SessionJournal
 from live_session_pnl import FillHistoryUnavailable
-from live_telegram import DeliveryResult
+from live_telegram import MARKET_CHART_SOURCE, DeliveryResult, _render
 from market import InstrumentRules, Market, MarketError, Quote
 from news_agent_team import ROLE_GROUPS
 from news_live import (
@@ -304,6 +304,60 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(monitor.market, custom_market)
             self.assertIs(monitor.scan_market.market, custom_market)
 
+    async def test_active_session_can_deliver_chart_without_news_and_expires_normally(self):
+        now = 1_800_000_015.0
+        with TemporaryDirectory() as root:
+            journal = LiveJournal(Path(root) / "live.sqlite3")
+            sessions = SessionJournal(journal.connect)
+            publisher = TelegramPublisher(Mock(), 42, "owner", journal.telegram, session_only=True)
+            options = SimpleNamespace(venue="okx", symbols=["BTC/USDT"], budget=None, team=False, history_file=None)
+            monitor = LiveMonitor(
+                None, None, journal, options, publisher, technical_fee_rate=0.001, sessions=sessions,
+                collect_market_evidence=True,
+            )
+            draft = {"setup": {"score": 85, "snapshot_5m_close": now - 15}, "market": {}}
+            with (
+                patch("news_live.time.time", return_value=now),
+                patch("news_live.fetch_official_news", new=AsyncMock(return_value=([], {"fed": "down"}))),
+                patch("news_live.fetch_discovery_news", new=AsyncMock(return_value=([], {}))),
+                patch("news_live.prepare_chart_candidate", new=AsyncMock(return_value=(draft, ""))) as chart,
+                patch("news_live.load_fresh_quotes", new=AsyncMock(return_value={
+                    "BTC/USDT": Quote("BTC/USDT", "okx", 99.99, 100, 10, 10, now),
+                })),
+                patch.object(monitor.market, "instrument_rules", new=AsyncMock(return_value=InstrumentRules(
+                    venue="okx", symbol="BTC/USDT", native_id="BTC-USDT", base="BTC", quote="USDT",
+                    quantity_step=Decimal("0.001"), tick_size=Decimal("0.01"),
+                    min_quantity=Decimal("0.001"), max_quantity=None, min_notional=Decimal(1),
+                ))),
+                patch("news_live.refresh_technical_setup", new=AsyncMock(return_value=(technical_plan(now), ""))),
+                patch("live_delivery.send_signal", new=AsyncMock(
+                    return_value=DeliveryResult("sent", message_id=42),
+                )) as send,
+                patch("news_live.emit"),
+            ):
+                await monitor.scan_once()
+                chart.assert_not_awaited()
+                for index, value in enumerate(("/start", "OKX, 100 USDT, 1ч", "Нет активов", "Начать"), 1):
+                    sessions.handle("owner", index, value, as_of=now)
+                await monitor.scan_once()
+                await monitor.scan_once()
+                send.assert_awaited_once()
+                payload = send.await_args.args[2]
+                self.assertEqual(payload["source"], MARKET_CHART_SOURCE)
+                self.assertIsNone(payload["url"])
+                caption = _render(payload)[0]
+                self.assertIn("По графику", caption)
+                self.assertIn("мало сопоставимых исполнений", caption)
+                self.assertEqual(journal.market_evidence.entry_observation_counts(), [
+                    {"venue": "okx", "source": MARKET_CHART_SOURCE, "decision": "eligible", "n": 1},
+                ])
+                self.assertFalse(journal.current_news(now))
+                self.assertTrue(journal.setup_current(payload, now + 1))
+                self.assertFalse(journal.invalidate({"fed": "down"}, now + 1, set()))
+                changes = journal.invalidate({"fed": "down"}, payload["expires_at"], set())
+                self.assertEqual([x["reason"] for x in changes], ["alert_expired"])
+                self.assertFalse(journal.setup_current(payload, payload["expires_at"]))
+
     async def test_technical_signal_reaches_telegram_without_portfolio_history_or_agent(self):
         now = time.time()
         with TemporaryDirectory() as root:
@@ -513,7 +567,7 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
             ))
             monitor = LiveMonitor(None, None, journal, options, publisher=publisher, technical_fee_rate=0.001,
                                   sessions=sessions, markets={"okx": market},
-                                  position_ops=SimpleNamespace(readers={"okx": reader}))
+                                  position_ops=SimpleNamespace(readers={"okx": reader}, ledger=ExecutionLedger(journal.connect)))
             monitor.listed_news = {(event["id"], event["revision"])}
             candidates = [(event, symbol, {"setup": {"symbol": symbol}, "market": {}}) for symbol in symbols]
             quotes = {symbol: Quote(symbol, "okx", 99.99, 100, 10, 10, now) for symbol in symbols}
@@ -925,7 +979,7 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(tables, {
                     "official_headlines", "news_reviews", "live_signals", "market_reactions", "discovery_headlines",
                     "telegram_deliveries", "live_manual_slots", "live_setups",
-                    "market_quote_samples", "market_quote_checks",
+                    "market_quote_samples", "market_quote_checks", "market_entry_observations",
                 })
             return steps, [call.args[0] for call in output.call_args_list], db.report()
 
