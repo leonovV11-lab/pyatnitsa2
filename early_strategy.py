@@ -7,7 +7,7 @@ from statistics import fmean, median
 
 STEP = 900
 HISTORY = 32
-STRATEGY = "early_pressure_v1"
+STRATEGY = "early_pressure_v2"
 
 
 @dataclass(frozen=True, slots=True)

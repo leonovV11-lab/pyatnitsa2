@@ -55,17 +55,18 @@ async def _get(session, url, **params):
 
 def _book(rows, now):
     book = rows[0]
-    if not 0 <= now - _positive(book["ts"]) / 1000 <= 5:
-        return None, None, None
+    observed_at = _positive(book["ts"]) / 1000
+    if not 0 <= now - observed_at <= 5:
+        return None, None, None, None
     bids, asks = [[(_positive(p), _positive(q)) for p, q, *_ in book[key]] for key in ("bids", "asks")]
     bid, ask = bids[0][0], asks[0][0]
     if bid > ask or (ask - bid) / ask > 0.003:
-        return None, None, None
+        return None, None, None, None
     if max(p for p, _ in bids) != bid or min(p for p, _ in asks) != ask:
-        return None, None, None
+        return None, None, None, None
     buy = _positive(sum(p * q for p, q in bids if p >= bid * 0.998))
     sell = _positive(sum(p * q for p, q in asks if p <= ask * 1.002))
-    return (buy - sell) / _positive(buy + sell), bid, ask
+    return (buy - sell) / _positive(buy + sell), bid, ask, observed_at
 
 
 def _flow(rows, inst, now):
@@ -142,7 +143,8 @@ async def collect_context(session, symbol: str) -> Context:
     now = time.time()
     if not 0 <= now - start <= 5:
         return Context(symbol, start)
-    imbalance, bid, ask = _safe(_book, book, now) or (None, None, None)
-    return Context(symbol, start, imbalance, _safe(_flow, flow, inst, now), _safe(_oi, interest, code, now),
+    imbalance, bid, ask, book_time = _safe(_book, book, now) or (None, None, None, None)
+    # Use the exchange timestamp, not the time we started the request.
+    return Context(symbol, book_time if book_time is not None else start, imbalance, _safe(_flow, flow, inst, now), _safe(_oi, interest, code, now),
                    _safe(_liquidations, liquidations, rules, inst, now),
                    _safe(_lead, quote, code, ask) if ask else None, bid, ask)

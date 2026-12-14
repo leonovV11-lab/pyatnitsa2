@@ -92,6 +92,25 @@ class FeedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_liquidations(liq, contract, "ETH-USDT", TIME), 1000)
         self.assertIsNone(_liquidations(liq, contract, "ETH-USDT", TIME + 901))
 
+    async def test_exchange_quote_before_signal_cannot_be_a_shadow_entry(self):
+        for stamp, expected in ((TIME - 2, "stale"), (TIME, "incomplete")):
+            book = [{"ts": stamp * 1000, "bids": [[100.3, 3]], "asks": [[100.4, 1]]}]
+            with (patch("early_feeds.time.time", side_effect=[TIME + 0.25, TIME + 0.3]),
+                  patch("early_feeds._get", new=AsyncMock(side_effect=[book, None, None, None, None, None]))):
+                feed = await collect_context(None, PAIR)
+            self.assertEqual(feed.observed_at, stamp)
+            self.assertEqual(decision(sample(), feed, [], "positive_sample",
+                                      now=TIME + 0.3, fee=0.001), expected)
+            with tempfile.TemporaryDirectory() as dirname:
+                path = Path(dirname) / "shadow.sqlite"
+                def connect():
+                    return sqlite3.connect(path)
+                monitor = EarlyMonitor(connect)
+                monitor.record(sample(), feed, [], now=TIME + 0.3, fee=0.001)
+                with closing(connect()) as db:
+                    entry, = db.execute("SELECT entry FROM early_observations").fetchone()
+                self.assertEqual(entry is None, expected == "stale")
+
     async def test_unavailable_data_is_not_confirmation(self):
         with patch("early_feeds._get", new=AsyncMock(return_value=None)) as call:
             result = await collect_context(None, PAIR)

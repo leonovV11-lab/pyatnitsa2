@@ -10,8 +10,11 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from statistics import fmean
 
-# Matches the deployed early_pressure_v1 version. Do not mix model versions.
-MODEL = "early_pressure_v1"
+from early_strategy import STRATEGY
+
+# Old samples can be inspected, but never mixed with the corrected model.
+MODEL = STRATEGY
+MODELS = ("early_pressure_v1", MODEL)
 HORIZON_SECONDS = 7200
 EXIT_GRACE_SECONDS = 180
 
@@ -20,7 +23,7 @@ def utc_timestamp(day):
     return int(datetime.combine(day, time.min, tzinfo=timezone.utc).timestamp())
 
 
-def read_snapshot(path, start, end):
+def read_snapshot(path, start, end, model=MODEL):
     """Only read fields needed for aggregate diagnostics, not raw payloads."""
     path = Path(path).resolve(strict=True)
     if Path(str(path) + "-wal").exists() or Path(str(path) + "-shm").exists():
@@ -31,11 +34,11 @@ def read_snapshot(path, start, end):
             """SELECT observed, decision, entry, settled, net FROM early_observations
                WHERE model = ? AND observed >= ? AND observed < ?
                ORDER BY observed, symbol, boundary""",
-            (MODEL, utc_timestamp(start), utc_timestamp(end)),
+            (model, utc_timestamp(start), utc_timestamp(end)),
         ).fetchall()
 
 
-def summarize(rows, start, end):
+def summarize(rows, start, end, model=MODEL):
     cutoff = utc_timestamp(end)
     days = defaultdict(list)
     counts = Counter()
@@ -65,7 +68,7 @@ def summarize(rows, start, end):
     rates = [fmean(values) for values in days.values()]
     return {
         "mode": "shadow_diagnostic_not_portfolio",
-        "model": MODEL,
+        "model": model,
         "from_utc_inclusive": start.isoformat(),
         "to_utc_exclusive": end.isoformat(),
         "calendar_days": (end - start).days,
@@ -85,12 +88,13 @@ def main():
     parser.add_argument("snapshot", type=Path)
     parser.add_argument("--from-date", type=date.fromisoformat, required=True)
     parser.add_argument("--until-date", type=date.fromisoformat, required=True)
+    parser.add_argument("--model", default=MODEL, choices=MODELS)
     args = parser.parse_args()
     start, end = args.from_date, args.until_date
     if not timedelta(0) < end - start <= timedelta(days=366):
         parser.error("Provide a nonempty UTC date window no longer than 366 days")
     try:
-        report = summarize(read_snapshot(args.snapshot, start, end), start, end)
+        report = summarize(read_snapshot(args.snapshot, start, end, args.model), start, end, args.model)
     except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
         parser.error(str(exc))
     print(json.dumps(report, indent=2, allow_nan=False))
