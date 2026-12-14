@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import re
+import sqlite3
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -22,6 +23,7 @@ from telegram.error import InvalidToken, TelegramError
 
 import config
 from continuation_strategy import MINUTE_CONFIRMED_CONTINUATION
+from early_monitor import EarlyMonitor
 from live_account_risk import moscow_day_start
 from live_delivery import TelegramOutbox, TelegramPublisher
 from live_evidence import assess_recorded_history, read_recorded_history
@@ -37,7 +39,7 @@ from live_market_check import (
     refresh_technical_setup,
 )
 from live_portfolio import MAX_PORTFOLIO_AGE_SECONDS, read_portfolio
-from live_position_ops import PositionOperations
+from live_position_ops import PositionOperations, deployed_revision
 from live_position_report import verified_daily_profit
 from live_public_venues import PublicVenueRegistry
 from live_readiness import readiness_report
@@ -630,6 +632,10 @@ class LiveMonitor:
         self.sweep = MarketSweep(self.venue)
         self.sweep_result: SweepResult | None = None
         self.sweep_session = None
+        self.early = None
+        if (sessions is not None and technical_fee_rate is not None and all_pairs and collect_market_evidence
+                and getattr(options, "session_assistant", False)):
+            self.early = EarlyMonitor(journal.connect)
         self.liquid_pairs = ()
         self.liquidity_refresh_at = 0.0
         self.scan_market = ScanMarket(self.market)
@@ -703,7 +709,13 @@ class LiveMonitor:
             books = await self.market.quotes(symbols)
         except MarketError:
             return regular
-        self.sweep_result = self.sweep.select(active, books, regular, now=time.time())
+        observed = time.time()
+        self.sweep_result = self.sweep.select(active, books, regular, now=observed)
+        if self.early is not None and self.venue == "okx":
+            try:
+                self.early.settle(books, now=observed)
+            except sqlite3.Error:
+                emit({"type": "early_monitor_unavailable", "stage": "settlement"})
         return (*priority, *self.sweep_result.extra, *regular[len(priority):])
 
     def rotate_pairs(self, rotating, priority):
@@ -1326,6 +1338,23 @@ class LiveMonitor:
             emit({"type": "chart_scan_coverage", "venue": self.venue, "checked": len(symbols),
                   "candidates": len(market_setups), "rejected": dict(rejected)})
             issued, reason = await self.publish_technical_setups(technical_setups, selected_session=selected_session)
+            early_summary = ""
+            if self.early is not None and self.venue == "okx":
+                # Run after ordinary delivery. No experimental setup enters the Telegram queue.
+                events_for_study = [
+                    {**event, "family": classify_live_event(event["source"], event["title"])[0]}
+                    for event in verified_events
+                ]
+                try:
+                    async with asyncio.timeout(8):
+                        result = await self.early.scan(
+                            self.public_session, self.scan_market.closed_frames, set(symbols), events_for_study,
+                            fee=self.technical_fee_rate,
+                        )
+                    emit({"type": "early_shadow", "venue": self.venue, **result})
+                    early_summary = f" Ранних наблюдений без сигнала за проход {len(result['observations'])}."
+                except (TimeoutError, ValueError, ArithmeticError, sqlite3.Error, aiohttp.ClientError):
+                    emit({"type": "early_monitor_unavailable", "stage": "observation"})
             if self.position_ops is not None:
                 summary = (f"{self.venue.upper()} · графики {len(symbols)}, прошло техотбор {len(market_setups)}. "
                            f"Подтверждённых релизов в окне {len(verified_events)}. Новых карточек {issued}.")
@@ -1334,7 +1363,7 @@ class LiveMonitor:
                                 f"спред в норме у {sweep.tight}, вне очереди {len(sweep.extra)}.")
                 elif self.all_pairs and self.venue in SUPPORTED_EXCHANGES:
                     summary += " Обзор котировок недоступен, идёт обычный обход."
-                self.position_ops.scan_summary = (selected_session.id, f"{summary} {reason}".strip())
+                self.position_ops.scan_summary = (selected_session.id, f"{summary} {reason}{early_summary}".strip())
         else:
             await self.publish_technical_setups(technical_setups, selected_session=selected_session)
         if self.all_pairs:
@@ -1391,7 +1420,8 @@ async def run_monitor(options, journal, publisher=None):
                 journal.telegram.count_session_sent, position_report=positions.report, read_venues=readers,
                 load_venue=registry.load, wallet_readers=readers, window_report=positions.window_report,
             )
-            emit({"type": "session_assistant", "venues": sorted(markets), "fill_sources_configured": sorted(readers)})
+            emit({"type": "session_assistant", "venues": sorted(markets), "fill_sources_configured": sorted(readers),
+                  "revision": deployed_revision(), "early_shadow": options.all_pairs and options.collect_market_evidence})
         monitor = LiveMonitor(public, private, journal, options, publisher=publisher,
                               all_pairs=options.all_pairs, manual_replies=options.manual_replies,
                               collect_market_evidence=options.collect_market_evidence,

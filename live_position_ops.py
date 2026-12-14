@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import re
 import time
 from collections import Counter, defaultdict
@@ -82,6 +83,11 @@ def _modeled_size(
 ) -> tuple[Decimal, Decimal, Decimal]:
     model = checked_plan(rules, depth, plan, spendable=spendable, risk=risk)
     return model.price, model.quantity, model.average_price
+
+
+def deployed_revision() -> str | None:
+    value = os.environ.get("RAILWAY_GIT_COMMIT_SHA", "")
+    return value[:8] if re.fullmatch(r"[0-9a-f]{40}", value) else None
 
 
 class PositionOperations:
@@ -178,6 +184,8 @@ class PositionOperations:
     def status(self) -> str:
         rows = [f"{source}: {state}" for source, state in sorted(self.source_health.items()) if state != "ok"]
         lines = [f"Открытых привязанных позиций {len(self.ledger.open_positions(self.route))}/{MAX_OPEN_POSITIONS}."]
+        if revision := deployed_revision():
+            lines.append(f"Версия Railway · {revision}")
         session = self.sessions.active(self.route, as_of=time.time())
         if session is not None:
             summary = self.scan_summary
