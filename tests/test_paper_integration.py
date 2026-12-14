@@ -23,9 +23,9 @@ def setup_candidate(symbol="ETH/USDT"):
     }
 
 
-def quote(symbol="ETH/USDT", bid=99.99, ask=100.0):
+def quote(symbol="ETH/USDT", bid=99.99, ask=100.0, *, bid_size=100):
     return Quote(symbol=symbol, exchange="binance", bid=bid, ask=ask,
-                 bid_size=100, ask_size=100, observed_at=time())
+                 bid_size=bid_size, ask_size=100, observed_at=time())
 
 
 class PaperIntegrationTests(unittest.IsolatedAsyncioTestCase):
@@ -81,6 +81,30 @@ class PaperIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resumed.ledger.open_positions(), [])
         self.assertEqual(resumed.ledger.report()["closed_count"], 1)
         self.assertEqual(resumed.notify.await_count, 2)
+
+    async def test_paper_monitor_fills_only_the_required_first_target_quantity(self):
+        self.app.pending.clear()
+        position = self.app.ledger.open(
+            "synthetic-partial", "binance", "ETH/USDT", 2, 100, 98, 102, 105, .001, bid=99.99,
+        )
+        symbol = position["symbol"]
+
+        self.market.quotes.return_value = {symbol: quote(bid=102.1, ask=102.12, bid_size=.75)}
+        await self.app.monitor_once()
+        self.assertEqual(self.app.ledger.open_positions()[0]["qty"], 2)
+        self.app.notify.assert_not_awaited()
+
+        self.market.quotes.return_value = {symbol: quote(bid=102.1, ask=102.12, bid_size=1.5)}
+        await self.app.monitor_once()
+        self.assertEqual(self.app.ledger.open_positions()[0]["qty"], 1)
+        fills = self.app.ledger.recent_fills()
+        self.assertEqual((fills[0]["reason"], fills[0]["qty"]), ("tp1", 1))
+        self.app.notify.assert_awaited_once()
+
+    def test_paper_report_distinguishes_closed_positions_from_daily_returns(self):
+        report = self.app.report_text()
+        self.assertIn("Полный P&L позиций, закрытых за 24 ч:", report)
+        self.assertIn("Это не доходность за сутки.", report)
 
     async def test_paused_search_preserves_paper_monitoring(self):
         self.market.quote.return_value = quote()

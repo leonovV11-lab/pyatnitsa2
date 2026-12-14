@@ -412,12 +412,11 @@ class TradingAssistant:
                 if quote is None or not quote.is_fresh():
                     health = "сопровождение ждёт свежую котировку"
                     continue
-                fillable = quote.bid_size >= position["qty"]
-                if not fillable:
-                    health = "исполнение ждёт ликвидность"
+                if quote.bid_size < position["qty"]:
+                    health = "ограниченная ликвидность"
                 fills = ledger.mark(
                     position["position_id"], quote.bid, max_age_seconds=7200,
-                    trailing_fraction=0.01, fillable=fillable,
+                    trailing_fraction=0.01, available_qty=quote.bid_size,
                 )
                 if label == "paper":
                     for fill in fills:
@@ -505,9 +504,10 @@ class TradingAssistant:
              f"карточки {pace['delivered']} · подтверждения {pace['confirmed']}"),
             (f"Медиана от подходящей котировки до карточки: {delay_label} "
              f"({pace['delivery_delay_samples']} наблюдений)"),
-            (f"Закрытые за 24 ч: {paper['realized_net_pnl']:+.2f} USDT после комиссий · "
+            (f"Полный P&L позиций, закрытых за 24 ч: {paper['realized_net_pnl']:+.2f} USDT после комиссий · "
              f"прибыльных {paper['wins']} · убыточных {paper['losses']} · среднее время {holding_label}"),
         ]
+        lines.append("Учитываются и более ранние частичные закрытия этих позиций. Это не доходность за сутки.")
         if report["legacy_error"]:
             lines.append("Старый журнал сохранён как архив, но его структуру прочитать не удалось.")
         if report["legacy_open_count"]:
@@ -516,7 +516,7 @@ class TradingAssistant:
             row = ledger.report(now=now)
             period = ledger.pace_report(now=now)
             lines.append(
-                f"{arm}: за 24 ч {period['realized_net_pnl']:+.2f} USDT · "
+                f"{arm}: полный P&L позиций, закрытых за 24 ч {period['realized_net_pnl']:+.2f} USDT · "
                 f"закрыто {period['completed']}, из них убыточных {period['losses']} · "
                 f"всего {row['net_pnl']:+.2f} USDT · просадка {row['max_drawdown_pct']:.1f}%"
             )
