@@ -225,6 +225,28 @@ class LiveReplyTests(unittest.IsolatedAsyncioTestCase):
         self.bot.delete_webhook.assert_not_awaited()
         self.assertNotIn("sensitive transport detail", str(log.call_args_list))
 
+    async def test_paper_arena_is_owner_only_and_bypasses_positions(self):
+        self.bot.get_webhook_info.return_value = SimpleNamespace(url="")
+        self.bot.get_updates.side_effect = [
+            [command(1, "/arena_paper BTC", user=CHAT_ID+1),
+             command(2, "/arena_paper BTC", target=chat(chat_type=ChatType.GROUP)),
+             command(3, "/arena_paper BTC")],
+            asyncio.CancelledError,
+        ]
+        positions = SimpleNamespace(command=AsyncMock(), callback=AsyncMock())
+        assistant = SimpleNamespace(handle=AsyncMock())
+        with (patch("live_reply_worker.arena_owner_reply", new_callable=AsyncMock,
+                    return_value="Историческое демо") as replay,
+              patch("live_reply_worker.emit"),
+              self.assertRaises(asyncio.CancelledError)):
+            await run_replies(self.bot, CHAT_ID, ROUTE, None, self.wake,
+                              assistant=assistant, positions=positions)
+        replay.assert_awaited_once_with("/arena_paper BTC")
+        positions.command.assert_not_awaited()
+        assistant.handle.assert_not_awaited()
+        self.bot.send_message.assert_awaited_once()
+        self.assertIn("Историческое демо",self.bot.send_message.await_args.kwargs["text"])
+
     async def test_technical_commands_leave_an_existing_webhook_alone(self):
         self.bot.get_webhook_info.return_value = SimpleNamespace(url="https://example.com/hook")
         self.bot.get_updates.side_effect = Conflict("existing webhook")

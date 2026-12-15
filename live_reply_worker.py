@@ -39,13 +39,15 @@ from live_telegram import (
 )
 from live_trade_notices import TradeNotices
 from news_journal import emit
+from paper_arena_telegram import arena_owner_reply
 
 _POLL_TIMEOUT = 20
 _POLL_TYPES = (Update.CALLBACK_QUERY, Update.MESSAGE)
 _GOAL_CALLBACK = re.compile(r"goal:(continue|stop):([1-9][0-9]{0,18}):([0-9]{1,12})")
 _TECHNICAL_COMMANDS = {
     "/start": "Пятница 2 на связи. /status — режим работы, /help — список команд.",
-    "/help": "/start — проверить связь.\n/status — посмотреть режим работы.\n/help — список команд.",
+    "/help": "/start — проверить связь.\n/status — посмотреть режим работы.\n"
+             "/arena_paper [BTC] — бумажный разбор.\n/help — список команд.",
     "/status": "Пятница 2 на связи. Режим технических сигналов. Карточка придёт при подходящей новости и котировке.",
 }
 _ACTION_RESULTS = {
@@ -338,7 +340,13 @@ async def run_replies(
                     (message := update.message) is not None
                     and _private_owner(message.chat, message.from_user, chat_id)
                 ):
-                    if assistant is not None and slots is None and message.text:
+                    arena_text = (message.text or "").strip()
+                    arena_command = arena_text.split(maxsplit=1)
+                    if arena_command and arena_command[0].casefold() == "/arena_paper":
+                        body = await arena_owner_reply(arena_text)
+                        if await _send_owner_text(bot, chat_id, body):
+                            _log("paper_arena_replied")
+                    elif assistant is not None and slots is None and message.text:
                         command = message.text.partition(" ")[0].casefold()
                         action = await positions.command(message.text) if positions is not None else None
                         reply = (
@@ -358,6 +366,8 @@ async def run_replies(
                                 body += "\n/positions — открытые позиции. /stats OKX — результат по площадке."
                                 body += "\n/day OKX — чистый итог по сделкам за день и прогресс к цели."
                                 body += "\n/buy_id ID_карточки ID_ордера и /sell_id — привязка по номеру."
+                            if command == "/help":
+                                body += "\n/arena_paper [BTC] — автономная арена, историческая проверка."
                             if await _send_owner_text(bot, chat_id, body, keyboard=reply.keyboard):
                                 _log("command_replied")
                     elif slots is None:
