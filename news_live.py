@@ -24,6 +24,7 @@ from telegram.error import InvalidToken, TelegramError
 import config
 from continuation_strategy import MINUTE_CONFIRMED_CONTINUATION
 from early_monitor import EarlyMonitor
+from paper_arena_background import BackgroundPaperArena
 from live_account_risk import moscow_day_start
 from live_delivery import TelegramOutbox, TelegramPublisher
 from live_evidence import assess_recorded_history, read_recorded_history
@@ -632,6 +633,8 @@ class LiveMonitor:
         self.sweep = MarketSweep(self.venue)
         self.sweep_result: SweepResult | None = None
         self.sweep_session = None
+        self.paper_arena: BackgroundPaperArena | None = None
+        self.paper_arena_catalog = ()
         self.early = None
         if (sessions is not None and technical_fee_rate is not None and all_pairs and collect_market_evidence
                 and getattr(options, "session_assistant", False)):
@@ -685,6 +688,7 @@ class LiveMonitor:
         if not self.all_pairs and self.venue in SUPPORTED_EXCHANGES:
             return tuple(self.options.symbols)
         symbols = await self.market.spot_symbols()
+        self.paper_arena_catalog = tuple(symbols)
         self.catalog_size = len(symbols)
         if symbols and time.monotonic() >= self.liquidity_refresh_at:
             try:
@@ -1269,6 +1273,8 @@ class LiveMonitor:
         if self.sessions is not None and self.publisher is not None:
             selected_session = self.sessions.active(self.publisher.route, as_of=now)
             if selected_session is None or selected_session.venue is None:
+                if self.paper_arena is not None:
+                    self.paper_arena.clear()
                 if self.position_ops is not None:
                     self.position_ops.scan_summary = None
                 emit({"type": "scan_idle", "source_health": health, "source_transports": source_transports,
@@ -1301,6 +1307,11 @@ class LiveMonitor:
             return
         if self.position_ops is not None:
             self.position_ops.catalog_health[self.venue] = "доступен"
+        if self.paper_arena is not None and selected_session is not None:
+            if selected_session.venue == "okx" and self.technical_fee_rate is not None:
+                self.paper_arena.update(selected_session.id, self.paper_arena_catalog or tuple(symbols))
+            else:
+                self.paper_arena.clear()
         sweep = self.sweep_result
         emit({"type": "scan", "venue": self.venue, "source_health": health, "received": len(items), "recent": len(events),
               "quote_sweep": ({"fresh": sweep.fresh, "tight": sweep.tight, "rising": sweep.rising,
@@ -1363,7 +1374,10 @@ class LiveMonitor:
                                 f"спред в норме у {sweep.tight}, вне очереди {len(sweep.extra)}.")
                 elif self.all_pairs and self.venue in SUPPORTED_EXCHANGES:
                     summary += " Обзор котировок недоступен, идёт обычный обход."
-                self.position_ops.scan_summary = (selected_session.id, f"{summary} {reason}{early_summary}".strip())
+                paper_summary = self.paper_arena.summary(selected_session.id) if self.paper_arena else ""
+                self.position_ops.scan_summary = (
+                    selected_session.id, f"{summary} {reason}{early_summary}{paper_summary}".strip(),
+                )
         else:
             await self.publish_technical_setups(technical_setups, selected_session=selected_session)
         if self.all_pairs:
@@ -1438,6 +1452,18 @@ async def run_monitor(options, journal, publisher=None):
             return
         async with asyncio.TaskGroup() as tasks:
             wake = asyncio.Event()
+            if assistant is not None and publisher is not None and technical_fee is not None:
+                session_journal, arena_route = assistant.journal, publisher.route
+
+                def active_paper_session(session_id):
+                    try:
+                        active = session_journal.active(arena_route, as_of=time.time())
+                        return active is not None and active.id == session_id and active.venue == "okx"
+                    except sqlite3.Error:
+                        return False
+
+                monitor.paper_arena = BackgroundPaperArena(public, active_paper_session)
+                tasks.create_task(monitor.paper_arena.run())
             if options.team:
                 tasks.create_task(monitor.review_loop())
             def start_sampler(sampler: MarketSampler) -> None:
