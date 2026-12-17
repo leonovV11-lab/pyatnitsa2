@@ -3,6 +3,7 @@
 import asyncio
 import re
 import time
+from contextlib import closing
 from datetime import timedelta
 from sqlite3 import Connection, OperationalError
 from typing import Protocol
@@ -26,9 +27,8 @@ from telegram.error import (
     TelegramError,
 )
 
-from live_account_risk import moscow_day_start
 from live_position_ops import PositionOperations
-from live_session import Session
+from live_session import WEEKLY_CONTINUATION_PERCENT, Session, moscow_week_start
 from live_session_assistant import SessionAssistant
 from live_telegram import (
     TIMEOUTS,
@@ -43,7 +43,7 @@ from paper_arena_telegram import arena_owner_reply
 
 _POLL_TIMEOUT = 20
 _POLL_TYPES = (Update.CALLBACK_QUERY, Update.MESSAGE)
-_GOAL_CALLBACK = re.compile(r"goal:(continue|stop):([1-9][0-9]{0,18}):([0-9]{1,12})")
+_WEEKLY_GOAL_CALLBACK = re.compile(r"wgoal:(continue|stop):([1-9][0-9]{0,18}):([0-9]{1,12})")
 _TECHNICAL_COMMANDS = {
     "/start": "Пятница 2 на связи. /status — режим работы, /help — список команд.",
     "/help": "/start — проверить связь.\n/status — посмотреть режим работы.\n"
@@ -180,25 +180,39 @@ async def _skip_pending(bot: Bot, chat_id: int, route: str, slots: ReplySlots, w
     await _send_owner_text(bot, chat_id, text)
 
 
-async def _goal_callback(
+async def _weekly_goal_callback(
     bot: Bot, query, update_id: int, chat_id: int, wake: asyncio.Event, assistant: SessionAssistant | None,
 ) -> None:
-    match = _GOAL_CALLBACK.fullmatch(query.data)
+    match = _WEEKLY_GOAL_CALLBACK.fullmatch(query.data)
     now = time.time()
-    if assistant is None or match is None or int(match[3]) != moscow_day_start(now):
+    week = moscow_week_start(now)
+    if assistant is None or match is None or int(match[3]) != week:
         await _answer(bot, query.id, "Этот выбор больше недоступен.")
         return
     action, raw_session_id, _ = match.groups()
     session_id = int(raw_session_id)
-    session = assistant.journal.active(assistant.route, as_of=now)
+    journal, route = assistant.journal, assistant.route
+    with closing(journal.connect()) as db:
+        session = journal.active(route, as_of=now, db=db)
+        reached = (
+            session is not None and session.id == session_id and session.venue is not None
+            and journal.weekly_target_level(db, route, session.venue, week_start=week) >= WEEKLY_CONTINUATION_PERCENT
+        )
     if session is None or session.id != session_id:
         await _answer(bot, query.id, "Этот выбор относится к другой сессии.")
+        return
+    if not reached:
+        await _answer(bot, query.id, "Достижение недельной цели не подтверждено.")
         return
     if action == "continue":
         await _answer(bot, query.id, "Продолжаю искать сигналы.")
         return
 
     await _answer(bot, query.id, "Сверяю сессию.")
+    now = time.time()
+    if moscow_week_start(now) != week:
+        await _send_owner_text(bot, chat_id, "Началась новая неделя. Сессия не остановлена.")
+        return
     reply = await assistant.handle(update_id, "/stop", as_of=now, expected_session_id=session_id)
     if reply is not None:
         if reply.wake:
@@ -229,6 +243,15 @@ async def _send_confirmed(bot: Bot, chat_id: int, text: str, *, keyboard=None,
     return _message_result(message, chat_id).status, 1
 
 
+def _obsolete_target(identity: str, *, as_of: float) -> bool:
+    if identity.startswith("daily-target:"):
+        return True
+    if not identity.startswith("weekly-target:"):
+        return False
+    fields = identity.split(":")
+    return len(fields) != 4 or fields[2:] != [str(int(moscow_week_start(as_of))), str(WEEKLY_CONTINUATION_PERCENT)]
+
+
 async def run_trade_notices(bot: Bot, chat_id: int, assistant: SessionAssistant, notices: TradeNotices) -> None:
     route = assistant.route
 
@@ -241,6 +264,11 @@ async def run_trade_notices(bot: Bot, chat_id: int, assistant: SessionAssistant,
             assistant.journal.claim_finished(route, as_of=time.time(), enqueue=enqueue)
             notice = notices.claim(route, as_of=time.time())
             if notice is not None:
+                now = time.time()
+                if _obsolete_target(notice.identity, as_of=now):
+                    notices.complete(route, notice, "rejected", as_of=now)
+                    _log("trade_notice_obsolete_target")
+                    continue
                 payload = notice.payload
                 try:
                     async with asyncio.timeout(15):
@@ -322,8 +350,8 @@ async def run_replies(
                     await _callback(bot, update.callback_query, chat_id, route, slots, wake, lock)
                 elif (query := update.callback_query) is not None:
                     if query.message is not None and _private_owner(query.message.chat, query.from_user, chat_id):
-                        if isinstance(query.data, str) and query.data.startswith("goal:"):
-                            await _goal_callback(bot, query, update.update_id, chat_id, wake, assistant)
+                        if isinstance(query.data, str) and query.data.startswith(("wgoal:", "goal:")):
+                            await _weekly_goal_callback(bot, query, update.update_id, chat_id, wake, assistant)
                         elif positions is not None:
                             await _answer(bot, query.id, "Сверяю данные.")
                             action = await positions.callback(query.data, query.message.message_id)
@@ -364,7 +392,8 @@ async def run_replies(
                                 body += "\n" + positions.status()
                             if positions is not None and command == "/help":
                                 body += "\n/positions — открытые позиции. /stats OKX — результат по площадке."
-                                body += "\n/day OKX — чистый итог по сделкам за день и прогресс к цели."
+                                body += "\n/week OKX — итог с понедельника по МСК и прогресс к недельной цели."
+                                body += "\n/day OKX — чистый итог по сделкам за сегодня по МСК."
                                 body += "\n/buy_id ID_карточки ID_ордера и /sell_id — привязка по номеру."
                             if command == "/help":
                                 body += "\n/arena_paper [BTC] — автономная арена, историческая проверка."

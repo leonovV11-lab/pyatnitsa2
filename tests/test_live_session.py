@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TypeVar
 
-from live_session import SessionJournal
+from live_session import SessionJournal, moscow_week_start
 
 ROUTE = "owner-private-route"
 START = 1_700_000_000
@@ -42,6 +42,29 @@ class SessionJournalTests(unittest.TestCase):
     def start(self, update_id, *, offset=0):
         self.handle(1000 + update_id, "Нет активов", offset=offset)
         return self.reply(update_id, "Начать", offset=offset)
+
+    def test_week_starts_at_monday_midnight_in_moscow_across_new_year(self):
+        monday = datetime(2026, 12, 27, 21, tzinfo=UTC).timestamp()
+        week = 7 * 86400
+        self.assertEqual(moscow_week_start(monday - 0.001), monday - week)
+        self.assertEqual(moscow_week_start(monday), monday)
+        self.assertEqual(moscow_week_start(monday + week - 0.001), monday)
+        self.assertEqual(moscow_week_start(monday + week), monday + week)
+
+    def test_weekly_goal_is_scoped_by_route_venue_and_week_and_ignores_legacy_daily_rows(self):
+        week = moscow_week_start(START)
+        with closing(self.connect()) as db, db:
+            db.execute("CREATE TABLE live_daily_targets(route,venue,day_start,percent,reached_at)")
+            db.execute("INSERT INTO live_daily_targets VALUES(?, 'okx', ?, 20, ?)", (ROUTE, week, START))
+        journal = SessionJournal(self.connect)
+        with closing(self.connect()) as db, db:
+            self.assertEqual(journal.weekly_target_level(db, ROUTE, "okx", week_start=week), 0)
+            self.assertEqual(db.execute("SELECT percent FROM live_daily_targets").fetchone()[0], 20)
+            db.execute("INSERT INTO live_weekly_targets VALUES(?, 'okx', ?, 5, ?)", (ROUTE, week, START))
+            self.assertEqual(journal.weekly_target_level(db, ROUTE, "okx", week_start=week), 5)
+            self.assertEqual(journal.weekly_target_level(db, ROUTE, "binance", week_start=week), 0)
+            self.assertEqual(journal.weekly_target_level(db, "other", "okx", week_start=week), 0)
+            self.assertEqual(journal.weekly_target_level(db, ROUTE, "okx", week_start=week + 7 * 86400), 0)
 
     def test_initial_holdings_are_requested_and_scoped_to_the_new_session(self):
         self.handle(1, "/start")
@@ -314,7 +337,10 @@ class SessionJournalTests(unittest.TestCase):
         confirmation = self.reply(7, "/status")
         self.assertIn("Доступно 150 USDT", confirmation.text)
         self.assertIn("Бюджет сессии 75 USDT", confirmation.text)
-        self.assertIn("5%", confirmation.text)
+        self.assertIn("+5% от бюджета первой сессии недели на OKX", confirmation.text)
+        self.assertIn("/week", confirmation.text)
+        for legacy_text in ("+15%", "+20%", "/day"):
+            self.assertNotIn(legacy_text, confirmation.text)
         self.assertTrue(self.reply(8, "Изменить").edit_options)
         self.assertEqual(self.state(9, "Баланс").phase, "balance")
         after_cash = self.state(10, "На балансе 60 USDT")

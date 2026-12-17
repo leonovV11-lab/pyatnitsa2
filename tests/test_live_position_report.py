@@ -1,6 +1,7 @@
 import json
 import unittest
 from contextlib import closing
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,6 +16,8 @@ from live_position_report import (
     record_session_window_mark,
     session_window_report,
     verified_daily_profit,
+    verified_weekly_profit,
+    weekly_target_report,
 )
 from live_session import Session, SessionJournal
 from live_telegram import MARKET_CHART_SOURCE
@@ -201,7 +204,8 @@ class PositionReportTests(unittest.TestCase):
         result = session_window_report(reopened, "owner", session=session, as_of=cutoff + 25,
                                        marks={}, read_configured=True)
         self.assertIn("12 ч 00 мин.", result)
-        self.assertIn("Бюджет на старте 500 USDT · цель +20% = 100 USDT", result)
+        self.assertIn("Бюджет на старте 500 USDT.", result)
+        self.assertNotIn("цел", result)
         self.assertIn("Переходящие позиции прежних сессий 1", result)
         self.assertIn("Чистый PnL привязанных продаж +30 USDT · 1 из 1", result)
         self.assertIn("+6.00% от бюджета на старте", result)
@@ -218,11 +222,12 @@ class PositionReportTests(unittest.TestCase):
         self.assertIn("Сессия завершена раньше 12 часов", result)
         self.assertIn("Чистый PnL известных продаж +120 USDT", result)
         self.assertIn("Свежих оценок открытых позиций на границе окна 0/1", result)
-        self.assertNotIn("достиг +20%", result)
+        self.assertNotIn("цел", result)
         self.assertNotIn("+24.00%", result)
 
-    def prepare_day(self) -> float:
-        day = moscow_day_start(1800000000)
+    def prepare_day(self, day: float | None = None) -> float:
+        if day is None:
+            day = moscow_day_start(1800000000)
         sessions = SessionJournal(self.journal.connect)
         PositionOperations(self.ledger, sessions, "owner", {}, {}, self.journal.setup_current)
         with closing(self.journal.connect()) as db, db:
@@ -248,17 +253,16 @@ class PositionReportTests(unittest.TestCase):
             db.execute("UPDATE signal_order_links SET reconciled=1")
         result = daily_target_report(self.ledger, "owner", venue="okx", as_of=day + 30, read_configured=True)
         self.assertIn("Дневной бюджет первой сессии 100 USDT", result)
-        self.assertIn("+15% = 15 USDT · +20% = 20 USDT", result)
+        self.assertNotIn("Пороги", result)
         self.assertIn("Чистый итог привязанных продаж +6 USDT", result)
         self.assertIn("+6.00% от дневного бюджета", result)
-        self.assertIn("До +15% осталось 9 USDT", result)
-        self.assertIn("До +20% осталось 14 USDT", result)
+        self.assertNotIn("осталось", result)
         self.assertEqual(
             verified_daily_profit(self.ledger, "owner", venue="okx", as_of=day + 30),
             (Decimal(100), Decimal(6)),
         )
 
-    def test_day_reaches_each_target_at_the_exact_net_amount(self):
+    def test_day_reports_partial_and_final_sales_without_thresholds(self):
         day = self.prepare_day()
         self.trade("targets", [(day + 2, "buy", 2, 100), (day + 4, "sell", 1, 115),
                                (day + 24, "sell", 1, 105)])
@@ -267,8 +271,9 @@ class PositionReportTests(unittest.TestCase):
             db.execute("UPDATE execution_sync SET checked_at=?, last_success=?", (day + 6, day + 6))
 
         first = daily_target_report(self.ledger, "owner", venue="okx", as_of=day + 8, read_configured=True)
-        self.assertIn("Порог +15% достигнут", first)
-        self.assertIn("До +20% осталось 5 USDT", first)
+        self.assertIn("+15.00% от дневного бюджета", first)
+        self.assertNotIn("Порог", first)
+        self.assertNotIn("осталось", first)
         self.assertEqual(
             verified_daily_profit(self.ledger, "owner", venue="okx", as_of=day + 8),
             (Decimal(100), Decimal(15)),
@@ -278,8 +283,8 @@ class PositionReportTests(unittest.TestCase):
             db.execute("UPDATE execution_sync SET checked_at=?, last_success=?", (day + 25, day + 25))
         second = daily_target_report(self.ledger, "owner", venue="okx", as_of=day + 30, read_configured=True)
         self.assertIn("+20.00% от дневного бюджета", second)
-        self.assertIn("Порог +15% достигнут", second)
-        self.assertIn("Порог +20% достигнут", second)
+        self.assertNotIn("Порог", second)
+        self.assertNotIn("достигнут", second)
         self.assertEqual(
             verified_daily_profit(self.ledger, "owner", venue="okx", as_of=day + 30),
             (Decimal(100), Decimal(20)),
@@ -340,21 +345,130 @@ class PositionReportTests(unittest.TestCase):
 
         self.assertIsNone(verified_daily_profit(self.ledger, "owner", venue="okx", as_of=day + 200))
 
-    def test_day_remembers_the_achieved_goal_after_later_loss_or_stale_sync(self):
+    def test_day_reports_current_profit_without_goal_after_later_loss_or_stale_sync(self):
         day = self.prepare_day()
         self.trade("profit", [(day + 1, "buy", 1, 100), (day + 10, "sell", 1, 120)])
         self.trade("loss", [(day + 2, "buy", 1, 100), (day + 25, "sell", 1, 95)])
         with closing(self.journal.connect()) as db, db:
             db.execute("UPDATE signal_order_links SET reconciled=1")
-            db.execute("INSERT INTO live_daily_targets VALUES('owner','okx',?,20,?)", (day, day + 20))
 
         report = daily_target_report(self.ledger, "owner", venue="okx", as_of=day + 30, read_configured=True)
         self.assertIn("+15.00% от дневного бюджета", report)
-        self.assertIn("Дневная цель +20% была достигнута", report)
+        self.assertNotIn("цель", report)
 
         stale = daily_target_report(self.ledger, "owner", venue="okx", as_of=day + 200, read_configured=True)
         self.assertIn("Сверка исполнений неполная или устарела", stale)
-        self.assertIn("Дневная цель +20% была достигнута", stale)
+        self.assertNotIn("цель", stale)
+        self.assertNotIn("ориентир", stale)
 
         tomorrow = daily_target_report(self.ledger, "owner", venue="okx", as_of=day + 86400, read_configured=True)
-        self.assertNotIn("Дневная цель +20% была достигнута", tomorrow)
+        self.assertNotIn("цель", tomorrow)
+
+    def prepare_week(self):
+        return self.prepare_day(datetime.fromisoformat("2026-12-14T00:00:00+03:00").timestamp())
+
+    def reconcile(self, at):
+        with closing(self.journal.connect()) as db, db:
+            db.execute("UPDATE signal_order_links SET reconciled=1")
+            db.execute("UPDATE execution_sync SET checked_at=?, last_success=?", (at, at))
+
+    def weekly(self, at, *, read=True):
+        return weekly_target_report(self.ledger, "owner", venue="okx", as_of=at, read_configured=read)
+
+    def verified_week(self, at, **options):
+        return verified_weekly_profit(self.ledger, "owner", venue="okx", as_of=at, **options)
+
+    def test_week_uses_first_budget_and_net_sales_across_days_then_resets_monday_msk(self):
+        monday = self.prepare_week()
+        tuesday = monday + 86400
+        self.trade("old", [(monday - 10, "buy", 1, 100), (monday - 1, "sell", 1, 500)])
+        self.trade("profit", [(monday + 2, "buy", 1, 100), (monday + 4, "sell", 1, 110)])
+        with closing(self.journal.connect()) as db, db:
+            db.execute("""INSERT INTO live_sessions(route,phase,budget,venue,started_at,ends_at)
+                          VALUES('owner','ended','200','okx',?,?)""", (tuesday, tuesday + 30))
+        for fill in (Fill("100", "100", "buy", Decimal(1), Decimal(100), Decimal(-1), "USDT", tuesday + 2),
+                     Fill("101", "101", "sell", Decimal(1), Decimal(97), Decimal(-1), "USDT", tuesday + 20)):
+            self.ledger.bind("owner", "loss", 5, "okx", "BTC/USDT", "acct", fill.side, [fill])
+        cutoff = monday + 7 * 86400
+        self.reconcile(cutoff - 1)
+        self.assertEqual(self.verified_week(cutoff - 1), (Decimal(100), Decimal(5)))
+        result = self.weekly(cutoff - 1)
+        self.assertIn("Неделя с 14.12.2026", result)
+        self.assertIn("закрытым", result)
+        self.assertIn("кошелька", result)
+        self.assertIn("+5.00% от бюджета", result)
+        self.assertIn("Недельная цель +5% достигнута", result)
+        self.assertIsNone(self.verified_week(cutoff))
+        self.assertIn("Неделя с 21.12.2026", self.weekly(cutoff))
+        self.assertNotIn("достигнута", self.weekly(cutoff))
+
+    def test_week_withholds_confirmation_for_open_positions_even_without_sales(self):
+        week = self.prepare_week()
+        self.trade("profit", [(week + 2, "buy", 1, 100), (week + 5, "sell", 1, 110)])
+        self.trade("open", [(week + 7, "buy", 2, 100), (week + 20, "sell", 1, 103),
+                            (week + 40, "sell", 1, 85)])
+        for delta in (10, 30):
+            self.reconcile(week + delta)
+            self.assertIsNone(self.verified_week(week + delta))
+            result = self.weekly(week + delta)
+            self.assertIn("Открытых позиций 1", result)
+            self.assertNotIn("достигнута", result)
+            self.assertNotIn("+10.00%", result)
+        self.reconcile(week + 45)
+        self.assertEqual(self.verified_week(week + 45), (Decimal(100), Decimal(-2)))
+        self.assertIn("До цели осталось 7 USDT", self.weekly(week + 45))
+
+    def test_week_never_rounds_a_near_miss_up_to_the_target(self):
+        week = self.prepare_week()
+        self.trade("near", [(week + 2, "buy", 1, 100), (week + 3, "sell", 1, "104.99999999")])
+        self.reconcile(week + 30)
+        result = self.weekly(week + 30)
+        self.assertIn("+4.99999999 USDT", result)
+        self.assertIn("+4.99%", result)
+        self.assertIn("До цели осталось 0.00000001 USDT", result)
+        self.assertNotIn("достигнута", result)
+
+    def test_week_excludes_preweek_inventory_even_when_sale_is_at_monday_midnight(self):
+        week = self.prepare_week()
+        self.trade("carry", [(week - 4, "buy", 1, 100), (week, "sell", 1, 220)])
+        self.trade("profit", [(week + 2, "buy", 1, 100), (week + 3, "sell", 1, 106)])
+        self.reconcile(week + 30)
+        result = self.weekly(week + 30)
+        self.assertIn("прошл", result)
+        self.assertNotIn("+126", result)
+        self.assertNotIn("достигнута", result)
+        self.assertIsNone(self.verified_week(week + 30))
+
+    def test_week_needs_read_fresh_sync_and_reconciled_orders_even_after_recorded_target(self):
+        week = self.prepare_week()
+        self.trade("profit", [(week + 2, "buy", 1, 100), (week + 3, "sell", 1, 106)])
+        self.assertIsNone(self.verified_week(week + 30))
+        self.reconcile(week + 30)
+        with closing(self.journal.connect()) as db, db:
+            db.execute("INSERT INTO live_weekly_targets VALUES('owner','okx',?,5,?)", (week, week + 30))
+            self.assertEqual(self.verified_week(week + 31, db=db), (Decimal(100), Decimal(6)))
+            db.execute("INSERT INTO unlinked_sales VALUES('owner','okx','acct','ETH/USDT','pending','pending')")
+            self.assertIsNone(self.verified_week(week + 31, db=db))
+            db.execute("DELETE FROM unlinked_sales")
+        self.assertIsNone(self.verified_week(week + 200))
+        self.assertNotIn("достигнута", self.weekly(week + 200))
+        self.assertNotIn("достигнута", self.weekly(week + 31, read=False))
+        self.trade("loss", [(week + 35, "buy", 1, 100), (week + 36, "sell", 1, 97)])
+        self.reconcile(week + 40)
+        self.assertIn("+3.00%", self.weekly(week + 40))
+        self.assertIn("была достигнута", self.weekly(week + 40))
+
+    def test_week_blocks_missing_fees_other_quotes_and_mixed_accounts(self):
+        week = self.prepare_week()
+        self.trade("profit", [(week + 2, "buy", 1, 100), (week + 4, "sell", 1, 110)])
+        self.trade("fee", [(week + 3, "buy", 1, 100), (week + 5, "sell", 1, 110)], other_fee=True)
+        self.reconcile(week + 30)
+        self.assertIsNone(self.verified_week(week + 30))
+        self.assertIn("Без оценки комиссий", self.weekly(week + 30))
+        for symbol, account in (("BTC/EUR", "acct"), ("ETH/USDT", "other")):
+            for fill in (Fill("100", "100", "buy", Decimal(1), Decimal(100), Decimal(0), "", week + 2),
+                         Fill("101", "101", "sell", Decimal(1), Decimal(104), Decimal(0), "", week + 20)):
+                self.ledger.bind("owner", symbol, 2, "okx", symbol, account, fill.side, [fill])
+            self.reconcile(week + 30)
+            self.assertIsNone(self.verified_week(week + 30))
+            self.assertIn("В других валютах" if account == "acct" else "разным аккаунтам", self.weekly(week + 30))

@@ -300,7 +300,9 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(pending_start.wake)
             self.assertEqual(pending_start.keyboard.keyboard[0][0].text, "Начать")
             self.assertTrue(ready.wake)
-            self.assertIn("/day", {button.text for row in ready.keyboard.keyboard for button in row})
+            self.assertTrue({"/week", "/day", "/12h"} <= {
+                button.text for row in ready.keyboard.keyboard for button in row
+            })
 
             expensive = InstrumentRules("okx", "BTC/USDT", "BTC-USDT", "BTC", "USDT", Decimal("0.01"),
                                         Decimal("0.001"), Decimal("0.001"), None, min_notional=Decimal(20))
@@ -327,6 +329,9 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(pending)
             stopped = await assistant.handle(9, "/stop", as_of=STAMP + 1)
             assert stopped is not None
+            self.assertTrue({"/week", "/day", "/12h"} <= {
+                button.text for row in stopped.keyboard.keyboard for button in row
+            })
             self.assertIn("+3.5000 USDT (+4.67%", stopped.text)
             self.assertIn("непроданных покупок 7.0000 USDT", stopped.text)
             fills.report.assert_awaited_once_with(start=STAMP, end=STAMP + 1)
@@ -368,8 +373,8 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.text, "Итог окна")
             selected = sessions.reportable(ROUTE, as_of=STAMP + 62, session_id=older.id)
             window_report.assert_called_once_with(selected, as_of=STAMP + 62)
-            self.assertIn(("/12h", "/stop"), tuple(tuple(button.text for button in row)
-                                                     for row in result.keyboard.keyboard))
+            self.assertIn(("/day", "/12h", "/stop"), tuple(tuple(button.text for button in row)
+                                                            for row in result.keyboard.keyboard))
 
     async def test_old_session_report_uses_its_venue_and_can_include_position_summary(self):
         with TemporaryDirectory() as root:

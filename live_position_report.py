@@ -22,10 +22,11 @@ from live_execution_ledger import (
 from live_execution_quality import execution_detail_lines
 from live_session import (
     _MOSCOW_TIME,
-    DAILY_CONTINUATION_PERCENT,
-    DAILY_PROFIT_TARGETS,
+    WEEKLY_CONTINUATION_PERCENT,
+    WEEKLY_PROFIT_TARGET,
     Session,
     SessionJournal,
+    moscow_week_start,
 )
 from live_session_pnl import RealizedFlow, calculate_pnl
 from live_telegram import MARKET_CHART_SOURCE
@@ -37,8 +38,8 @@ _SESSION_WINDOW_SECONDS = 12 * 60 * 60
 _WINDOW_MARK_MAX_AGE = 20
 
 
-def _plain(value: Decimal, *, signed: bool = False) -> str:
-    text = f"{value:+.8g}" if signed else f"{value:.8g}"
+def _plain(value: Decimal, *, signed: bool = False, exact: bool = False) -> str:
+    text = format(value, ("+" if signed else "") + ("f" if exact else ".8g"))
     return text.rstrip("0").rstrip(".") if "." in text and "e" not in text else text
 
 
@@ -360,7 +361,7 @@ def position_statistics(
     return "\n".join(lines)
 
 
-def _daily_sync_current(
+def _sync_current(
     db: Connection, route: str, venue: str, account: str, *, as_of: float, latest_sale: float,
 ) -> bool:
     sync = db.execute("""
@@ -382,8 +383,8 @@ def _daily_sync_current(
 
 
 @dataclass
-class _DailySales:
-    day: float
+class _Sales:
+    start: float
     budget: Decimal | None
     account_count: int
     exact: list[RealizedFlow]
@@ -392,35 +393,64 @@ class _DailySales:
     other_quotes: int
     sold: int
     current: bool
+    opened: int
+    carried: int
 
     @property
     def complete(self) -> bool:
-        return self.current and not (self.missing or self.estimated or self.other_quotes) and len(self.exact) == self.sold
+        return (self.current and not (self.missing or self.estimated or self.other_quotes or self.opened or self.carried)
+                and len(self.exact) == self.sold)
 
     @property
     def net(self) -> Decimal:
         return sum((flow.amount for flow in self.exact), _ZERO)
 
+    @property
+    def verified(self) -> tuple[Decimal, Decimal] | None:
+        if self.budget is None or not self.sold or not self.complete:
+            return None
+        return self.budget, self.net
 
-def _daily_sales(ledger: ExecutionLedger, route: str, *, venue: str, as_of: float, db: Connection) -> _DailySales:
-    day = moscow_day_start(as_of)
+
+def _sales(
+    ledger: ExecutionLedger, route: str, *, venue: str, as_of: float, weekly: bool, db: Connection | None = None,
+) -> _Sales:
+    if db is None:
+        with closing(ledger.connect()) as connection, connection:
+            connection.execute("BEGIN")
+            return _sales(ledger, route, venue=venue, as_of=as_of, weekly=weekly, db=connection)
+    start = moscow_week_start(as_of) if weekly else moscow_day_start(as_of)
     accounts: set[str] = set()
     exact: list[RealizedFlow] = []
     estimated: list[RealizedFlow] = []
-    missing = other_quotes = sold = 0
-    latest_sale = day
-    budget = SessionJournal.first_budget(db, route, venue, start=day, end=as_of)
-    for position in ledger.positions(route, venue=venue, closed_since=day, db=db):
+    missing = other_quotes = sold = opened = carried = 0
+    latest_sale = start
+    orders_complete = True
+    budget = SessionJournal.first_budget(db, route, venue, start=start, end=as_of)
+    if budget is not None and (not budget.is_finite() or budget <= _ZERO):
+        budget = None
+    for position in ledger.positions(route, venue=venue, closed_since=start, db=db):
         fills = [Fill.from_record(row) for row in ledger.records(route, position.signal, db=db)]
         fills = [fill for fill in fills if fill.stamp <= as_of]
-        sales = [fill.stamp for fill in fills if fill.side == "sell" and fill.stamp >= day]
+        sales = [fill.stamp for fill in fills if fill.side == "sell" and fill.stamp >= start]
+        base, quote = position.symbol.split("/")
+        if weekly:
+            # A position may already be closed in storage but still open at the report cutoff.
+            is_open = _open_quantity(fills, base) > _ZERO
+            from_previous_week = bool(sales) and any(fill.stamp < start for fill in fills)
+            opened += is_open
+            carried += from_previous_week
+            if is_open or from_previous_week:
+                # Partial sales and gains on inventory with no Monday valuation cannot certify this week.
+                continue
+            if sales and ledger.linked_orders(route, position.signal, pending_only=True, db=db):
+                orders_complete = False
         if not sales:
             continue
         count = len(sales)
         latest_sale = max(latest_sale, max(sales))
         sold += count
         accounts.add(position.account)
-        base, quote = position.symbol.split("/")
         if quote != "USDT":
             other_quotes += count
             continue
@@ -429,14 +459,14 @@ def _daily_sales(ledger: ExecutionLedger, route: str, *, venue: str, as_of: floa
             missing += count
             continue
         bucket = estimated if _foreign_fee(fills, base, quote) else exact
-        bucket.extend(flow for flow in value.flows if day <= flow.stamp <= as_of)
-    current = len(accounts) == 1 and _daily_sync_current(
+        bucket.extend(flow for flow in value.flows if start <= flow.stamp <= as_of)
+    current = orders_complete and len(accounts) == 1 and _sync_current(
         db, route, venue, next(iter(accounts)), as_of=as_of, latest_sale=latest_sale,
     )
 
-    return _DailySales(
-        day=day, budget=budget, account_count=len(accounts), exact=exact, estimated=estimated,
-        missing=missing, other_quotes=other_quotes, sold=sold, current=current,
+    return _Sales(
+        start=start, budget=budget, account_count=len(accounts), exact=exact, estimated=estimated,
+        missing=missing, other_quotes=other_quotes, sold=sold, current=current, opened=opened, carried=carried,
     )
 
 
@@ -444,60 +474,95 @@ def verified_daily_profit(
     ledger: ExecutionLedger, route: str, *, venue: str, as_of: float, db: Connection | None = None,
 ) -> tuple[Decimal, Decimal] | None:
     """Return the first budget and verified net realized USDT profit for a configured Read venue."""
-    if db is None:
-        with closing(ledger.connect()) as connection, connection:
-            connection.execute("BEGIN")
-            return verified_daily_profit(ledger, route, venue=venue, as_of=as_of, db=connection)
-    sales = _daily_sales(ledger, route, venue=venue, as_of=as_of, db=db)
-    budget = sales.budget
-    if budget is None or not budget.is_finite() or budget <= _ZERO or not sales.complete or not sales.sold:
-        return None
-    return budget, sales.net
+    return _sales(ledger, route, venue=venue, as_of=as_of, weekly=False, db=db).verified
+
+
+def verified_weekly_profit(
+    ledger: ExecutionLedger, route: str, *, venue: str, as_of: float, db: Connection | None = None,
+) -> tuple[Decimal, Decimal] | None:
+    """Return one weekly starting budget and net USDT profit on fully reconciled, closed trades."""
+    return _sales(ledger, route, venue=venue, as_of=as_of, weekly=True, db=db).verified
 
 
 def daily_target_report(
     ledger: ExecutionLedger, route: str, *, venue: str, as_of: float, read_configured: bool,
 ) -> str:
-    """Compare the day's net linked sales with targets on the first venue session's budget."""
+    """Describe linked sales today, including sales of earlier inventory."""
+    sales = _sales(ledger, route, venue=venue, as_of=as_of, weekly=False)
+    date = datetime.fromtimestamp(sales.start, _MOSCOW_TIME).strftime("%d.%m.%Y")
+    lines = [f"📊 {venue.upper()} · {date} МСК"]
+    if sales.budget is not None:
+        lines.append(f"Дневной бюджет первой сессии {_plain(sales.budget)} USDT.")
+    else:
+        lines.append("Для расчёта процента нужен бюджет первой подтверждённой сессии за сегодня.")
+    lines.extend(_sales_lines(sales, venue, read_configured=read_configured, weekly=False))
+    return "\n".join(lines)
+
+
+def weekly_target_report(
+    ledger: ExecutionLedger, route: str, *, venue: str, as_of: float, read_configured: bool,
+) -> str:
+    """Report closed linked trades since Moscow Monday, with no wallet-wide return claim."""
     with closing(ledger.connect()) as db, db:
         db.execute("BEGIN")
-        sales = _daily_sales(ledger, route, venue=venue, as_of=as_of, db=db)
-        reached = SessionJournal.daily_target_level(db, route, venue, day_start=sales.day)
-
-    date = datetime.fromtimestamp(sales.day, _MOSCOW_TIME).strftime("%d.%m.%Y")
-    lines = [f"📊 {venue.upper()} · {date} МСК"]
-    budget = sales.budget
-    if budget is not None:
-        lines.append(f"Дневной бюджет первой сессии {_plain(budget)} USDT.")
-        goals = " · ".join(f"+{rate:.0%} = {_plain(budget * rate)} USDT" for rate in DAILY_PROFIT_TARGETS)
-        lines.append(f"Пороги чистого результата · {goals}.")
+        sales = _sales(ledger, route, venue=venue, as_of=as_of, weekly=True, db=db)
+        reached = SessionJournal.weekly_target_level(db, route, venue, week_start=sales.start)
+    date = datetime.fromtimestamp(sales.start, _MOSCOW_TIME).strftime("%d.%m.%Y")
+    lines = [
+        f"📊 {venue.upper()} · Неделя с {date} 00:00 МСК",
+        "Итог по закрытым привязанным сделкам в USDT. Доходность всего кошелька не рассчитывается.",
+    ]
+    target = f"Недельная цель +{WEEKLY_CONTINUATION_PERCENT}%"
+    if sales.budget is not None:
+        lines.append(f"Бюджет первой сессии недели {_plain(sales.budget, exact=True)} USDT.")
+        lines.append(f"{target} = {_plain(sales.budget * WEEKLY_PROFIT_TARGET, exact=True)} USDT.")
     else:
-        lines.append("Для ориентира нужен бюджет первой подтверждённой сессии за сегодня.")
+        lines.append(f"{target}. Нужен бюджет первой подтверждённой сессии недели.")
+    lines.append(f"Открытых позиций {sales.opened}.")
+    if sales.carried:
+        lines.append(f"Продажи по позициям с прошлых недель исключены. Таких позиций {sales.carried}.")
+    lines.extend(_sales_lines(sales, venue, read_configured=read_configured, weekly=True))
+    verified = sales.verified if read_configured else None
+    if verified is not None:
+        budget, net = verified
+        gap = budget * WEEKLY_PROFIT_TARGET - net
+        if gap <= 0:
+            lines.append(f"{target} достигнута.")
+        else:
+            if reached >= WEEKLY_CONTINUATION_PERCENT:
+                lines.append(f"{target} была достигнута ранее.")
+            lines.append(f"До цели осталось {_plain(gap, exact=True)} USDT.")
+    elif sales.carried:
+        lines.append("Из-за переноса позиций нельзя подтвердить результат за эту неделю.")
+    elif sales.opened:
+        lines.append("Для подтверждения цели нужно закрыть все привязанные позиции и сверить исполнения.")
+    return "\n".join(lines)
+
+
+def _sales_lines(sales: _Sales, venue: str, *, read_configured: bool, weekly: bool) -> list[str]:
+    lines = []
     if not read_configured:
         if venue in SUPPORTED_EXCHANGES:
             lines.append("Подключи Read выбранной биржи для проверки исполнений.")
         else:
             lines.append("На этой бирже доступны публичные данные. Сверка исполнений недоступна.")
-    if reached >= DAILY_CONTINUATION_PERCENT:
-        lines.append(f"Дневная цель +{DAILY_CONTINUATION_PERCENT}% была достигнута.")
     if not sales.sold:
-        return "\n".join((*lines, "Привязанных продаж за сегодня пока нет."))
+        lines.append("Закрытых сделок в расчёте за неделю пока нет." if weekly
+                     else "Привязанных продаж за сегодня пока нет.")
+        return lines
     if sales.account_count != 1:
-        return "\n".join((*lines, "Продажи относятся к разным аккаунтам. Нужен отдельный итог по каждому."))
+        lines.append("Продажи относятся к разным аккаунтам. Нужен отдельный итог по каждому.")
+        return lines
     complete = read_configured and sales.complete
     if sales.exact:
         net = sales.net
         label = "привязанных" if complete else "известных"
-        lines.append(f"Чистый итог {label} продаж {_plain(net, signed=True)} USDT · {len(sales.exact)} из {sales.sold} исп.")
-        if complete and budget is not None:
-            percent = (net / budget * 100).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
-            lines.append(f"{percent:+.2f}% от дневного бюджета.")
-            for rate in DAILY_PROFIT_TARGETS:
-                gap = budget * rate - net
-                if gap <= 0:
-                    lines.append(f"Порог +{rate:.0%} достигнут.")
-                else:
-                    lines.append(f"До +{rate:.0%} осталось {_plain(gap)} USDT.")
+        amount = _plain(net, signed=True, exact=weekly)
+        lines.append(f"Чистый итог {label} продаж {amount} USDT · {len(sales.exact)} из {sales.sold} исп.")
+        if complete and sales.budget is not None:
+            percent = (net / sales.budget * 100).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+            basis = "бюджета первой сессии недели" if weekly else "дневного бюджета"
+            lines.append(f"{percent:+.2f}% от {basis}.")
     if sales.estimated:
         lines.append(f"Продажи с оценкой комиссии ≈{_plain(sum((f.amount for f in sales.estimated), _ZERO), signed=True)} USDT.")
     if sales.missing:
@@ -506,9 +571,7 @@ def daily_target_report(
         lines.append(f"В других валютах котировки {sales.other_quotes} исп.")
     if not sales.current:
         lines.append("Сверка исполнений неполная или устарела.")
-    if not complete:
-        lines.append("Для вывода о достижении ориентира нужны полные данные.")
-    return "\n".join(lines)
+    return lines
 
 
 def record_session_window_mark(
@@ -545,12 +608,11 @@ def session_window_report(
     date_format = "%d.%m %H:%M"
     start_text = datetime.fromtimestamp(start, _MOSCOW_TIME).strftime(date_format)
     cutoff_text = datetime.fromtimestamp(cutoff, _MOSCOW_TIME).strftime(date_format)
-    goal = budget * DAILY_PROFIT_TARGETS[-1]
     duration_minutes = int((cutoff - start) // 60)
     lines = [
         f"📊 12 часов · {venue.upper()} · сессия №{session.id}",
         f"{start_text} — {cutoff_text} МСК · {duration_minutes // 60} ч {duration_minutes % 60:02d} мин.",
-        f"Бюджет на старте {_plain(budget)} USDT · цель +{DAILY_CONTINUATION_PERCENT}% = {_plain(goal)} USDT.",
+        f"Бюджет на старте {_plain(budget)} USDT.",
     ]
     if cutoff < deadline:
         lines.append("Сессия завершена раньше 12 часов." if cutoff == end else "Окно ещё продолжается.")
@@ -611,7 +673,7 @@ def session_window_report(
             if snapshot is not None and Decimal(snapshot["quantity"]) == quantity:
                 mark_values.append(Decimal(snapshot["proceeds"]) - value.open_cost)
         required_sync = cutoff if cutoff < as_of or cutoff == deadline or cutoff == end else last_sale
-        current = read_configured and len(accounts) == 1 and _daily_sync_current(
+        current = read_configured and len(accounts) == 1 and _sync_current(
             db, route, venue, next(iter(accounts)), as_of=as_of, latest_sale=required_sync,
         )
         execution = execution_detail_lines(
@@ -635,10 +697,6 @@ def session_window_report(
         if complete:
             percent = (net / budget * 100).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
             lines.append(f"{percent:+.2f}% от бюджета на старте.")
-            if net >= goal:
-                lines.append(f"Реализованный результат достиг +{DAILY_CONTINUATION_PERCENT}%.")
-            else:
-                lines.append(f"До цели осталось {_plain(goal - net)} USDT.")
     if estimated:
         estimate = sum((flow.amount for flow in estimated), _ZERO)
         lines.append(f"PnL продаж с оценкой комиссий ≈{_plain(estimate, signed=True)} USDT.")

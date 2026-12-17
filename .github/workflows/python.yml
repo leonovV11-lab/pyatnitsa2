@@ -20,6 +20,7 @@ jobs:
       - run: ruff check bot.py market.py market_evidence.py paper_ledger.py research.py strategies.py trade_reviewer.py official_news.py news_agent_team.py news_quant.py news_paper.py news_journal.py live_evidence.py live_market_check.py live_portfolio.py live_readiness.py live_reply_worker.py live_slots.py live_telegram.py live_delivery.py news_live.py tests
       - run: ruff check continuation_strategy.py research_rotation.py research_trade_flow.py research_basis.py market_sweep.py
       - run: ruff check early_strategy.py early_feeds.py early_monitor.py
+      - run: ruff check research_pullback.py research_session.py research_walkforward.py research_weekly.py
       - run: pyright
       - run: python -m compileall -q .
       - run: python -m unittest discover -s tests -v

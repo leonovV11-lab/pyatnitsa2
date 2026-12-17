@@ -1,6 +1,7 @@
 import math
 import unittest
 from dataclasses import replace
+
 from paper_arena100 import AGENTS, Snapshot, debate, predict, run_arena
 from paper_evidence_review import Evidence
 
@@ -48,7 +49,7 @@ class ArenaTests(unittest.TestCase):
         a=Snapshot("DEMO-A",data(),NOW,(news,),.35)
         b=replace(a,asset="DEMO-B",evidence=())
         results=run_arena([a,b],max_workers=2)
-        for asset,r in results.items():
+        for r in results.values():
             self.assertEqual(r["cast"],100)
             self.assertEqual(r["finished_forecasts"],100)
             self.assertLessEqual(len(r["finalists"]),10)

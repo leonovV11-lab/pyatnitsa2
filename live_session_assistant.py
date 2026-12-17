@@ -34,8 +34,8 @@ _SESSION_KEYS = {
     "duration": (("30м", "1ч", "2ч"), (CUSTOM_TIME_BUTTON, "/stop")),
     "holdings": ((HOLDINGS_NONE_BUTTON, HOLDINGS_SKIP_BUTTON), ("/stop",)),
     "confirm": ((START_BUTTON, EDIT_BUTTON), ("/stop",)),
-    "active": (("/status", "/pnl", "/day"), ("/12h", "/stop")),
-    "ended": (("/start", "/pnl", "/day"), ("/12h",)),
+    "active": (("/status", "/pnl", "/week"), ("/day", "/12h", "/stop")),
+    "ended": (("/start", "/pnl", "/week"), ("/day", "/12h")),
 }
 
 

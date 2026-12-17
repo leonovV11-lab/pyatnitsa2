@@ -1,7 +1,13 @@
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from paper_arena_telegram import HORIZON, STEP, arena_owner_reply, build_replay, closed_candles
+from paper_arena_telegram import (
+    HORIZON,
+    STEP,
+    arena_owner_reply,
+    build_replay,
+    closed_candles,
+)
 
 START = STEP * 100_000
 

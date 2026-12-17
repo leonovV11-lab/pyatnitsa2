@@ -10,9 +10,8 @@ from telegram import Bot, Update
 from telegram.constants import ChatType
 from telegram.error import Conflict, RetryAfter, TimedOut
 
-from live_account_risk import moscow_day_start
 from live_reply_worker import check_reply_transport, run_replies, run_trade_notices
-from live_session import SessionJournal
+from live_session import SessionJournal, moscow_week_start
 from live_session_assistant import SessionAssistant
 from live_trade_notices import TradeNotices
 from news_live import LiveJournal
@@ -32,9 +31,9 @@ def callback(update_id, code, *, user=CHAT_ID, target=None, message_id=MESSAGE_I
     return SimpleNamespace(update_id=update_id, callback_query=query, message=None)
 
 
-def goal_callback(update_id, action, session_id, day, **kwargs):
+def goal_callback(update_id, action, session_id, week, **kwargs):
     update = callback(update_id, "", **kwargs)
-    update.callback_query.data = f"goal:{action}:{session_id}:{int(day)}"
+    update.callback_query.data = f"wgoal:{action}:{session_id}:{int(week)}"
     return update
 
 
@@ -139,34 +138,78 @@ class LiveReplyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(db.execute("SELECT phase FROM live_sessions").fetchone()[0], "ended")
             self.assertEqual(TradeNotices(live.connect).health(ROUTE), {"sent": 1})
 
-    async def test_daily_goal_buttons_require_private_owner_current_day_and_session(self):
-        now = 1_800_000_000
-        day = moscow_day_start(now)
+    def weekly_session(self, folder, now):
+        live = LiveJournal(Path(folder) / "live.sqlite3")
+        journal = SessionJournal(live.connect)
+        for i, text in enumerate(("/start", "OKX, 100 USDT, 1ч", "Нет активов", "Начать"), 1):
+            journal.handle(ROUTE, i, text, as_of=now - 5 + i)
+        session = journal.active(ROUTE, as_of=now)
+        assert session is not None
+        self.bot.get_webhook_info.return_value = SimpleNamespace(url="")
+        return SessionAssistant(journal, ROUTE, None, live.telegram.count_session_sent), session
+
+    async def test_notices_reject_queued_daily_and_expired_weekly_goals_before_delivery(self):
+        now = int(moscow_week_start(1_800_000_000))
         with TemporaryDirectory() as folder:
-            live = LiveJournal(Path(folder) / "live.sqlite3")
-            journal = SessionJournal(live.connect)
-            journal.handle(ROUTE, 1, "/start", as_of=now - 4)
-            journal.handle(ROUTE, 2, "OKX, 100 USDT, 1ч", as_of=now - 3)
-            journal.handle(ROUTE, 3, "Нет активов", as_of=now - 2)
-            journal.handle(ROUTE, 4, "Начать", as_of=now - 1)
-            session = journal.active(ROUTE, as_of=now)
-            assistant = SessionAssistant(journal, ROUTE, None, live.telegram.count_session_sent)
+            assistant, session = self.weekly_session(folder, now)
+            notices = TradeNotices(assistant.journal.connect)
+            notices.enqueue(ROUTE, f"daily-target:okx:{now}:20", {"text": "old day"}, as_of=now)
+            notices.enqueue(ROUTE, f"weekly-target:okx:{now - 7 * 86400}:5", {"text": "old week"}, as_of=now - 5)
+            choice = f"wgoal:continue:{session.id}:{now}"
+            notices.enqueue(ROUTE, f"weekly-target:okx:{now}:5",
+                            {"text": "current week", "choices": [("Да", choice)]}, as_of=now)
+            self.bot.send_message.return_value = SimpleNamespace(chat=chat(), message_id=42)
+            with (
+                patch("live_reply_worker.time.time", return_value=now),
+                patch("live_reply_worker.asyncio.sleep", new=AsyncMock(side_effect=asyncio.CancelledError)),
+                patch("live_reply_worker.emit"),
+                self.assertRaises(asyncio.CancelledError),
+            ):
+                await run_trade_notices(self.bot, CHAT_ID, assistant, notices)
+            self.bot.send_message.assert_awaited_once()
+            message = self.bot.send_message.await_args.kwargs
+            self.assertEqual(message["text"], "current week")
+            self.assertEqual(message["reply_markup"].inline_keyboard[0][0].callback_data, choice)
+            self.assertEqual(notices.health(ROUTE), {"rejected": 2, "sent": 1})
+
+    async def test_weekly_goal_buttons_require_private_owner_current_week_session_and_verified_target(self):
+        now = 1_800_000_000
+        week = moscow_week_start(now)
+        with TemporaryDirectory() as folder:
+            assistant, session = self.weekly_session(folder, now)
+            journal = assistant.journal
             positions = AsyncMock()
-            self.bot.get_webhook_info.return_value = SimpleNamespace(url="")
+            with closing(journal.connect()) as db, db:
+                db.executemany("INSERT INTO live_weekly_targets VALUES(?,?,?,?,?)", [
+                    ("other-route", "okx", week, 5, now),
+                    (ROUTE, "binance", week, 5, now),
+                    (ROUTE, "okx", week - 7 * 86400, 5, week - 60),
+                ])
 
             def updates(*, offset, **_):
                 if offset is None:
                     return [
-                        goal_callback(5, "stop", session.id, day, user=CHAT_ID + 1),
-                        goal_callback(6, "stop", session.id, day, target=chat(chat_type=ChatType.GROUP)),
-                        goal_callback(7, "stop", session.id, day - 86400),
-                        goal_callback(8, "stop", session.id + 1, day),
-                        goal_callback(9, "continue", session.id, day),
+                        goal_callback(5, "continue", session.id, week),
+                        goal_callback(6, "stop", session.id, week),
                     ]
-                if offset == 10:
+                if offset == 7:
+                    self.assertEqual(journal.active(ROUTE, as_of=now), session)
+                    with closing(journal.connect()) as db, db:
+                        db.execute("INSERT INTO live_weekly_targets VALUES(?,?,?,?,?)", (ROUTE, "okx", week, 5, now))
+                    legacy = goal_callback(11, "stop", session.id, week)
+                    legacy.callback_query.data = f"goal:stop:{session.id}:{int(week)}"
+                    return [
+                        goal_callback(7, "stop", session.id, week, user=CHAT_ID + 1),
+                        goal_callback(8, "stop", session.id, week, target=chat(chat_type=ChatType.GROUP)),
+                        goal_callback(9, "stop", session.id, week - 7 * 86400),
+                        goal_callback(10, "stop", session.id + 1, week),
+                        legacy,
+                        goal_callback(12, "continue", session.id, week),
+                    ]
+                if offset == 13:
                     self.assertEqual(journal.active(ROUTE, as_of=now), session)
                     self.assertFalse(self.wake.is_set())
-                    return [goal_callback(10, "stop", session.id, day), goal_callback(11, "stop", session.id, day)]
+                    return [goal_callback(13, "stop", session.id, week), goal_callback(14, "stop", session.id, week)]
                 raise asyncio.CancelledError
 
             self.bot.get_updates.side_effect = updates
@@ -177,17 +220,59 @@ class LiveReplyTests(unittest.IsolatedAsyncioTestCase):
             ):
                 await run_replies(self.bot, CHAT_ID, ROUTE, None, self.wake, assistant=assistant, positions=positions)
 
-            answers = [item.kwargs for item in self.bot.answer_callback_query.await_args_list]
-            self.assertEqual([item["callback_query_id"] for item in answers], ["q7", "q8", "q9", "q10", "q11"])
-            self.assertIn("недоступен", answers[0]["text"])
-            self.assertIn("другой сессии", answers[1]["text"])
-            self.assertIn("Продолжаю", answers[2]["text"])
-            self.assertIn("другой сессии", answers[4]["text"])
+            answers = {item.kwargs["callback_query_id"]: item.kwargs["text"]
+                       for item in self.bot.answer_callback_query.await_args_list}
+            self.assertEqual(list(answers), ["q5", "q6", "q9", "q10", "q11", "q12", "q13", "q14"])
+            self.assertIn("не подтверждено", answers["q5"])
+            self.assertIn("не подтверждено", answers["q6"])
+            self.assertIn("недоступен", answers["q9"])
+            self.assertIn("другой сессии", answers["q10"])
+            self.assertIn("недоступен", answers["q11"])
+            self.assertIn("Продолжаю", answers["q12"])
+            self.assertIn("другой сессии", answers["q14"])
             self.assertIsNone(journal.active(ROUTE, as_of=now))
             self.assertTrue(self.wake.is_set())
             self.bot.send_message.assert_awaited_once()
             self.assertIn("Сессия завершена", self.bot.send_message.await_args.kwargs["text"])
             positions.callback.assert_not_awaited()
+
+    async def test_week_change_during_acknowledgment_does_not_stop_session(self):
+        monday = moscow_week_start(1_800_000_000)
+        now = monday - 1
+        week = moscow_week_start(now)
+        with TemporaryDirectory() as folder:
+            assistant, session = self.weekly_session(folder, now)
+            with closing(assistant.journal.connect()) as db, db:
+                db.execute("INSERT INTO live_weekly_targets VALUES(?,?,?,?,?)", (ROUTE, "okx", week, 5, now))
+            self.bot.get_updates.side_effect = [[goal_callback(5, "stop", session.id, week)], asyncio.CancelledError]
+            with (
+                patch("live_reply_worker.time") as clock,
+                patch("live_reply_worker.emit"),
+                self.assertRaises(asyncio.CancelledError),
+            ):
+                clock.time.side_effect = [now, monday]
+                await run_replies(self.bot, CHAT_ID, ROUTE, None, self.wake, assistant=assistant)
+            self.assertEqual(assistant.journal.active(ROUTE, as_of=monday), session)
+            self.assertFalse(self.wake.is_set())
+            self.assertIn("Началась новая неделя", self.bot.send_message.await_args.kwargs["text"])
+
+    async def test_help_distinguishes_weekly_goal_from_day_and_session_reports(self):
+        with TemporaryDirectory() as folder:
+            assistant, _ = self.weekly_session(folder, 1_800_000_000)
+            positions = AsyncMock()
+            positions.command.return_value = None
+            self.bot.get_updates.side_effect = [[command(5, "/help")], asyncio.CancelledError]
+            with (
+                patch("live_reply_worker.time.time", return_value=1_800_000_000),
+                patch("live_reply_worker.emit"),
+                self.assertRaises(asyncio.CancelledError),
+            ):
+                await run_replies(self.bot, CHAT_ID, ROUTE, None, self.wake, assistant=assistant, positions=positions)
+            help_text = self.bot.send_message.await_args.kwargs["text"]
+            lines = {line.split()[0]: line for line in help_text.splitlines() if line.startswith("/")}
+            self.assertIn("недельной цели", lines["/week"])
+            self.assertNotIn("цел", lines["/day"])
+            self.assertIn("12 часов", lines["/12h"])
 
     async def test_technical_mode_answers_private_commands_without_processing_trade_replies(self):
         self.bot.get_webhook_info.return_value = SimpleNamespace(url="")

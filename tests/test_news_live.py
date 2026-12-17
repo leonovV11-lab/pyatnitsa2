@@ -16,7 +16,7 @@ import pandas as pd
 from live_delivery import TelegramPublisher
 from live_execution_ledger import ExecutionLedger
 from live_position_ops import PositionOperations
-from live_session import SessionJournal
+from live_session import SessionJournal, moscow_week_start
 from live_session_pnl import FillHistoryUnavailable
 from live_telegram import MARKET_CHART_SOURCE, DeliveryResult, _render
 from market import InstrumentRules, Market, MarketError, Quote
@@ -430,8 +430,9 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(journal.report()["technical_setups"], {"active": 10})
             publisher.flush.assert_awaited_once()
 
-    async def test_reaching_daily_targets_prompts_once_without_interrupting_entries(self):
+    async def test_verified_weekly_goal_prompts_once_without_interrupting_entries(self):
         now = datetime(2026, 12, 5, 20, 58, tzinfo=UTC).timestamp()
+        week = moscow_week_start(now)
         options = SimpleNamespace(venue="okx", symbols=["BTC/USDT"], history_file=None, team=False, budget=None)
         with TemporaryDirectory() as root:
             path = Path(root) / "live.sqlite3"
@@ -473,7 +474,7 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
 
             with (
                 patch("news_live.time.time", return_value=now),
-                patch("news_live.verified_daily_profit", return_value=None, create=True) as profit,
+                patch("news_live.verified_weekly_profit", return_value=None) as profit,
                 patch("news_live.fetch_discovery_news", new=AsyncMock(return_value=([], {}))),
                 patch("news_live.emit"),
                 source_fixture(monitor),
@@ -483,10 +484,10 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(notices.health("owner"), {})
                 scan.assert_awaited_once()
 
-                profit.return_value = (Decimal(100), Decimal(15))
+                profit.return_value = (Decimal(100), Decimal("4.999"))
                 await monitor.scan_once()
                 await monitor.scan_once()
-                self.assertEqual(notices.health("owner"), {"pending": 1})
+                self.assertEqual(notices.health("owner"), {})
                 self.assertEqual(scan.await_count, 3)
 
                 sent = issue(journal, "BTC/USDT", active)
@@ -500,7 +501,12 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
                 pending = issue(journal, "SOL/USDT", active)
                 self.assertIsNotNone(pending)
 
-                profit.return_value = (Decimal(100), Decimal("19.99"))
+                profit.return_value = (Decimal(100), Decimal(5))
+                with (
+                    patch.object(notices, "enqueue", side_effect=RuntimeError("storage failure")),
+                    self.assertRaisesRegex(RuntimeError, "storage failure"),
+                ):
+                    monitor.update_weekly_target(active, as_of=now)
                 await monitor.scan_once()
                 self.assertEqual(notices.health("owner"), {"pending": 1})
                 self.assertEqual(scan.await_count, 4)
@@ -508,18 +514,25 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
                 profit.return_value = (Decimal(100), Decimal(20))
                 await monitor.scan_once()
                 self.assertEqual(scan.await_count, 5)
-                self.assertEqual(notices.health("owner"), {"pending": 2})
+                self.assertEqual(notices.health("owner"), {"pending": 1})
                 self.assertIsNotNone(issue(journal, "XRP/USDT", active))
                 self.assertEqual(journal.telegram.claim_send("owner", now, session_only=True), pending)
 
             with closing(journal.connect()) as db:
                 states = dict(db.execute("SELECT symbol, status FROM live_setups"))
                 self.assertEqual(set(states.values()), {"active"})
+                self.assertEqual(sessions.weekly_target_level(db, "owner", "okx", week_start=week), 5)
                 notice = json.loads(db.execute(
-                    "SELECT payload FROM trade_notices WHERE identity LIKE 'daily-target:okx:%:20'",
+                    "SELECT payload FROM trade_notices WHERE route='owner' AND identity=?",
+                    (f"weekly-target:okx:{int(week)}:5",),
                 ).fetchone()[0])
+                self.assertIn("Недельная цель +5% достигнута", notice["text"])
+                self.assertIn("+5.00% от бюджета первой сессии недели", notice["text"])
                 self.assertIn("Продолжаем?", notice["text"])
-                self.assertEqual([choice[0] for choice in notice["choices"]], ["Да, продолжаем", "Нет, завершить"])
+                self.assertEqual(notice["choices"], [
+                    ["Да, продолжаем", f"wgoal:continue:{active.id}:{int(week)}"],
+                    ["Нет, завершить", f"wgoal:stop:{active.id}:{int(week)}"],
+                ])
 
             journal.telegram.finish_send(sending["id"], DeliveryResult("sent", message_id=11), now)
             self.assertIsNone(journal.telegram.claim_update("owner", now))
@@ -530,7 +543,7 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(second_session.id, active.id)
             with (
                 patch("news_live.time.time", return_value=now + 1),
-                patch("news_live.verified_daily_profit", return_value=(Decimal(100), Decimal(10)), create=True),
+                patch("news_live.verified_weekly_profit", return_value=(Decimal(100), Decimal(10))),
                 patch("news_live.fetch_discovery_news", new=AsyncMock(return_value=([], {}))),
                 patch("news_live.emit"),
                 source_fixture(monitor),
@@ -538,13 +551,23 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
             ):
                 await monitor.scan_once()
                 scan.assert_awaited_once()
-                self.assertEqual(notices.health("owner"), {"pending": 2})
+                self.assertEqual(notices.health("owner"), {"pending": 1})
                 self.assertIsNotNone(issue(journal, "DOT/USDT", second_session, now + 1))
 
             tomorrow = now + 120
             sessions.handle("owner", 20, "/stop", as_of=tomorrow)
             next_session = start_session(sessions, tomorrow, 21)
             self.assertIsNotNone(issue(journal, "ADA/USDT", next_session, tomorrow))
+            monday = tomorrow + 86400
+            with patch("news_live.verified_weekly_profit", return_value=(Decimal(100), Decimal(6))) as profit:
+                monitor.update_weekly_target(next_session, as_of=tomorrow)
+                monitor.update_weekly_target(next_session, as_of=monday)
+                profit.assert_not_called()
+                self.assertEqual(notices.health("owner"), {"pending": 1})
+                new_week = start_session(sessions, monday, 31)
+                monitor.update_weekly_target(new_week, as_of=monday)
+                profit.assert_called_once()
+                self.assertEqual(notices.health("owner"), {"pending": 2})
 
     async def test_connected_wallet_is_checked_before_cards_and_filters_unfunded_quotes(self):
         now = time.time()

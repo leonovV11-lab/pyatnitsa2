@@ -627,20 +627,30 @@ class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
             assert reply is not None
             self.assertIn("относится к другой сделке", reply.text)
 
-    async def test_day_uses_selected_venue_or_most_recent_session(self):
-        now = time.time()
+    async def test_day_and_week_use_selected_venue_or_most_recent_session(self):
+        now = 1_800_000_000
         with TemporaryDirectory() as folder:
             live = LiveJournal(Path(folder) / "live.sqlite3")
             sessions = SessionJournal(live.connect)
             start_session(sessions, "Binance", 1, now)
             markets = {venue: Market(None, venue) for venue in ("okx", "binance")}
             ops = PositionOperations(ExecutionLedger(live.connect), sessions, "owner", markets, {}, live.setup_current)
-            default = await ops.command("/day")
-            selected = await ops.command("/day OKX")
-            invalid = await ops.command("/day unlisted")
-            assert default is not None and selected is not None and invalid is not None
-            self.assertIn("BINANCE", default.text)
-            self.assertIn("+15% = 15 USDT · +20% = 20 USDT", default.text)
-            self.assertIn("OKX", selected.text)
-            self.assertIn("нужен бюджет первой подтверждённой сессии", selected.text)
-            self.assertIn("Укажи площадку", invalid.text)
+            with patch("live_position_ops.time.time", return_value=now + 1):
+                for command in ("/day", "/week"):
+                    default = await ops.command(command)
+                    selected = await ops.command(f"{command} OKX")
+                    invalid = await ops.command(f"{command} unlisted")
+                    extra = await ops.command(f"{command} OKX Binance")
+                    assert default is not None and selected is not None and invalid is not None and extra is not None
+                    self.assertIn("BINANCE", default.text)
+                    self.assertIn("100 USDT", default.text)
+                    if command == "/week":
+                        self.assertIn("+5%", default.text)
+                        self.assertIn("5 USDT", default.text)
+                    else:
+                        self.assertNotIn("цель", default.text.casefold())
+                        self.assertNotIn("порог", default.text.casefold())
+                    self.assertIn("OKX", selected.text)
+                    self.assertNotIn("100 USDT", selected.text)
+                    self.assertIn("Укажи площадку", invalid.text)
+                    self.assertIn(f"Формат {command}", extra.text)

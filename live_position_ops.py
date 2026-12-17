@@ -36,6 +36,7 @@ from live_position_report import (
     position_statistics,
     record_session_window_mark,
     session_window_report,
+    weekly_target_report,
 )
 from live_session import Session, SessionJournal
 from live_session_pnl import FillHistoryUnavailable
@@ -281,7 +282,7 @@ class PositionOperations:
                 choices.extend(((f"{venue.upper()} {symbol} · №{order} к {signal[:6]}", f"ps:s:{signal}:{order}"),
                                 (f"№{order} · другая сделка", f"ps:i:{signal}:{order}")))
             return PositionReply(text + ("\nЕсть продажи, требующие привязки." if choices else ""), tuple(choices))
-        if command in {"/stats", "/day"}:
+        if command in {"/stats", "/day", "/week"}:
             if len(words) > 2:
                 return PositionReply(f"Формат {command} OKX или {command} Binance.")
             now = time.time()
@@ -291,8 +292,9 @@ class PositionOperations:
                 venue = session.venue if session is not None else None
             if venue is None or venue not in self.markets:
                 return PositionReply(f"Укажи площадку. Например, {command} OKX.")
-            if command == "/day":
-                return PositionReply(daily_target_report(
+            if command in {"/day", "/week"}:
+                report = weekly_target_report if command == "/week" else daily_target_report
+                return PositionReply(report(
                     self.ledger, self.route, venue=venue, as_of=now, read_configured=venue in self.readers,
                 ))
             return PositionReply(f"📊 {venue.upper()}\n" + self._statistics(venue=venue))

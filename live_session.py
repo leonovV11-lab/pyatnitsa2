@@ -37,8 +37,8 @@ _BALANCE_FIELD = "Баланс"
 _BUDGET_LIMIT_MESSAGE = "Бюджет больше указанного остатка. Введи сумму в пределах остатка."
 _NO_FREE_USDT = ("На торговом счёте нет свободных USDT. "
                  "Если работаешь с другой валютой, укажи её остаток в пересчёте на USDT.")
-DAILY_PROFIT_TARGETS = (Decimal("0.15"), Decimal("0.20"))
-DAILY_CONTINUATION_PERCENT = int(DAILY_PROFIT_TARGETS[-1] * 100)
+WEEKLY_PROFIT_TARGET = Decimal("0.05")
+WEEKLY_CONTINUATION_PERCENT = int(WEEKLY_PROFIT_TARGET * 100)
 CUSTOM_TIME_BUTTON = "Своё время"
 START_BUTTON = "Начать"
 EDIT_BUTTON = "Изменить"
@@ -82,6 +82,13 @@ class SessionReply:
     venue_options: tuple[str, ...] = ()
     edit_options: bool = False
     wallet_checked: bool = False
+
+
+def moscow_week_start(as_of: float) -> float:
+    """Return Monday 00:00 Moscow time for the week containing as_of."""
+    local = datetime.fromtimestamp(as_of, _MOSCOW_TIME)
+    monday = local - timedelta(days=local.weekday())
+    return monday.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
 def venue_name(venue: str) -> str:
@@ -233,9 +240,9 @@ def _describe(session: Session | None) -> str:
             assert session.ends_at is not None
             target = datetime.fromtimestamp(session.ends_at, _MOSCOW_TIME)
             timing = f"до {target:%d.%m %H:%M} МСК"
-        low, high = DAILY_PROFIT_TARGETS
         return (f"{label} · спот · {timing}.\n{amounts}\n{_holdings_text(session)}\n"
-                f"Дневные пороги · +{low:.0%} и +{high:.0%} от дневного бюджета · /day.\nНачинаем?")
+                f"Цель на неделю · +{WEEKLY_PROFIT_TARGET:.0%} от бюджета первой сессии недели "
+                f"на {label}. Итог за неделю — /week.\nНачинаем?")
     assert session.ends_at is not None and session.budget is not None
     deadline = datetime.fromtimestamp(session.ends_at, _MOSCOW_TIME)
     return (f"Сессия на {label} активна до {deadline:%d.%m %H:%M} МСК. "
@@ -259,10 +266,10 @@ class SessionJournal:
                 CREATE INDEX IF NOT EXISTS live_sessions_route_id ON live_sessions(route, id DESC);
                 CREATE INDEX IF NOT EXISTS live_sessions_due ON live_sessions(route, ends_at)
                     WHERE phase='active';
-                CREATE TABLE IF NOT EXISTS live_daily_targets (
-                    route TEXT NOT NULL, venue TEXT NOT NULL, day_start REAL NOT NULL,
+                CREATE TABLE IF NOT EXISTS live_weekly_targets (
+                    route TEXT NOT NULL, venue TEXT NOT NULL, week_start REAL NOT NULL,
                     percent INTEGER NOT NULL, reached_at REAL NOT NULL,
-                    PRIMARY KEY (route, venue, day_start)
+                    PRIMARY KEY (route, venue, week_start)
                 );
                 CREATE TABLE IF NOT EXISTS live_session_updates (
                     route TEXT NOT NULL, update_id INTEGER NOT NULL, processed_at REAL NOT NULL,
@@ -295,10 +302,10 @@ class SessionJournal:
         return session if session is not None and session.phase == "active" else None
 
     @staticmethod
-    def daily_target_level(db: Connection, route: str, venue: str, *, day_start: float) -> int:
+    def weekly_target_level(db: Connection, route: str, venue: str, *, week_start: float) -> int:
         row = db.execute(
-            "SELECT percent FROM live_daily_targets WHERE route=? AND venue=? AND day_start=?",
-            (route, venue, day_start),
+            "SELECT percent FROM live_weekly_targets WHERE route=? AND venue=? AND week_start=?",
+            (route, venue, week_start),
         ).fetchone()
         return int(row[0]) if row is not None else 0
 
