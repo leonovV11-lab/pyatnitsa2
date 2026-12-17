@@ -20,6 +20,8 @@
     "research_weekly_retest.py",
     "research_weekly_choice.py",
     "research_weekly_rescan.py",
+    "research_weekly_factors.py",
+    "research_factor_replay.py",
     "trade_reviewer.py",
     "official_news.py",
     "official_bls.py",
