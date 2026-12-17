@@ -32,6 +32,8 @@ class Leader:
     score: float
     price: float
     distance: float
+    signal_bar: int = 0
+    invalidation: float | None = None
 
 
 def _validate(bars: Sequence[Hour], start: int, n: int) -> None:
@@ -77,8 +79,8 @@ def select(history: Mapping[str, Sequence[Hour]], *, decision: int) -> tuple[lis
 
 
 def _size(idea: Leader, rule: InstrumentRules, prior: Hour, price: float,
-          costs: Costs, benchmark: bool) -> tuple[D, D, D]:
-    if rule.symbol != idea.symbol or rule.venue != "okx" or rule.quote != "USDT":
+          costs: Costs, benchmark: bool, venue: str = "okx") -> tuple[D, D, D]:
+    if rule.symbol != idea.symbol or rule.venue != venue or rule.quote != "USDT":
         raise ValueError("Unexpected instrument")
     entry = costs.buy(price, rule.tick_size)
     unit = entry * (1 + costs.fee)
@@ -98,7 +100,8 @@ def _size(idea: Leader, rule: InstrumentRules, prior: Hour, price: float,
 
 def simulate(ideas: Sequence[Leader], bars: Mapping[str, Sequence[Hour]],
              rules: Mapping[str, InstrumentRules], *, decision: int, stress: bool = False,
-             benchmark: bool = False) -> dict:
+             benchmark: bool = False, venue: str = "okx", confirmed_trail: bool = False,
+             extra_cost: bool = False, extra_delay: bool = False) -> dict:
     """Fixed weekly principal. One batch, no borrowing or reinvestment within a week."""
     if len(ideas) > 5 or len({i.symbol for i in ideas}) != len(ideas):
         raise ValueError("One basket of at most five distinct assets")
@@ -107,8 +110,10 @@ def simulate(ideas: Sequence[Leader], bars: Mapping[str, Sequence[Hour]],
     if decision % 86400 or datetime.fromtimestamp(decision, UTC).weekday() != 0:
         raise ValueError("Invalid decision time")
     # All order delays are in whole four-hour bars. Costs supplies only price and fee arithmetic.
-    lag = 2 if stress else 1
-    costs = Costs(fee=D("0.004"), impact=D("0.003")) if stress else Costs()
+    if venue not in {"okx", "binance"}:
+        raise ValueError("Unsupported spot market")
+    lag = 2 if stress or extra_delay else 1
+    costs = Costs(fee=D("0.004"), impact=D("0.003")) if stress or extra_cost else Costs()
     cash = BUDGET
     equity = [BUDGET] * 41
     trades = []
@@ -117,12 +122,26 @@ def simulate(ideas: Sequence[Leader], bars: Mapping[str, Sequence[Hour]],
         tape = bars[idea.symbol]
         _validate(tape, decision, 42)
         rule = rules[idea.symbol]
-        opening = tape[lag]
+        index = idea.signal_bar + lag
+        if idea.signal_bar < 0 or index >= 40 or (not benchmark and not 0 < idea.distance < 1):
+            raise ValueError("Invalid signal time or stop")
+        opening = tape[index]
+        # A confirmed order can become stale before manual execution. The
+        # opening bar's low is still unknown at the intended purchase price.
+        if idea.invalidation is not None:
+            if not 0 < idea.invalidation < idea.price:
+                raise ValueError("Invalid pre-entry floor")
+            waiting = tape[idea.signal_bar:index]
+            if opening.open <= idea.invalidation or any(
+                b.base_volume > 0 and b.low <= idea.invalidation for b in waiting
+            ):
+                rejected["invalidated_before_entry"] += 1
+                continue
         if not opening.base_volume:
             rejected["no_print"] += 1
             continue
         try:
-            buy, qty, paid = _size(idea, rule, tape[lag - 1], opening.open, costs, benchmark)
+            buy, qty, paid = _size(idea, rule, tape[index - 1], opening.open, costs, benchmark, venue)
         except MarketError as exc:
             rejected[str(exc)] += 1
             continue
@@ -135,10 +154,11 @@ def simulate(ideas: Sequence[Leader], bars: Mapping[str, Sequence[Hour]],
         reason = "week_end"
         peak = float(buy)
         stop = peak * (1 - idea.distance)
+        floor = stop
         sold = None
         proceeds = ZERO
         thin = qty > D(str(opening.base_volume)) / 20
-        for i in range(lag, 41):
+        for i in range(index, 41):
             bar = tape[i]
             if sold is None:
                 if i >= due and bar.base_volume > 0:
@@ -149,11 +169,13 @@ def simulate(ideas: Sequence[Leader], bars: Mapping[str, Sequence[Hour]],
                     proceeds = qty * costs.sell(bar.close, rule.tick_size) * (1 - costs.fee)
                     if not benchmark and bar.base_volume > 0 and due == 40:
                         # A bar cannot trigger a stop set by its own high.
-                        if bar.low <= stop and i + 1 + lag < 40:
+                        crossed = bar.low <= floor or (bar.close if confirmed_trail else bar.low) <= stop
+                        if crossed and i + 1 + lag < 40:
                             due = i + 1 + lag
                             reason = "stop"
-                        peak = max(peak, bar.high)
-                        stop = max(stop, peak * (1 - max(0.08, idea.distance)))
+                        peak = max(peak, bar.close if confirmed_trail else bar.high)
+                        if not confirmed_trail or peak >= float(buy) * (1 + idea.distance):
+                            stop = max(stop, peak * (1 - max(0.08, idea.distance)))
             equity[i] += proceeds - paid
         trades.append({"symbol": idea.symbol, "entry": opening.start, "exit": sold, "paid": float(paid),
                        "net": float(proceeds - paid), "reason": reason if sold else "marked", "thin": thin})
@@ -204,8 +226,10 @@ def _instrument(record: dict) -> InstrumentRules:
     return rule
 
 
-def run_study(folder: Path) -> dict:
-    """Replay the same calendar and execution rules for all three portfolios."""
+def load_panel(folder: Path, venue: str = "okx") -> tuple[dict, dict[str, InstrumentRules], dict[str, list[Hour]]]:
+    """Load one complete, checksummed spot panel with its venue-specific rules."""
+    if venue not in {"okx", "binance"}:
+        raise ValueError("Unsupported spot market")
     meta = json.loads((folder / "coverage.json").read_bytes())
 
     def checked(name: str, key: str) -> dict:
@@ -217,12 +241,21 @@ def run_study(folder: Path) -> dict:
     start, first, end = (meta[k] for k in ("start", "evaluation", "end"))
     if first - start != BAR * LOOKBACK or first >= end or (end - first) % WEEK:
         raise ValueError("Provide 28 days of history and only full weeks")
-    rules = {s: _instrument(record) for s, record in checked("okx-instrument-rules.json", "rules").items()}
-    panel = {s: [Hour(*r) for r in rows] for s, rows in checked("okx-4H.json", "spot").items()}
+    rules = {s: _instrument(record) for s, record in checked(f"{venue}-instrument-rules.json", "rules").items()}
+    panel = {s: [Hour(*r) for r in rows] for s, rows in checked(f"{venue}-4H.json", "spot").items()}
     if set(panel) != set(rules) or len(panel) != meta["requested"]:
         raise ValueError("Incomplete panel or trading rules")
     for bars in panel.values():
         _validate(bars, start, (end - start) // BAR)
+    if any(r.venue != venue or r.symbol != s or r.quote != "USDT" for s, r in rules.items()):
+        raise ValueError("Market metadata mismatch")
+    return meta, rules, panel
+
+
+def run_study(folder: Path) -> dict:
+    """Replay the same calendar and execution rules for all three portfolios."""
+    meta, rules, panel = load_panel(folder)
+    start, first, end = (meta[k] for k in ("start", "evaluation", "end"))
     decisions = []
     for now in range(first, end, WEEK):
         i = (now - start) // BAR
