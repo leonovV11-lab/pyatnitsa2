@@ -25,6 +25,8 @@
     "research_hourly_signals.py",
     "research_adaptive_week.py",
     "research_hourly_replay.py",
+    "research_carry.py",
+    "research_carry_replay.py",
     "trade_reviewer.py",
     "official_news.py",
     "official_bls.py",

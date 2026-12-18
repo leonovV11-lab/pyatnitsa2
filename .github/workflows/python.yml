@@ -23,6 +23,7 @@ jobs:
       - run: ruff check research_pullback.py research_session.py research_walkforward.py research_weekly.py research_weekly_retest.py research_weekly_choice.py
       - run: ruff check research_weekly_rescan.py research_weekly_factors.py research_factor_replay.py
       - run: ruff check research_hourly_signals.py research_adaptive_week.py research_hourly_replay.py
+      - run: ruff check research_carry.py research_carry_replay.py
       - run: pyright
       - run: python -m compileall -q .
       - run: python -m unittest discover -s tests -v
