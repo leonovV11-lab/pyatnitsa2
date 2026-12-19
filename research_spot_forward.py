@@ -26,6 +26,7 @@ from research_spot_portfolio import (
 )
 from research_spot_signals import HISTORY, RULES
 from research_spot_sources import FLOW, validate_daily
+from weekly_goal import WEEKLY_CONTINUATION_PERCENT
 
 PUBLIC = "https://data-api.binance.vision/api/v3/"
 VERSION = "btc-quote-84-v1"
@@ -124,6 +125,48 @@ def dataset(snapshot: dict) -> tuple[Tape, np.ndarray]:
     return tape, btc_flows(tape, raw)
 
 
+def weekly_review(ledger: dict) -> dict:
+    """Assess *every* complete week on starting NAV. A short tail never earns a pass."""
+    weeks, daily = ledger["weeks"], ledger["daily"]
+    if not weeks or not daily or len(weeks) != (len(daily)+6)//7:
+        raise ValueError("Missing daily or weekly records")
+    first = weeks[0]["start"]
+    if (first+10800) % DAY or datetime.fromtimestamp(first, MSK).weekday():
+        raise ValueError("Weeks must begin on Moscow Monday")
+    for i, row in enumerate(weeks):
+        length = min(len(daily)-i*7, 7)
+        if row["start"] != first+i*7*DAY or row.get("partial_days") != (length if length < 7 else None):
+            raise ValueError("Week or tail out of order")
+        previous = daily[i*7-1] if i else float(BUDGET)
+        if (row["start_nav"] != previous or row["end_nav"] != daily[i*7+length-1]
+                or not 0 < previous < float("inf") or not 0 < row["end_nav"] < float("inf")):
+            raise ValueError("Portfolio balance is discontinuous")
+        if (not np.isfinite(row["pct"]) or abs(row["pct"]-100*(row["end_nav"]/previous-1)) > 1e-8
+                or (length < 7 and row["hit"])
+                or (length == 7 and abs(row["pct"]-WEEKLY_CONTINUATION_PERCENT) > 1e-10
+                    and row["hit"] != (row["pct"] >= WEEKLY_CONTINUATION_PERCENT))):
+            raise ValueError("Return or target is inconsistent with equity")
+    full = weeks[:len(daily)//7]
+    missed = [w for w in full if not w["hit"]]
+    longest = current = 0
+    for row in full:
+        current = current+1 if row["hit"] else 0
+        longest = max(longest, current)
+    return {
+        "target_pct": WEEKLY_CONTINUATION_PERCENT,
+        "complete_weeks": len(full), "hits": len(full)-len(missed), "missed": len(missed),
+        "met_every_week": bool(full) and not missed, "longest_hit_streak": longest,
+        "first_missed_week": missed[0]["start"] if missed else None,
+        "positive_weeks": sum(w["pct"] > 0 for w in full),
+        "idle_weeks": sum(w["exposed"] == 0 for w in full),
+        "worst_week_pct": min((w["pct"] for w in full), default=None),
+        "best_week_pct": max((w["pct"] for w in full), default=None),
+        "completed_return_pct": 100*(full[-1]["end_nav"]/float(BUDGET)-1) if full else None,
+        "partial_days": len(daily) % 7, "model_entries": len(ledger["trades"]),
+        "estimated_return_pct": 100*(daily[-1]/float(BUDGET)-1), "drawdown_pct": ledger["drawdown"],
+    }
+
+
 def evaluate(snapshot: dict) -> dict:
     tape, quotes = dataset(snapshot)
     first, end = snapshot["first"], snapshot["end"]
@@ -136,15 +179,7 @@ def evaluate(snapshot: dict) -> dict:
         tests = {}
         for case in ("base", "stress"):
             item = simulate(tape, first, end, RULES["same_clock_scale"], plan, CASES[case], allow_partial=True)
-            full = [w for w in item["weeks"] if "partial_days" not in w]
-            summary = {
-                "complete_weeks": len(full), "hits": sum(w["hit"] for w in full),
-                "positive_weeks": sum(w["pct"] > 0 for w in full),
-                "completed_return_pct": 100*(full[-1]["end_nav"]/float(BUDGET)-1) if full else None,
-                "partial_days": item["weeks"][-1].get("partial_days", 0), "model_entries": len(item["trades"]),
-                "estimated_return_pct": 100*(item["daily"][-1]/float(BUDGET)-1), "drawdown_pct": item["drawdown"],
-            }
-            tests[case] = {"summary": summary, "ledger": item}
+            tests[case] = {"summary": weekly_review(item), "ledger": item}
         result["tests"][model] = tests
     return result
 

@@ -484,7 +484,9 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(notices.health("owner"), {})
                 scan.assert_awaited_once()
 
-                profit.return_value = (Decimal(100), Decimal("4.999"))
+                with closing(journal.connect()) as db, db:
+                    db.execute("INSERT INTO live_weekly_targets VALUES(?,?,?,?,?)", ("owner", "okx", week, 5, now - 60))
+                profit.return_value = (Decimal(100), Decimal("9.999"))
                 await monitor.scan_once()
                 await monitor.scan_once()
                 self.assertEqual(notices.health("owner"), {})
@@ -501,12 +503,19 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
                 pending = issue(journal, "SOL/USDT", active)
                 self.assertIsNotNone(pending)
 
-                profit.return_value = (Decimal(100), Decimal(5))
+                profit.return_value = (Decimal(100), Decimal("10.000"))
                 with (
                     patch.object(notices, "enqueue", side_effect=RuntimeError("storage failure")),
                     self.assertRaisesRegex(RuntimeError, "storage failure"),
                 ):
                     monitor.update_weekly_target(active, as_of=now)
+                with patch.object(notices, "enqueue", return_value=False):
+                    monitor.update_weekly_target(active, as_of=now)
+                with closing(journal.connect()) as db:
+                    self.assertEqual(tuple(db.execute(
+                        "SELECT percent,reached_at FROM live_weekly_targets WHERE route='owner' AND venue='okx'",
+                    ).fetchone()), (5, now - 60))
+                self.assertEqual(notices.health("owner"), {})
                 await monitor.scan_once()
                 self.assertEqual(notices.health("owner"), {"pending": 1})
                 self.assertEqual(scan.await_count, 4)
@@ -521,17 +530,18 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
             with closing(journal.connect()) as db:
                 states = dict(db.execute("SELECT symbol, status FROM live_setups"))
                 self.assertEqual(set(states.values()), {"active"})
-                self.assertEqual(sessions.weekly_target_level(db, "owner", "okx", week_start=week), 5)
+                self.assertEqual(sessions.weekly_target_level(db, "owner", "okx", week_start=week), 10)
+                self.assertEqual(db.execute("SELECT reached_at FROM live_weekly_targets").fetchone()[0], now)
                 notice = json.loads(db.execute(
                     "SELECT payload FROM trade_notices WHERE route='owner' AND identity=?",
-                    (f"weekly-target:okx:{int(week)}:5",),
+                    (f"weekly-target:okx:{int(week)}:10",),
                 ).fetchone()[0])
-                self.assertIn("Недельная цель +5% достигнута", notice["text"])
-                self.assertIn("+5.00% от бюджета первой сессии недели", notice["text"])
+                self.assertIn("Недельная цель +10% достигнута", notice["text"])
+                self.assertIn("+10.00% от бюджета первой сессии недели", notice["text"])
                 self.assertIn("Продолжаем?", notice["text"])
                 self.assertEqual(notice["choices"], [
-                    ["Да, продолжаем", f"wgoal:continue:{active.id}:{int(week)}"],
-                    ["Нет, завершить", f"wgoal:stop:{active.id}:{int(week)}"],
+                    ["Да, продолжаем", f"wgoal:continue:{active.id}:{int(week)}:10"],
+                    ["Нет, завершить", f"wgoal:stop:{active.id}:{int(week)}:10"],
                 ])
 
             journal.telegram.finish_send(sending["id"], DeliveryResult("sent", message_id=11), now)
@@ -559,7 +569,7 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
             next_session = start_session(sessions, tomorrow, 21)
             self.assertIsNotNone(issue(journal, "ADA/USDT", next_session, tomorrow))
             monday = tomorrow + 86400
-            with patch("news_live.verified_weekly_profit", return_value=(Decimal(100), Decimal(6))) as profit:
+            with patch("news_live.verified_weekly_profit", return_value=(Decimal(100), Decimal(11))) as profit:
                 monitor.update_weekly_target(next_session, as_of=tomorrow)
                 monitor.update_weekly_target(next_session, as_of=monday)
                 profit.assert_not_called()

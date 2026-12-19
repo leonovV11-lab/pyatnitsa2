@@ -246,11 +246,21 @@ class SpotBookTests(unittest.TestCase):
         once = run_book(market(), signals, replace(rule, once=True))
         self.assertEqual(once["trades"], [first])
 
+    def test_monday_sale_is_exposure_before_the_fill_even_with_no_new_buys(self):
+        tape = market(3)
+        tape.bars[p.MORNING, 8, 0] = 90
+        result = run_book(tape, {7: BUY_A, 8: FLAT})
+        bought, sold, idle = result["weeks"]
+        self.assertEqual([row["exposed"] for row in (bought, sold, idle)], [1, 1, 0])
+        self.assertEqual((sold["entries"], sold["exits"], sold["pct"]), (0, 1, -10))
+        swapped = run_book(tape, {7: BUY_A, 8: p.Decision((1,), ()), 9: FLAT})
+        self.assertEqual(swapped["weeks"][1]["exposed"], 2)
+
     def test_carry_marks_each_week_without_resetting_units_or_return_denominator(self):
         tape = market(2)
         tape.bars[p.CLOSE, 1:8, 0] = 110
         tape.bars[p.CLOSE, 8, 0] = 88
-        tape.bars[p.CLOSE, 9:, 0] = 115
+        tape.bars[p.CLOSE, 9:, 0] = 120
         result = run_book(tape, {1: BUY_A, 8: p.Decision((0,), (0,))})
         first, last = result["weeks"]
         (trade,) = result["trades"]
@@ -265,12 +275,13 @@ class SpotBookTests(unittest.TestCase):
         self.assertEqual(
             (first["net"], first["end_nav"], last["start_nav"]), (100, 1100, 1100)
         )
-        self.assertAlmostEqual(last["pct"], 100 * 50 / 1100)
+        self.assertTrue(first["hit"])
+        self.assertAlmostEqual(last["pct"], 100 * 100 / 1100)
         self.assertEqual(
-            (last["hit"], last["initial_hit"], last["initial_pct"]), (False, True, 5)
+            (last["hit"], last["initial_hit"], last["initial_pct"]), (False, True, 10)
         )
         self.assertEqual(
-            (trade["kind"], trade["net"], trade["units"]), ("mark", 150, 10)
+            (trade["kind"], trade["net"], trade["units"]), ("mark", 200, 10)
         )
         self.assertEqual(trade["exit"], FIRST + 2 * WEEK - 1)
         self.assertEqual(result["drawdown"], 20)

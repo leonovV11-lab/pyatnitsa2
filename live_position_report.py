@@ -22,8 +22,6 @@ from live_execution_ledger import (
 from live_execution_quality import execution_detail_lines
 from live_session import (
     _MOSCOW_TIME,
-    WEEKLY_CONTINUATION_PERCENT,
-    WEEKLY_PROFIT_TARGET,
     Session,
     SessionJournal,
     moscow_week_start,
@@ -31,6 +29,7 @@ from live_session import (
 from live_session_pnl import RealizedFlow, calculate_pnl
 from live_telegram import MARKET_CHART_SOURCE
 from market import DEFAULT_QUOTE_MAX_AGE, SUPPORTED_EXCHANGES
+from weekly_goal import WEEKLY_CONTINUATION_PERCENT, WEEKLY_PROFIT_TARGET
 
 _ZERO = Decimal(0)
 _REPORT_GROUPS = 6
@@ -511,6 +510,7 @@ def weekly_target_report(
     lines = [
         f"📊 {venue.upper()} · Неделя с {date} 00:00 МСК",
         "Итог по закрытым привязанным сделкам в USDT. Доходность всего кошелька не рассчитывается.",
+        "Для подтверждения цели учитываю только точный результат после комиссий.",
     ]
     target = f"Недельная цель +{WEEKLY_CONTINUATION_PERCENT}%"
     if sales.budget is not None:

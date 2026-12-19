@@ -645,8 +645,7 @@ class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("BINANCE", default.text)
                     self.assertIn("100 USDT", default.text)
                     if command == "/week":
-                        self.assertIn("+5%", default.text)
-                        self.assertIn("5 USDT", default.text)
+                        self.assertIn("Недельная цель +10% = 10 USDT", default.text)
                     else:
                         self.assertNotIn("цель", default.text.casefold())
                         self.assertNotIn("порог", default.text.casefold())

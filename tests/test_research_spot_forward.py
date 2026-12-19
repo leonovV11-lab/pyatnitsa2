@@ -2,7 +2,13 @@ import unittest
 
 import numpy as np
 
-from research_spot_forward import VERSION, dataset, evaluate, public_resource
+from research_spot_forward import (
+    VERSION,
+    dataset,
+    evaluate,
+    public_resource,
+    weekly_review,
+)
 from research_spot_portfolio import DAY, FILL_DELAY, midnight
 from research_spot_quotes import change
 from research_spot_replication import profile
@@ -44,6 +50,9 @@ class ForwardStudyTests(unittest.TestCase):
         self.assertEqual(summary["complete_weeks"], 0)
         self.assertIsNone(summary["completed_return_pct"])
         self.assertEqual(summary["hits"], 0)
+        self.assertFalse(summary["met_every_week"])
+        self.assertIsNone(summary["worst_week_pct"])
+        self.assertEqual(summary["target_pct"], 10)
         self.assertEqual(summary["model_entries"], 2)
         self.assertGreater(summary["estimated_return_pct"], 5)
         self.assertFalse(model["ledger"]["weeks"][-1]["hit"])
@@ -63,6 +72,33 @@ class ForwardStudyTests(unittest.TestCase):
             self.assertGreater(len(new["ledger"]["weeks"][0]["holdings"]), 0)
             with self.assertRaises(ValueError):
                 summarize(new["ledger"], new["ledger"], resample(2))
+
+    def test_same_total_does_not_imply_target_every_week_and_idle_days_count(self):
+        first = midnight("2026-01-05")
+        def replay(levels):
+            prev = 1000
+            ledger = {"weeks": [], "daily": [], "trades": [], "drawdown": 0}
+            for i, nav in enumerate(levels):
+                ledger["daily"].extend([nav]*7)
+                pct = (nav-prev)*100/prev
+                ledger["weeks"].append({"start": first+i*7*DAY, "start_nav": prev, "end_nav": nav,
+                                        "pct": pct, "hit": pct >= 10, "exposed": int(nav != prev)})
+                prev = nav
+            return ledger
+        steady = weekly_review(replay([1100, 1210, 1331]))
+        self.assertTrue(steady["met_every_week"])
+        self.assertEqual(steady["longest_hit_streak"], 3)
+        raw = replay([1331, 1331, 1331])
+        spike = weekly_review(raw)
+        self.assertFalse(spike["met_every_week"])
+        self.assertEqual((spike["hits"], spike["missed"], spike["idle_weeks"]), (1, 2, 2))
+        self.assertEqual(spike["completed_return_pct"], steady["completed_return_pct"])
+        self.assertEqual(spike["first_missed_week"], first+7*DAY)
+        for field, value in (("hit", True), ("start_nav", 1300), ("start", first), ("partial_days", 4)):
+            data = replay([1050, 1100])
+            data["weeks"][1][field] = value
+            with self.assertRaises(ValueError):
+                weekly_review(data)
 
     def test_time_and_snapshot_version_checks(self):
         for change_row in ({"fetched": 0}, {"model": "other"}):

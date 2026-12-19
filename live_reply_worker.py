@@ -28,7 +28,7 @@ from telegram.error import (
 )
 
 from live_position_ops import PositionOperations
-from live_session import WEEKLY_CONTINUATION_PERCENT, Session, moscow_week_start
+from live_session import Session, moscow_week_start
 from live_session_assistant import SessionAssistant
 from live_telegram import (
     TIMEOUTS,
@@ -40,10 +40,14 @@ from live_telegram import (
 from live_trade_notices import TradeNotices
 from news_journal import emit
 from paper_arena_telegram import arena_owner_reply
+from weekly_goal import WEEKLY_CONTINUATION_PERCENT
 
 _POLL_TIMEOUT = 20
 _POLL_TYPES = (Update.CALLBACK_QUERY, Update.MESSAGE)
-_WEEKLY_GOAL_CALLBACK = re.compile(r"wgoal:(continue|stop):([1-9][0-9]{0,18}):([0-9]{1,12})")
+# Old buttons without a level must stay invalid even after the same week reaches a higher target.
+_WEEKLY_GOAL_CALLBACK = re.compile(
+    r"wgoal:(continue|stop):([1-9][0-9]{0,18}):([0-9]{1,12}):" + str(WEEKLY_CONTINUATION_PERCENT)
+)
 _TECHNICAL_COMMANDS = {
     "/start": "Пятница 2 на связи. /status — режим работы, /help — список команд.",
     "/help": "/start — проверить связь.\n/status — посмотреть режим работы.\n"
@@ -392,7 +396,8 @@ async def run_replies(
                                 body += "\n" + positions.status()
                             if positions is not None and command == "/help":
                                 body += "\n/positions — открытые позиции. /stats OKX — результат по площадке."
-                                body += "\n/week OKX — итог с понедельника по МСК и прогресс к недельной цели."
+                                body += ("\n/week OKX — чистый итог с понедельника по МСК и прогресс "
+                                         f"к недельной цели +{WEEKLY_CONTINUATION_PERCENT}%.")
                                 body += "\n/day OKX — чистый итог по сделкам за сегодня по МСК."
                                 body += "\n/buy_id ID_карточки ID_ордера и /sell_id — привязка по номеру."
                             if command == "/help":

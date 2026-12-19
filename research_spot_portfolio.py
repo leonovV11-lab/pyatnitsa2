@@ -7,11 +7,12 @@ from decimal import Decimal as D
 
 import numpy as np
 
+from weekly_goal import WEEKLY_PROFIT_TARGET as TARGET
+
 DAY = 86400
 MSK = timezone(timedelta(hours=3))
 FILL_DELAY = 9 * 3600
 BUDGET = D(1000)
-TARGET = D(".05")
 OPEN, HIGH, LOW, CLOSE, VOLUME, QUOTE, BUY_QUOTE, MORNING = range(8)
 
 
@@ -208,6 +209,8 @@ def simulate(tape: Tape, start: int, end: int, rule: Rule,
         return gross
 
     for day in range(first, stop):
+        # A position sold in the morning still carried risk from midnight until the fill.
+        overnight = bool(book)
         signal = day-costs.lag
         pick = signals.get(signal) if signal >= first else None
         now = tape.start + day*DAY
@@ -252,7 +255,7 @@ def simulate(tape: Tape, start: int, end: int, rule: Rule,
                 seen.add(a)
         if cash < 0 or len(book) > rule.slots:
             raise ValueError("Overcommitted portfolio")
-        held += int(bool(book))
+        held += int(overnight or bool(book))
         nav, gross = cash, realized
         for a, pos in list(book.items()):
             raw = D(str(tape.bars[CLOSE, day, a]))

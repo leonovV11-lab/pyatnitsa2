@@ -12,6 +12,8 @@ from decimal import Decimal
 from sqlite3 import Connection
 from typing import TYPE_CHECKING, Literal
 
+from weekly_goal import WEEKLY_PROFIT_TARGET
+
 if TYPE_CHECKING:
     from live_venue_readers import WalletSnapshot
 
@@ -37,8 +39,6 @@ _BALANCE_FIELD = "Баланс"
 _BUDGET_LIMIT_MESSAGE = "Бюджет больше указанного остатка. Введи сумму в пределах остатка."
 _NO_FREE_USDT = ("На торговом счёте нет свободных USDT. "
                  "Если работаешь с другой валютой, укажи её остаток в пересчёте на USDT.")
-WEEKLY_PROFIT_TARGET = Decimal("0.05")
-WEEKLY_CONTINUATION_PERCENT = int(WEEKLY_PROFIT_TARGET * 100)
 CUSTOM_TIME_BUTTON = "Своё время"
 START_BUTTON = "Начать"
 EDIT_BUTTON = "Изменить"
@@ -242,7 +242,8 @@ def _describe(session: Session | None) -> str:
             timing = f"до {target:%d.%m %H:%M} МСК"
         return (f"{label} · спот · {timing}.\n{amounts}\n{_holdings_text(session)}\n"
                 f"Цель на неделю · +{WEEKLY_PROFIT_TARGET:.0%} от бюджета первой сессии недели "
-                f"на {label}. Итог за неделю — /week.\nНачинаем?")
+                f"на {label}. Считаю чистый итог закрытых сделок после комиссий. "
+                "Итог за неделю — /week.\nНачинаем?")
     assert session.ends_at is not None and session.budget is not None
     deadline = datetime.fromtimestamp(session.ends_at, _MOSCOW_TIME)
     return (f"Сессия на {label} активна до {deadline:%d.%m %H:%M} МСК. "

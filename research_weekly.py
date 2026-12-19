@@ -17,11 +17,11 @@ from statistics import fmean, median
 from market import InstrumentRules, MarketError
 from research_pullback import BTC, EXCLUDE, Hour
 from research_session import BUDGET, Costs
+from weekly_goal import WEEKLY_PROFIT_TARGET as TARGET
 
 BAR = 4 * 3600
 WEEK = 42 * BAR
 LOOKBACK = 168
-TARGET = D("0.05")
 ZERO = D(0)
 EXCLUDED = EXCLUDE | {"XAUT", "PAXG", "AUDM", "RLUSD", "EUR", "EURC", "GUSD"}
 

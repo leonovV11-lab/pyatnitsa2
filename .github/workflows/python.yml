@@ -24,6 +24,8 @@ jobs:
       - run: ruff check research_weekly_rescan.py research_weekly_factors.py research_factor_replay.py
       - run: ruff check research_hourly_signals.py research_adaptive_week.py research_hourly_replay.py
       - run: ruff check research_carry.py research_carry_replay.py
+      - run: ruff check weekly_goal.py live_session.py live_position_report.py
+      - run: ruff check research_spot_transfer.py research_spot_rebound.py
       - run: ruff check research_spot_portfolio.py research_spot_signals.py research_spot_sources.py research_spot_study.py
       - run: ruff check research_spot_hedge.py research_spot_replication.py research_spot_quotes.py research_spot_challenge.py research_spot_forward.py
       - run: pyright

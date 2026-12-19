@@ -3,6 +3,7 @@ import json
 import math
 from decimal import ROUND_CEILING
 from decimal import Decimal as D
+from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
@@ -22,6 +23,7 @@ from research_spot_portfolio import (
 from research_spot_signals import HISTORY, RULES, Screen, decisions
 from research_spot_sources import load_spot, supplementary, verify_files
 from research_spot_study import PERIODS
+from weekly_goal import WEEKLY_PROFIT_TARGET
 
 HOUR = 3600
 RESERVE = BUDGET/2
@@ -159,17 +161,24 @@ def cover(first: int, bars: np.ndarray, rates: dict, exposure: np.ndarray, stres
 
 def combined(spot: dict, hedge: dict | None, cash: float = 0.) -> dict:
     values = np.asarray(spot["daily"])
+    if values.ndim != 1 or len(values) < 14 or len(values) % 7:
+        raise ValueError("Need at least two complete weeks")
     if hedge is not None:
+        if len(hedge["daily"]) != len(values):
+            raise ValueError("Unaligned hedge history")
         values = values+np.asarray([d["nav"] for d in hedge["daily"]])
     else:
         values = values+cash
+    if not np.all(np.isfinite(values) & (values > 0)):
+        raise ValueError("Invalid daily equity")
     series = np.r_[float(BUDGET), values]
     weekly = series[::7]
     logs = np.diff(np.log(weekly))
     pct = 100*np.expm1(logs)
     return {
         "total": float(100*(series[-1]/series[0]-1)), "drawdown": float(100*(1-series/np.maximum.accumulate(series)).max()),
-        "hits": int((pct >= 5).sum()), "positive": int((pct > 1e-10).sum()), "weeks": len(pct),
+        "hits": sum(D(str(b)) >= D(str(a))*(1+WEEKLY_PROFIT_TARGET) for a, b in pairwise(weekly)),
+        "positive": int((pct > 1e-10).sum()), "weeks": len(pct),
         "geometric": 100*math.expm1(float(logs.mean())), "average": float(pct.mean()), "best": float(pct.max()),
         "worst": float(pct.min()), "without_best": 100*math.expm1(float((logs.sum()-logs.max())/(len(logs)-1))),
         "weekly_nav": weekly.tolist(), "pct": pct.tolist(),

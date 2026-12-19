@@ -48,8 +48,6 @@ from live_reply_worker import (
     run_trade_notices,
 )
 from live_session import (
-    WEEKLY_CONTINUATION_PERCENT,
-    WEEKLY_PROFIT_TARGET,
     Session,
     SessionJournal,
     has_active_session,
@@ -83,6 +81,7 @@ from strategies import (
     PRICE_OUTSIDE_RANGE,
     entry_bounds,
 )
+from weekly_goal import WEEKLY_CONTINUATION_PERCENT, WEEKLY_PROFIT_TARGET
 
 SIGNAL_TTL = 5
 RISK_RESERVATION_SECONDS = 300
@@ -933,9 +932,10 @@ class LiveMonitor:
         if publisher is None or venue is None or positions is None or venue not in positions.readers:
             return
         route, week = publisher.route, moscow_week_start(as_of)
+        level = WEEKLY_CONTINUATION_PERCENT
         with closing(self.journal.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            if SessionJournal.weekly_target_level(db, route, venue, week_start=week):
+            if SessionJournal.weekly_target_level(db, route, venue, week_start=week) >= level:
                 return
             if not has_active_session(db, route, session.id, as_of=as_of):
                 return
@@ -946,9 +946,10 @@ class LiveMonitor:
             if net < budget * WEEKLY_PROFIT_TARGET:
                 return
 
-            level = WEEKLY_CONTINUATION_PERCENT
             db.execute("""
                 INSERT INTO live_weekly_targets(route,venue,week_start,percent,reached_at) VALUES(?,?,?,?,?)
+                ON CONFLICT(route,venue,week_start) DO UPDATE SET
+                    percent=excluded.percent, reached_at=excluded.reached_at
             """, (route, venue, week, level, as_of))
             date = datetime.fromtimestamp(week, MOSCOW_TIME).strftime("%d.%m")
             payload = {
@@ -956,12 +957,15 @@ class LiveMonitor:
                          f"Чистый итог по подтверждённым продажам {net / budget * 100:+.2f}% "
                          "от бюджета первой сессии недели. Продолжаем?"),
                 "choices": (
-                    ("Да, продолжаем", f"wgoal:continue:{session.id}:{int(week)}"),
-                    ("Нет, завершить", f"wgoal:stop:{session.id}:{int(week)}"),
+                    ("Да, продолжаем", f"wgoal:continue:{session.id}:{int(week)}:{level}"),
+                    ("Нет, завершить", f"wgoal:stop:{session.id}:{int(week)}:{level}"),
                 ),
             }
-            positions.notices.enqueue(route, f"weekly-target:{venue}:{int(week)}:{level}", payload,
-                                     as_of=as_of, db=db)
+            queued = positions.notices.enqueue(
+                route, f"weekly-target:{venue}:{int(week)}:{level}", payload, as_of=as_of, db=db,
+            )
+            if not queued:
+                db.rollback()  # Never advance the recorded level without its matching prompt.
 
     async def chart_setups(self, symbols):
         options = {}

@@ -62,8 +62,17 @@ class HedgeTests(unittest.TestCase):
         outcome = combined(spot, flat)
         np.testing.assert_allclose(outcome["weekly_nav"], [1000, 1050, 980])
         self.assertAlmostEqual(outcome["pct"][0], 5)
-        self.assertEqual(outcome["hits"], 1)
+        self.assertEqual(outcome["hits"], 0)
         self.assertEqual(outcome, combined(spot, None, float(RESERVE)))
+
+    def test_threshold_uses_equity_not_rounded_logarithm_and_keeps_quiet_weeks(self):
+        outcome = combined({"daily": [1100]*7+[1209.9999]*7+[1209.9999]*7}, None)
+        self.assertEqual((outcome["hits"], outcome["weeks"]), (1, 3))
+        for data in ([1000]*7, [1100]*15, [1100]*13+[0], [1000]*13+[float("nan")]):
+            with self.assertRaises(ValueError):
+                combined({"daily": data}, None)
+        with self.assertRaises(ValueError):
+            combined({"daily": [1000]*14}, {"daily": [{"nav": 100}]})
 
     def test_empty_minute_waits_for_an_actual_trade_without_filling_gaps(self):
         stamp = FIRST+DAY+FILL_DELAY

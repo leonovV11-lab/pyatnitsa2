@@ -151,8 +151,8 @@ class SignalTests(unittest.TestCase):
 
     def test_compounding_and_idle_week(self):
         rows = [{"start": i*7*DAY, "net": n, "gross": n, "cost": 0, "pct": pct, "entries": 0,
-                 "exits": 0, "exposed": 0, "rejects": 0, "marks": 0, "hit": pct >= 5,
-                 "initial_hit": n >= 50, "lost": 0} for i, (n, pct) in enumerate([(100, 10), (0, 0), (-110, -10)])]
+                 "exits": 0, "exposed": 0, "rejects": 0, "marks": 0, "hit": pct >= 10,
+                 "initial_hit": n >= 100, "lost": 0} for i, (n, pct) in enumerate([(100, 10), (0, 0), (-110, -10)])]
         result = {"weeks": rows, "trades": [], "drawdown": 10}
         summary = summarize(result, result, resample(3))
         self.assertEqual(summary["average"], 0)
