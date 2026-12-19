@@ -1940,3 +1940,39 @@ python research_flows_study.py freeze ../research/flows/data ../research/flows/r
 python research_flows_study.py mirror ../research/flows/data ../research/flows/run
 python research_flows_study.py wide ../research/flows/data ../research/flows/run
 ```
+
+## Сравнение монет и решение о покупке
+
+В `research_pairwise_*.py` одна модель сравнивает пары монет,
+а другая пытается оценить покупку относительно сохранения денег.
+Можно обогнать соседний актив и всё равно потерять капитал. Для входа
+нужна абсолютная прогнозная оценка выше +0,35% с учётом издержек.
+До четырёх лидеров получают по четверти всего бюджета. Нет подходящей
+монеты для доли — эта доля остаётся деньгами.
+
+Состояние рынка, движения, диапазон и оборот вычисляются по 57 прошлым
+суткам. На 104 полностью завершённых неделях отдельно сопоставляются
+разности признаков всех пар и результат каждой монеты в деньгах.
+Каждая неделя имеет один суммарный вес. Для обучения используется худший
+из двух вариантов исполнения. Верхний предел +25% применяется только
+к учебным ответам. В `rows` исходный результат записан в `net`,
+ограниченный в `training`. Фактический результат моделируемого кошелька
+отражён в `ledgers`. Комиссии и проскальзывание повторно из него не вычитаются.
+
+Первичная проверка проводится на споте Bybit. В двух проверках для контроля
+99 раз перемешиваются только исторические ответы по группам оборота.
+На каждом повторе обе модели строятся заново, исполнение сохраняет фактические
+для этой истории цены и даты. Перестановка порядка одинаковых равновзвешенных
+целей не считается новым набором. Различие сравниваемых пар не делает
+наблюдения статистически независимыми.
+
+В каждой папке `data` нужны снимки и описания. Используется исходная
+история Bybit и уже подготовленные панели `experts` и `joint`.
+
+```bash
+python research_pairwise_study.py register ../research/pairwise/data ../research/pairwise/run
+python research_pairwise_study.py bybit ../research/pairwise/data ../research/pairwise/run
+python research_pairwise_study.py mirror ../research/pairwise/data ../research/pairwise/run
+python research_pairwise_study.py kucoin ../research/pairwise/data ../research/pairwise/run
+python research_pairwise_study.py wide ../research/pairwise/data ../research/pairwise/run
+```
