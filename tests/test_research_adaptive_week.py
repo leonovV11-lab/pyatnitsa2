@@ -215,9 +215,9 @@ class AdaptiveWeekTests(unittest.TestCase):
                     for r in (missing, filled)]
             self.assertEqual(*paid)
 
-    def test_goal_requires_ten_percent_net_on_all_cash_and_liquidity(self):
-        for price, count, volume, hit in [(111, 1, 2000, False), (106, 5, 2000, False),
-                                          (110, 5, 2000, False), (112, 5, 2000, True), (112, 5, 10, False)]:
+    def test_goal_requires_five_percent_net_on_all_cash_and_liquidity(self):
+        for price, count, volume, hit in [(111, 1, 2000, False), (105, 5, 2000, False),
+                                          (105.5, 5, 2000, False), (106, 5, 2000, True), (112, 5, 10, False)]:
             for symbol in ALTS[:5]:
                 self.panel[symbol][N + 1, 1:] = candle(100, volume)
                 self.panel[symbol][N + 2:, 1:] = candle(price)

@@ -397,7 +397,7 @@ class PositionReportTests(unittest.TestCase):
         self.assertIn("закрытым", result)
         self.assertIn("кошелька", result)
         self.assertIn("+10.00% от бюджета", result)
-        self.assertIn("Недельная цель +10% достигнута", result)
+        self.assertIn("Недельная цель +5% достигнута", result)
         self.assertIsNone(self.verified_week(cutoff))
         self.assertIn("Неделя с 21.12.2026", self.weekly(cutoff))
         self.assertNotIn("достигнута", self.weekly(cutoff))
@@ -416,37 +416,35 @@ class PositionReportTests(unittest.TestCase):
             self.assertNotIn("+10.00%", result)
         self.reconcile(week + 45)
         self.assertEqual(self.verified_week(week + 45), (Decimal(100), Decimal(-2)))
-        self.assertIn("До цели осталось 12 USDT", self.weekly(week + 45))
+        self.assertIn("До цели осталось 7 USDT", self.weekly(week + 45))
 
     def test_week_never_rounds_a_near_miss_up_to_the_target(self):
         week = self.prepare_week()
-        self.trade("near", [(week + 2, "buy", 1, 100), (week + 3, "sell", 1, "109.99999999")])
+        self.trade("near", [(week + 2, "buy", 1, 100), (week + 3, "sell", 1, "104.99999999")])
         self.reconcile(week + 30)
         result = self.weekly(week + 30)
-        self.assertIn("+9.99999999 USDT", result)
-        self.assertIn("+9.99%", result)
+        self.assertIn("+4.99999999 USDT", result)
+        self.assertIn("+4.99%", result)
         self.assertIn("До цели осталось 0.00000001 USDT", result)
         self.assertNotIn("достигнута", result)
 
-    def test_week_requires_ten_percent_net_after_fees_despite_a_saved_five_percent_level(self):
+    def test_week_requires_five_percent_net_after_fees(self):
         week = self.prepare_week()
-        with closing(self.journal.connect()) as db, db:
-            db.execute("INSERT INTO live_weekly_targets VALUES('owner','okx',?,5,?)", (week, week + 5))
         for fill in (Fill("10", "10", "buy", Decimal(1), Decimal(100), Decimal(0), "USDT", week + 2),
-                     Fill("11", "11", "sell", Decimal(1), Decimal(110), Decimal("-0.001"), "USDT", week + 3)):
+                     Fill("11", "11", "sell", Decimal(1), Decimal(105), Decimal("-0.001"), "USDT", week + 3)):
             self.ledger.bind("owner", "near", 1, "okx", "BTC/USDT", "acct", fill.side, [fill])
         self.reconcile(week + 30)
-        self.assertEqual(self.verified_week(week + 30), (Decimal(100), Decimal("9.999")))
+        self.assertEqual(self.verified_week(week + 30), (Decimal(100), Decimal("4.999")))
         result = self.weekly(week + 30)
-        self.assertIn("+9.99% от бюджета", result)
+        self.assertIn("+4.99% от бюджета", result)
         self.assertIn("До цели осталось 0.001 USDT", result)
         self.assertNotIn("достигнута", result)
         self.trade("rest", [(week + 31, "buy", 1, 100), (week + 32, "sell", 1, "100.001")])
         self.reconcile(week + 40)
-        self.assertEqual(self.verified_week(week + 40), (Decimal(100), Decimal("10.000")))
-        self.assertIn("Недельная цель +10% достигнута", self.weekly(week + 40))
+        self.assertEqual(self.verified_week(week + 40), (Decimal(100), Decimal("5.000")))
+        self.assertIn("Недельная цель +5% достигнута", self.weekly(week + 40))
 
-    def test_week_rejects_estimated_foreign_fee_even_if_net_estimate_exceeds_ten_percent(self):
+    def test_week_rejects_estimated_foreign_fee_even_if_net_estimate_exceeds_target(self):
         week = self.prepare_week()
         self.trade("fee", [(week + 2, "buy", 1, 100), (week + 3, "sell", 1, 120)], other_fee=True)
         position = self.ledger.get("owner", "fee")
@@ -485,9 +483,10 @@ class PositionReportTests(unittest.TestCase):
         self.assertIsNone(self.verified_week(week + 200))
         self.assertNotIn("достигнута", self.weekly(week + 200))
         self.assertNotIn("достигнута", self.weekly(week + 31, read=False))
-        self.trade("loss", [(week + 35, "buy", 1, 100), (week + 36, "sell", 1, 97)])
+        self.trade("loss", [(week + 35, "buy", 1, 100), (week + 36, "sell", 1, 93)])
         self.reconcile(week + 40)
-        self.assertIn("+8.00%", self.weekly(week + 40))
+        self.assertIn("+4.00%", self.weekly(week + 40))
+        self.assertIn("До цели осталось 1 USDT", self.weekly(week + 40))
         self.assertIn("была достигнута", self.weekly(week + 40))
 
     def test_week_blocks_missing_fees_other_quotes_and_mixed_accounts(self):

@@ -430,6 +430,57 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(journal.report()["technical_setups"], {"active": 10})
             publisher.flush.assert_awaited_once()
 
+    def test_return_to_five_only_refreshes_unsent_goals_after_fresh_verification(self):
+        now = 1_800_000_000
+        week = int(moscow_week_start(now))
+        for previous, state, other_sent in (
+            (5, "sent", False), (10, "sent", False), (5, "unconfirmed", False),
+            (10, "sending", False), (10, "pending", True), (5, "pending", False),
+            (10, "prepared", False), (10, "superseded", False), (10, None, False),
+        ):
+            with self.subTest(level=previous, state=state, other_sent=other_sent), TemporaryDirectory() as root:
+                journal = LiveJournal(Path(root) / "live.sqlite3")
+                sessions = SessionJournal(journal.connect)
+                for i, command in enumerate(("/start", "OKX, 100 USDT, 1ч", "Нет активов", "Начать"), 1):
+                    sessions.handle("owner", i, command, as_of=now)
+                active = sessions.active("owner", as_of=now)
+                assert active is not None
+                markets = {"okx": Market(None, "okx")}
+                positions = PositionOperations(ExecutionLedger(journal.connect), sessions, "owner", markets,
+                                               {"okx": Mock()}, journal.setup_current)
+                publisher = TelegramPublisher(Mock(), 42, "owner", journal.telegram, session_only=True)
+                monitor = LiveMonitor(None, None, journal, SimpleNamespace(venue="okx", symbols=[], history_file=None,
+                                      team=False, budget=None), publisher=publisher, technical_fee_rate=0.001,
+                                      sessions=sessions, markets=markets, position_ops=positions)
+                prefix = f"weekly-target:okx:{week}:"
+                old_id, new_id = prefix + str(previous), prefix + "5:v2"
+                with closing(journal.connect()) as db, db:
+                    db.execute("INSERT INTO live_weekly_targets VALUES(?,?,?,?,?)",
+                               ("owner", "okx", week, previous, now - 60))
+                    if state:
+                        positions.notices.enqueue("owner", old_id, {"text": "old"}, as_of=now, db=db)
+                        db.execute("UPDATE trade_notices SET state=? WHERE identity=?", (state, old_id))
+                    if other_sent:
+                        positions.notices.enqueue("owner", prefix+"5", {"text": "sent"}, as_of=now, db=db)
+                        db.execute("UPDATE trade_notices SET state='sent' WHERE identity=?", (prefix+"5",))
+                with patch("news_live.verified_weekly_profit") as profit:
+                    for value in (None, (Decimal(100), Decimal("4.999"))):
+                        profit.return_value = value
+                        monitor.update_weekly_target(active, as_of=now)
+                        with closing(journal.connect()) as db:
+                            self.assertIsNone(db.execute("SELECT 1 FROM trade_notices WHERE identity=?",
+                                                         (new_id,)).fetchone())
+                    profit.return_value = (Decimal(100), Decimal(5))
+                    for stamp in (now, now+1):
+                        monitor.update_weekly_target(active, as_of=stamp)
+                refresh = not other_sent and state in ("pending", "prepared", "superseded")
+                with closing(journal.connect()) as db:
+                    self.assertEqual(tuple(db.execute("SELECT percent,reached_at FROM live_weekly_targets").fetchone()),
+                                     (previous, now-60))
+                    rows = dict(db.execute("SELECT identity,state FROM trade_notices"))
+                    self.assertEqual(rows.get(new_id), "pending" if refresh else None)
+                    self.assertEqual(rows.get(old_id), "superseded" if refresh else state)
+
     async def test_verified_weekly_goal_prompts_once_without_interrupting_entries(self):
         now = datetime(2026, 12, 5, 20, 58, tzinfo=UTC).timestamp()
         week = moscow_week_start(now)
@@ -484,9 +535,7 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(notices.health("owner"), {})
                 scan.assert_awaited_once()
 
-                with closing(journal.connect()) as db, db:
-                    db.execute("INSERT INTO live_weekly_targets VALUES(?,?,?,?,?)", ("owner", "okx", week, 5, now - 60))
-                profit.return_value = (Decimal(100), Decimal("9.999"))
+                profit.return_value = (Decimal(100), Decimal("4.999"))
                 await monitor.scan_once()
                 await monitor.scan_once()
                 self.assertEqual(notices.health("owner"), {})
@@ -503,7 +552,7 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
                 pending = issue(journal, "SOL/USDT", active)
                 self.assertIsNotNone(pending)
 
-                profit.return_value = (Decimal(100), Decimal("10.000"))
+                profit.return_value = (Decimal(100), Decimal("5.000"))
                 with (
                     patch.object(notices, "enqueue", side_effect=RuntimeError("storage failure")),
                     self.assertRaisesRegex(RuntimeError, "storage failure"),
@@ -512,9 +561,9 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
                 with patch.object(notices, "enqueue", return_value=False):
                     monitor.update_weekly_target(active, as_of=now)
                 with closing(journal.connect()) as db:
-                    self.assertEqual(tuple(db.execute(
+                    self.assertIsNone(db.execute(
                         "SELECT percent,reached_at FROM live_weekly_targets WHERE route='owner' AND venue='okx'",
-                    ).fetchone()), (5, now - 60))
+                    ).fetchone())
                 self.assertEqual(notices.health("owner"), {})
                 await monitor.scan_once()
                 self.assertEqual(notices.health("owner"), {"pending": 1})
@@ -530,18 +579,18 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
             with closing(journal.connect()) as db:
                 states = dict(db.execute("SELECT symbol, status FROM live_setups"))
                 self.assertEqual(set(states.values()), {"active"})
-                self.assertEqual(sessions.weekly_target_level(db, "owner", "okx", week_start=week), 10)
+                self.assertEqual(sessions.weekly_target_level(db, "owner", "okx", week_start=week), 5)
                 self.assertEqual(db.execute("SELECT reached_at FROM live_weekly_targets").fetchone()[0], now)
                 notice = json.loads(db.execute(
                     "SELECT payload FROM trade_notices WHERE route='owner' AND identity=?",
-                    (f"weekly-target:okx:{int(week)}:10",),
+                    (f"weekly-target:okx:{int(week)}:5:v2",),
                 ).fetchone()[0])
-                self.assertIn("Недельная цель +10% достигнута", notice["text"])
-                self.assertIn("+10.00% от бюджета первой сессии недели", notice["text"])
+                self.assertIn("Недельная цель +5% достигнута", notice["text"])
+                self.assertIn("+5.00% от бюджета первой сессии недели", notice["text"])
                 self.assertIn("Продолжаем?", notice["text"])
                 self.assertEqual(notice["choices"], [
-                    ["Да, продолжаем", f"wgoal:continue:{active.id}:{int(week)}:10"],
-                    ["Нет, завершить", f"wgoal:stop:{active.id}:{int(week)}:10"],
+                    ["Да, продолжаем", f"wgoal:continue:{active.id}:{int(week)}:5:v2"],
+                    ["Нет, завершить", f"wgoal:stop:{active.id}:{int(week)}:5:v2"],
                 ])
 
             journal.telegram.finish_send(sending["id"], DeliveryResult("sent", message_id=11), now)

@@ -69,8 +69,8 @@ class RotationTests(unittest.TestCase):
             select(panel, decision=MONDAY + 86400)
 
     def test_target_on_whole_principal_ignores_bar_crossing_monday(self):
-        self.tape[40] = candle(40, 110)
-        self.assertFalse(self.simulate(benchmark=True)["hit"])  # A 10% gross rise misses after costs.
+        self.tape[40] = candle(40, 105)
+        self.assertFalse(self.simulate(benchmark=True)["hit"])  # A 5% gross rise misses after costs.
         self.tape[40] = candle(40, 112)
         week = self.simulate()
         self.assertFalse(week["hit"])

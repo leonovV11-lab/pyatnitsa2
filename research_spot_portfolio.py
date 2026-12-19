@@ -172,13 +172,17 @@ def sized_amount(tape: Tape, rule: Rule, book: dict[int, Holding], cash: D,
 
 def simulate(tape: Tape, start: int, end: int, rule: Rule,
              signals: dict[int, Decision], costs: Fees = CASES["base"], *, initial: D = BUDGET,
-             allow_partial: bool = False) -> dict:
+             allow_partial: bool = False, weekly_exit: str = "carry") -> dict:
     """Use one cash account and carry holdings across weekly marks.
 
     Signals are keyed by absolute day indices. Buys use the opening trade on a
     separate 09:00 grid. A missed sale is retried before making new purchases.
     Final open holdings are marked, never treated as actual filled exits.
+    Optional research policies order sales on Saturday or after a target close.
+    Entry and exit instructions share the same delay and execution grid.
     """
+    if weekly_exit not in ("carry", "calendar", "threshold"):
+        raise ValueError("Unknown weekly exit policy")
     first, stop = tape.index(start), tape.index(end)
     if (first < 1 or first >= stop or ((stop-first) % 7 and not allow_partial)
             or datetime.fromtimestamp(start, MSK).weekday()):
@@ -208,12 +212,18 @@ def simulate(tape: Tape, start: int, end: int, rule: Rule,
         })
         return gross
 
+    early_signal: int | None = None
     for day in range(first, stop):
         # A position sold in the morning still carried risk from midnight until the fill.
         overnight = bool(book)
         signal = day-costs.lag
         pick = signals.get(signal) if signal >= first else None
         now = tape.start + day*DAY
+        # Apply the cutoff to the decision day. A delayed order cannot react
+        # to a close observed in the meantime.
+        if (weekly_exit != "carry" and signal >= first
+                and ((signal-first) % 7 >= 5 or (early_signal is not None and signal >= early_signal))):
+            pick = Decision((), ())
         if pick is not None and (
             len(set(pick.buy)) != len(pick.buy) or len(set(pick.keep)) != len(pick.keep)
             or any(type(a) is not int or not 0 <= a < len(tape.symbols) for a in (*pick.buy, *pick.keep))
@@ -281,6 +291,9 @@ def simulate(tape: Tape, start: int, end: int, rule: Rule,
         peak = max(peak, nav)
         worst = max(worst, (peak-nav)/peak)
         length = (day-first) % 7 + 1
+        if (weekly_exit == "threshold" and early_signal is None and length < 5
+                and nav-prev_nav >= prev_nav*TARGET):
+            early_signal = day+1
         if length == 7 or day+1 == stop:
             net = nav-prev_nav
             change = gross-prev_gross
@@ -293,6 +306,9 @@ def simulate(tape: Tape, start: int, end: int, rule: Rule,
                 "unfilled": pending, "lost": lost, "marks": marks, "exposed": held,
                 "holdings": [tape.symbols[a] for a in book],
             })
+            if weekly_exit != "carry":
+                weeks[-1]["early_signal"] = None if early_signal is None else tape.start+early_signal*DAY
+                early_signal = None
             if length != 7:
                 weeks[-1]["partial_days"] = length
             prev_nav, prev_gross = nav, gross

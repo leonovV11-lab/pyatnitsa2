@@ -33,7 +33,7 @@ def callback(update_id, code, *, user=CHAT_ID, target=None, message_id=MESSAGE_I
 
 def goal_callback(update_id, action, session_id, week, **kwargs):
     update = callback(update_id, "", **kwargs)
-    update.callback_query.data = f"wgoal:{action}:{session_id}:{int(week)}:10"
+    update.callback_query.data = f"wgoal:{action}:{session_id}:{int(week)}:5:v2"
     return update
 
 
@@ -148,18 +148,19 @@ class LiveReplyTests(unittest.IsolatedAsyncioTestCase):
         self.bot.get_webhook_info.return_value = SimpleNamespace(url="")
         return SessionAssistant(journal, ROUTE, None, live.telegram.count_session_sent), session
 
-    async def test_notices_reject_daily_expired_and_lower_weekly_goals_even_after_ten_percent(self):
+    async def test_notices_reject_legacy_five_ten_daily_and_expired_even_after_threshold_change(self):
         now = int(moscow_week_start(1_800_000_000))
         with TemporaryDirectory() as folder:
             assistant, session = self.weekly_session(folder, now)
             notices = TradeNotices(assistant.journal.connect)
             notices.enqueue(ROUTE, f"daily-target:okx:{now}:20", {"text": "old day"}, as_of=now)
-            notices.enqueue(ROUTE, f"weekly-target:okx:{now - 7 * 86400}:10", {"text": "old week"}, as_of=now - 5)
+            notices.enqueue(ROUTE, f"weekly-target:okx:{now - 7 * 86400}:5:v2", {"text": "old week"}, as_of=now - 5)
             notices.enqueue(ROUTE, f"weekly-target:okx:{now}:5", {"text": "old goal"}, as_of=now - 1)
+            notices.enqueue(ROUTE, f"weekly-target:okx:{now}:10", {"text": "previous goal"}, as_of=now - 1)
             with closing(assistant.journal.connect()) as db, db:
-                db.execute("INSERT INTO live_weekly_targets VALUES(?,?,?,?,?)", (ROUTE, "okx", now, 10, now))
-            choice = f"wgoal:continue:{session.id}:{now}:10"
-            notices.enqueue(ROUTE, f"weekly-target:okx:{now}:10",
+                db.execute("INSERT INTO live_weekly_targets VALUES(?,?,?,?,?)", (ROUTE, "okx", now, 5, now))
+            choice = f"wgoal:continue:{session.id}:{now}:5:v2"
+            notices.enqueue(ROUTE, f"weekly-target:okx:{now}:5:v2",
                             {"text": "current week", "choices": [("Да", choice)]}, as_of=now)
             self.bot.send_message.return_value = SimpleNamespace(chat=chat(), message_id=42)
             with (
@@ -173,7 +174,7 @@ class LiveReplyTests(unittest.IsolatedAsyncioTestCase):
             message = self.bot.send_message.await_args.kwargs
             self.assertEqual(message["text"], "current week")
             self.assertEqual(message["reply_markup"].inline_keyboard[0][0].callback_data, choice)
-            self.assertEqual(notices.health(ROUTE), {"rejected": 3, "sent": 1})
+            self.assertEqual(notices.health(ROUTE), {"rejected": 2, "superseded": 2, "sent": 1})
 
     async def test_weekly_goal_buttons_require_private_owner_current_week_session_and_verified_target(self):
         now = 1_800_000_000
@@ -184,9 +185,9 @@ class LiveReplyTests(unittest.IsolatedAsyncioTestCase):
             positions = AsyncMock()
             with closing(journal.connect()) as db, db:
                 db.executemany("INSERT INTO live_weekly_targets VALUES(?,?,?,?,?)", [
-                    ("other-route", "okx", week, 10, now),
-                    (ROUTE, "binance", week, 10, now),
-                    (ROUTE, "okx", week - 7 * 86400, 10, week - 60),
+                    ("other-route", "okx", week, 5, now),
+                    (ROUTE, "binance", week, 5, now),
+                    (ROUTE, "okx", week - 7 * 86400, 5, week - 60),
                 ])
 
             def updates(*, offset, **_):
@@ -198,7 +199,7 @@ class LiveReplyTests(unittest.IsolatedAsyncioTestCase):
                 if offset == 7:
                     self.assertEqual(journal.active(ROUTE, as_of=now), session)
                     with closing(journal.connect()) as db, db:
-                        db.execute("INSERT INTO live_weekly_targets VALUES(?,?,?,?,?)", (ROUTE, "okx", week, 10, now))
+                        db.execute("INSERT INTO live_weekly_targets VALUES(?,?,?,?,?)", (ROUTE, "okx", week, 5, now))
                     legacy = goal_callback(11, "stop", session.id, week)
                     legacy.callback_query.data = f"goal:stop:{session.id}:{int(week)}"
                     return [
@@ -239,13 +240,11 @@ class LiveReplyTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Сессия завершена", self.bot.send_message.await_args.kwargs["text"])
             positions.callback.assert_not_awaited()
 
-    async def test_old_buttons_cannot_stop_a_session_even_after_the_same_week_is_upgraded(self):
+    async def test_previous_five_and_ten_buttons_cannot_stop_the_session_when_the_threshold_returns(self):
         now = 1_800_000_000
         week = int(moscow_week_start(now))
         with TemporaryDirectory() as folder:
             assistant, session = self.weekly_session(folder, now)
-            with closing(assistant.journal.connect()) as db, db:
-                db.execute("INSERT INTO live_weekly_targets VALUES(?,?,?,?,?)", (ROUTE, "okx", week, 5, now))
 
             def updates(*, offset, **_):
                 if offset is None:
@@ -253,10 +252,10 @@ class LiveReplyTests(unittest.IsolatedAsyncioTestCase):
                 if offset == 6:
                     self.assertEqual(assistant.journal.active(ROUTE, as_of=now), session)
                     with closing(assistant.journal.connect()) as db, db:
-                        db.execute("UPDATE live_weekly_targets SET percent=10")
+                        db.execute("INSERT INTO live_weekly_targets VALUES(?,?,?,?,?)", (ROUTE, "okx", week, 10, now))
                     old = []
                     for action in ("stop", "continue"):
-                        for suffix in ("", ":5"):
+                        for suffix in ("", ":5", ":10", ":10:v2"):
                             item = callback(6 + len(old), "")
                             item.callback_query.data = f"wgoal:{action}:{session.id}:{week}{suffix}"
                             old.append(item)
@@ -271,7 +270,7 @@ class LiveReplyTests(unittest.IsolatedAsyncioTestCase):
             ):
                 await run_replies(self.bot, CHAT_ID, ROUTE, None, self.wake, assistant=assistant)
             answers = [item.kwargs["text"] for item in self.bot.answer_callback_query.await_args_list]
-            self.assertEqual(len(answers), 5)
+            self.assertEqual(len(answers), 9)
             self.assertIn("не подтверждено", answers[0])
             self.assertTrue(all("недоступен" in text for text in answers[1:]))
             self.assertEqual(assistant.journal.active(ROUTE, as_of=now), session)
@@ -285,7 +284,7 @@ class LiveReplyTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as folder:
             assistant, session = self.weekly_session(folder, now)
             with closing(assistant.journal.connect()) as db, db:
-                db.execute("INSERT INTO live_weekly_targets VALUES(?,?,?,?,?)", (ROUTE, "okx", week, 10, now))
+                db.execute("INSERT INTO live_weekly_targets VALUES(?,?,?,?,?)", (ROUTE, "okx", week, 5, now))
             self.bot.get_updates.side_effect = [[goal_callback(5, "stop", session.id, week)], asyncio.CancelledError]
             with (
                 patch("live_reply_worker.time") as clock,
@@ -312,7 +311,7 @@ class LiveReplyTests(unittest.IsolatedAsyncioTestCase):
                 await run_replies(self.bot, CHAT_ID, ROUTE, None, self.wake, assistant=assistant, positions=positions)
             help_text = self.bot.send_message.await_args.kwargs["text"]
             lines = {line.split()[0]: line for line in help_text.splitlines() if line.startswith("/")}
-            self.assertIn("недельной цели +10%", lines["/week"])
+            self.assertIn("недельной цели +5%", lines["/week"])
             self.assertNotIn("цел", lines["/day"])
             self.assertIn("12 часов", lines["/12h"])
 

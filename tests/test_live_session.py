@@ -337,9 +337,9 @@ class SessionJournalTests(unittest.TestCase):
         confirmation = self.reply(7, "/status")
         self.assertIn("Доступно 150 USDT", confirmation.text)
         self.assertIn("Бюджет сессии 75 USDT", confirmation.text)
-        self.assertIn("+10% от бюджета первой сессии недели на OKX", confirmation.text)
+        self.assertIn("+5% от бюджета первой сессии недели на OKX", confirmation.text)
         self.assertIn("/week", confirmation.text)
-        for legacy_text in ("+5%", "+15%", "+20%", "/day"):
+        for legacy_text in ("+10%", "+15%", "+20%", "/day"):
             self.assertNotIn(legacy_text, confirmation.text)
         self.assertTrue(self.reply(8, "Изменить").edit_options)
         self.assertEqual(self.state(9, "Баланс").phase, "balance")

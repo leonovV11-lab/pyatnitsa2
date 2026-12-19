@@ -52,7 +52,7 @@ class ForwardStudyTests(unittest.TestCase):
         self.assertEqual(summary["hits"], 0)
         self.assertFalse(summary["met_every_week"])
         self.assertIsNone(summary["worst_week_pct"])
-        self.assertEqual(summary["target_pct"], 10)
+        self.assertEqual(summary["target_pct"], 5)
         self.assertEqual(summary["model_entries"], 2)
         self.assertGreater(summary["estimated_return_pct"], 5)
         self.assertFalse(model["ledger"]["weeks"][-1]["hit"])
@@ -82,18 +82,23 @@ class ForwardStudyTests(unittest.TestCase):
                 ledger["daily"].extend([nav]*7)
                 pct = (nav-prev)*100/prev
                 ledger["weeks"].append({"start": first+i*7*DAY, "start_nav": prev, "end_nav": nav,
-                                        "pct": pct, "hit": pct >= 10, "exposed": int(nav != prev)})
+                                        "pct": pct, "hit": pct >= 5, "exposed": int(nav != prev)})
                 prev = nav
             return ledger
-        steady = weekly_review(replay([1100, 1210, 1331]))
+        steady = weekly_review(replay([1050, 1102.5, 1157.625]))
         self.assertTrue(steady["met_every_week"])
         self.assertEqual(steady["longest_hit_streak"], 3)
-        raw = replay([1331, 1331, 1331])
+        raw = replay([1157.625]*3)
         spike = weekly_review(raw)
         self.assertFalse(spike["met_every_week"])
         self.assertEqual((spike["hits"], spike["missed"], spike["idle_weeks"]), (1, 2, 2))
         self.assertEqual(spike["completed_return_pct"], steady["completed_return_pct"])
         self.assertEqual(spike["first_missed_week"], first+7*DAY)
+        for balance, bad in ((1050, False), (1049.9999999999, True)):
+            data = replay([balance])
+            data["weeks"][0]["hit"] = bad
+            with self.assertRaises(ValueError):
+                weekly_review(data)
         for field, value in (("hit", True), ("start_nav", 1300), ("start", first), ("partial_days", 4)):
             data = replay([1050, 1100])
             data["weeks"][1][field] = value

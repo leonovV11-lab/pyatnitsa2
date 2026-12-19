@@ -39,6 +39,8 @@
     "research_spot_forward.py",
     "research_spot_transfer.py",
     "research_spot_rebound.py",
+    "research_spot_settlement.py",
+    "research_spot_cohorts.py",
     "trade_reviewer.py",
     "official_news.py",
     "official_bls.py",

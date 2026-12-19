@@ -81,7 +81,11 @@ from strategies import (
     PRICE_OUTSIDE_RANGE,
     entry_bounds,
 )
-from weekly_goal import WEEKLY_CONTINUATION_PERCENT, WEEKLY_PROFIT_TARGET
+from weekly_goal import (
+    WEEKLY_CONTINUATION_PERCENT,
+    WEEKLY_PROFIT_TARGET,
+    WEEKLY_PROMPT_TAG,
+)
 
 SIGNAL_TTL = 5
 RISK_RESERVATION_SECONDS = 300
@@ -935,9 +939,14 @@ class LiveMonitor:
         level = WEEKLY_CONTINUATION_PERCENT
         with closing(self.journal.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            if SessionJournal.weekly_target_level(db, route, venue, week_start=week) >= level:
-                return
             if not has_active_session(db, route, session.id, as_of=as_of):
+                return
+            prefix = f"weekly-target:{venue}:{int(week)}:"
+            identity = prefix + WEEKLY_PROMPT_TAG
+            previous = SessionJournal.weekly_target_level(db, route, venue, week_start=week)
+            if previous >= level and not positions.notices.replaceable_weekly_prompt(
+                db, route, prefix, previous, identity,
+            ):
                 return
             result = verified_weekly_profit(positions.ledger, route, venue=venue, as_of=as_of, db=db)
             if result is None:
@@ -946,24 +955,23 @@ class LiveMonitor:
             if net < budget * WEEKLY_PROFIT_TARGET:
                 return
 
-            db.execute("""
-                INSERT INTO live_weekly_targets(route,venue,week_start,percent,reached_at) VALUES(?,?,?,?,?)
-                ON CONFLICT(route,venue,week_start) DO UPDATE SET
-                    percent=excluded.percent, reached_at=excluded.reached_at
-            """, (route, venue, week, level, as_of))
+            if previous < level:
+                db.execute("""
+                    INSERT INTO live_weekly_targets(route,venue,week_start,percent,reached_at) VALUES(?,?,?,?,?)
+                    ON CONFLICT(route,venue,week_start) DO UPDATE SET
+                        percent=excluded.percent, reached_at=excluded.reached_at
+                """, (route, venue, week, level, as_of))
             date = datetime.fromtimestamp(week, MOSCOW_TIME).strftime("%d.%m")
             payload = {
                 "text": (f"{venue.upper()} · неделя с {date} МСК. Недельная цель +{level}% достигнута. "
                          f"Чистый итог по подтверждённым продажам {net / budget * 100:+.2f}% "
                          "от бюджета первой сессии недели. Продолжаем?"),
                 "choices": (
-                    ("Да, продолжаем", f"wgoal:continue:{session.id}:{int(week)}:{level}"),
-                    ("Нет, завершить", f"wgoal:stop:{session.id}:{int(week)}:{level}"),
+                    ("Да, продолжаем", f"wgoal:continue:{session.id}:{int(week)}:{WEEKLY_PROMPT_TAG}"),
+                    ("Нет, завершить", f"wgoal:stop:{session.id}:{int(week)}:{WEEKLY_PROMPT_TAG}"),
                 ),
             }
-            queued = positions.notices.enqueue(
-                route, f"weekly-target:{venue}:{int(week)}:{level}", payload, as_of=as_of, db=db,
-            )
+            queued = positions.notices.enqueue(route, identity, payload, as_of=as_of, db=db)
             if not queued:
                 db.rollback()  # Never advance the recorded level without its matching prompt.
 

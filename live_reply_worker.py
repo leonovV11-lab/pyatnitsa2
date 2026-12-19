@@ -40,13 +40,13 @@ from live_telegram import (
 from live_trade_notices import TradeNotices
 from news_journal import emit
 from paper_arena_telegram import arena_owner_reply
-from weekly_goal import WEEKLY_CONTINUATION_PERCENT
+from weekly_goal import WEEKLY_CONTINUATION_PERCENT, WEEKLY_PROMPT_TAG
 
 _POLL_TIMEOUT = 20
 _POLL_TYPES = (Update.CALLBACK_QUERY, Update.MESSAGE)
-# Old buttons without a level must stay invalid even after the same week reaches a higher target.
+# Bind controls to this version even if the goal returns to a previously used percentage.
 _WEEKLY_GOAL_CALLBACK = re.compile(
-    r"wgoal:(continue|stop):([1-9][0-9]{0,18}):([0-9]{1,12}):" + str(WEEKLY_CONTINUATION_PERCENT)
+    r"wgoal:(continue|stop):([1-9][0-9]{0,18}):([0-9]{1,12}):" + re.escape(WEEKLY_PROMPT_TAG)
 )
 _TECHNICAL_COMMANDS = {
     "/start": "Пятница 2 на связи. /status — режим работы, /help — список команд.",
@@ -252,8 +252,8 @@ def _obsolete_target(identity: str, *, as_of: float) -> bool:
         return True
     if not identity.startswith("weekly-target:"):
         return False
-    fields = identity.split(":")
-    return len(fields) != 4 or fields[2:] != [str(int(moscow_week_start(as_of))), str(WEEKLY_CONTINUATION_PERCENT)]
+    fields = identity.split(":", 3)
+    return len(fields) != 4 or fields[2:] != [str(int(moscow_week_start(as_of))), WEEKLY_PROMPT_TAG]
 
 
 async def run_trade_notices(bot: Bot, chat_id: int, assistant: SessionAssistant, notices: TradeNotices) -> None:
@@ -270,7 +270,12 @@ async def run_trade_notices(bot: Bot, chat_id: int, assistant: SessionAssistant,
             if notice is not None:
                 now = time.time()
                 if _obsolete_target(notice.identity, as_of=now):
-                    notices.complete(route, notice, "rejected", as_of=now)
+                    fields = notice.identity.split(":")
+                    if (len(fields) == 4 and fields[0] == "weekly-target"
+                            and fields[2] == str(int(moscow_week_start(now))) and fields[3] in ("5", "10")):
+                        notices.retire_unsent(route, notice)
+                    else:
+                        notices.complete(route, notice, "rejected", as_of=now)
                     _log("trade_notice_obsolete_target")
                     continue
                 payload = notice.payload

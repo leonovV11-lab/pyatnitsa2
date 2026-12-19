@@ -26,7 +26,7 @@ from research_spot_portfolio import (
 )
 from research_spot_signals import HISTORY, RULES
 from research_spot_sources import FLOW, validate_daily
-from weekly_goal import WEEKLY_CONTINUATION_PERCENT
+from weekly_goal import WEEKLY_CONTINUATION_PERCENT, WEEKLY_PROFIT_TARGET
 
 PUBLIC = "https://data-api.binance.vision/api/v3/"
 VERSION = "btc-quote-84-v1"
@@ -141,10 +141,10 @@ def weekly_review(ledger: dict) -> dict:
         if (row["start_nav"] != previous or row["end_nav"] != daily[i*7+length-1]
                 or not 0 < previous < float("inf") or not 0 < row["end_nav"] < float("inf")):
             raise ValueError("Portfolio balance is discontinuous")
+        required = Decimal(str(previous)) * (1 + WEEKLY_PROFIT_TARGET)
+        expected_hit = length == 7 and Decimal(str(row["end_nav"])) >= required
         if (not np.isfinite(row["pct"]) or abs(row["pct"]-100*(row["end_nav"]/previous-1)) > 1e-8
-                or (length < 7 and row["hit"])
-                or (length == 7 and abs(row["pct"]-WEEKLY_CONTINUATION_PERCENT) > 1e-10
-                    and row["hit"] != (row["pct"] >= WEEKLY_CONTINUATION_PERCENT))):
+                or row["hit"] != expected_hit):
             raise ValueError("Return or target is inconsistent with equity")
     full = weeks[:len(daily)//7]
     missed = [w for w in full if not w["hit"]]

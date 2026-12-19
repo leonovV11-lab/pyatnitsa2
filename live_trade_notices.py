@@ -43,6 +43,30 @@ class TradeNotices:
             INSERT OR IGNORE INTO trade_notices(route,identity,payload,state,ready_at) VALUES(?,?,?,'pending',?)
         """, (route, identity, json.dumps(payload, ensure_ascii=False, allow_nan=False), as_of)).rowcount)
 
+    @staticmethod
+    def replaceable_weekly_prompt(db: Connection, route: str, prefix: str, previous: int, current_id: str) -> bool:
+        """Retire only legacy prompts known not to have been sent. Caller holds the write transaction."""
+        legacy = (prefix + "5", prefix + "10")
+        rows = dict(db.execute("""
+            SELECT identity,state FROM trade_notices WHERE route=? AND identity IN (?,?,?)
+        """, (route, *legacy, current_id)))
+        if (current_id in rows or prefix + str(previous) not in rows
+                or any(s not in ("pending", "prepared", "superseded") for s in rows.values())):
+            return False
+        db.execute("""
+            UPDATE trade_notices SET state='superseded' WHERE route=? AND identity IN (?,?)
+            AND state IN ('pending','prepared')
+        """, (route, *legacy))
+        return True
+
+    def retire_unsent(self, route: str, notice: TradeNotice) -> None:
+        """A legacy question claimed by this worker has not reached the transport yet."""
+        with closing(self.connect()) as db, db:
+            db.execute("""
+                UPDATE trade_notices SET state='superseded'
+                WHERE route=? AND identity=? AND state='prepared' AND attempts=?
+            """, (route, notice.identity, notice.attempts))
+
     def claim(self, route: str, *, as_of: float) -> TradeNotice | None:
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
