@@ -87,6 +87,9 @@ class StudyTest(unittest.TestCase):
 
         slow = book([0.0] * 12)
         fast = book([0.0, 0.0, 0.0, 0.2] * 3)
+        last = study.paired(book([0.0] * 153 + [0.20]), book([0.0] * 154))
+        self.assertAlmostEqual(last["difference"], 1.2 ** (1 / 154) - 1)
+        self.assertGreater(last["quartet"][-1], 0)
         same = study.paired(fast, fast)
         self.assertEqual(same["difference"], 0)
         self.assertEqual(same["quartet"], [0.0, 0.0, 0.0])

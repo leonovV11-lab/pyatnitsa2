@@ -215,7 +215,6 @@ def paired(main: dict, other: dict) -> dict:
     n = len(times)
     if (
         n < 4
-        or n % 4
         or times != [w["start"] for w in other["weeks"]]
         or times != [times[0] + i * WEEK * BAR for i in range(n)]
     ):
@@ -224,8 +223,8 @@ def paired(main: dict, other: dict) -> dict:
     if not np.isfinite(returns).all() or np.any(returns < 0):
         raise ValueError("Unexpected capital")
     rng = np.random.default_rng(SEED)
-    start = rng.integers(0, n, (10000, n // 4, 1))
-    idx = ((start + np.arange(4)) % n).reshape(-1, n)
+    start = rng.integers(0, n, (10000, (n + 3) // 4, 1))
+    idx = ((start + np.arange(4)) % n).reshape(len(start), -1)[:, :n]
     a, b = returns.prod(axis=1) ** (1 / n)
     first, second = np.prod(returns[:, idx], axis=-1) ** (1 / n)
     return {
