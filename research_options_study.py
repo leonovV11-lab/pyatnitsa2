@@ -167,7 +167,10 @@ def protocol(root: Path) -> dict:
         "calendar": [EARLY, START, END],
         "index": verified(root / "index.npz"),
         "spot": verified(root / "bitget.npz"),
-        "warm": [verified(root.parent.parent / "data" / f"y{i}.npz") for i in (1, 2)],
+        "warm": [
+            verified(root.resolve().parent.parent / "data" / f"y{i}.npz")
+            for i in (1, 2)
+        ],
         "goal": WEEKLY_CONTINUATION_PERCENT,
         "baskets": list(BASKETS),
         "markets": list(SAMPLES),
@@ -203,7 +206,7 @@ def run(root: Path, out: Path, tag: str) -> None:
     tape = (
         root / "bitget.npz"
         if tag == "bitget"
-        else root.parent.parent
+        else root.resolve().parent.parent
         / "experts"
         / "data"
         / (("test" if tag == "kucoin" else tag) + ".npz")

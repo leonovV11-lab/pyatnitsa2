@@ -36,7 +36,7 @@ SUBSETS = ("core", "reserved", *COMPARISONS)
 
 
 def market(root: Path) -> Path:
-    return root.parent.parent / "breadth" / "data"
+    return root.resolve().parent.parent / "breadth" / "data"
 
 
 def manifest(root: Path, period: str) -> dict:

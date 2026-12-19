@@ -178,7 +178,7 @@ def benchmark(root: Path, year: int) -> Market:
     """Use only the two previously collected, calendar-specific cohorts available before 2024."""
     if year not in (1, 2):
         raise ValueError("Unexpected historical panel")
-    f = root.parent.parent / "data" / f"y{year}.npz"
+    f = root.resolve().parent.parent / "data" / f"y{year}.npz"
     verified(f)
     p = read(f)
     if (
@@ -203,7 +203,8 @@ def sample(root: Path, tag: str) -> Market:
     if tag == "bitget":
         return load_spot(root)
     m = previous_sample(
-        root.parent.parent / "experts" / "data", "test" if tag == "kucoin" else tag
+        root.resolve().parent.parent / "experts" / "data",
+        "test" if tag == "kucoin" else tag,
     )
     if tag == "kucoin":
         return Market(

@@ -3,6 +3,7 @@
 import json
 import tempfile
 import unittest
+from contextlib import chdir
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -75,6 +76,20 @@ class StudyTests(unittest.TestCase):
                     )
                 self.assertLess(trade["entry"], trade["exit"])
                 self.assertLess(trade["exit"], self.p.first + 30 * WEEK)
+
+    def test_relative_data_path_from_study_folder(self):
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch.object(
+                study, "verified", side_effect=lambda f: f.resolve().as_posix()
+            ),
+        ):
+            base = Path(d)
+            folder = base / "options" / "data"
+            folder.mkdir(parents=True)
+            expected = study.protocol(folder)
+            with chdir(folder.parent):
+                self.assertEqual(study.protocol(Path("data")), expected)
 
     def test_frozen_protocol_and_data_integrity(self):
         with (

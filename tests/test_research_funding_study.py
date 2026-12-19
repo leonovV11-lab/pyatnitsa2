@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from contextlib import chdir
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -70,6 +71,8 @@ class StudyTest(unittest.TestCase):
                     write(f.with_suffix(".json"), {"sha": digest(f)})
             snap = study.manifest(root, "development")
             self.assertEqual(len(snap), 6)
+            with chdir(root.parent):
+                self.assertEqual(study.manifest(Path("data"), "development"), snap)
             f = data / "history3.npz"
             f.write_bytes(b"new")
             with self.assertRaises(ValueError):
