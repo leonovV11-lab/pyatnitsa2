@@ -34,6 +34,7 @@ jobs:
       - run: ruff check research_barrier_cash.py research_barrier_data.py research_barrier_grid.py
       - run: ruff check research_barrier_mix.py research_barrier_signals.py research_barrier_study.py research_barrier_minutes.py
       - run: ruff check research_experts_data.py research_experts_votes.py research_experts_book.py research_experts_study.py
+      - run: ruff check research_funding_data.py research_funding_signals.py research_funding_study.py
       - run: ruff check research_allocation_data.py research_allocation_book.py research_allocation_bound.py research_allocation_study.py research_allocation_controls.py
       - run: ruff check research_network_data.py research_network_book.py research_network_study.py
       - run: ruff check research_spot_slices.py
