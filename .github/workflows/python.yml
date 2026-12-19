@@ -31,6 +31,10 @@ jobs:
       - run: ruff check research_relay_cash.py research_relay_data.py research_relay_features.py
       - run: ruff check research_relay_grid.py research_relay_mix.py research_relay_study.py
       - run: ruff check research_relay_limit.py research_relay_minutes.py research_relay_rotation.py
+      - run: ruff check research_barrier_cash.py research_barrier_data.py research_barrier_grid.py
+      - run: ruff check research_barrier_mix.py research_barrier_signals.py research_barrier_study.py research_barrier_minutes.py
+      - run: ruff check research_breadth_cash.py research_breadth_data.py research_breadth_features.py
+      - run: ruff check research_breadth_model.py research_breadth_search.py research_breadth_study.py
       - run: pyright
       - run: python -m compileall -q .
       - run: python -m unittest discover -s tests -v
