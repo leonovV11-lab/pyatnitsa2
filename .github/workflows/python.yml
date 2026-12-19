@@ -37,6 +37,7 @@ jobs:
       - run: ruff check research_funding_data.py research_funding_signals.py research_funding_study.py
       - run: ruff check research_options_data.py research_options_policy.py research_options_study.py
       - run: ruff check research_blend_grid.py research_blend_study.py
+      - run: ruff check research_flows_data.py research_flows_policy.py research_flows_study.py
       - run: ruff check research_joint_data.py research_joint_policy.py research_joint_liquidity.py research_joint_study.py
       - run: ruff check research_allocation_data.py research_allocation_book.py research_allocation_bound.py research_allocation_study.py research_allocation_controls.py
       - run: ruff check research_network_data.py research_network_book.py research_network_study.py
