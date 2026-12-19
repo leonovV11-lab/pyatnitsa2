@@ -51,6 +51,8 @@
     "research_options_data.py",
     "research_options_policy.py",
     "research_options_study.py",
+    "research_blend_grid.py",
+    "research_blend_study.py",
     "research_allocation_book.py",
     "research_allocation_bound.py",
     "research_allocation_controls.py",
