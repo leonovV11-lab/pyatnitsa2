@@ -2036,3 +2036,9 @@ python research_vote_study.py kucoin ../research/votes/data ../research/votes/ru
 python research_vote_study.py bybit ../research/votes/data ../research/votes/run
 python research_vote_study.py extra ../research/votes/data ../research/votes/run
 ```
+
+## Параллельная проверка рынка и общий спотовый портфель
+
+Исследовательский модуль `research_forecast_study.py` сохраняет прогноз изменения цены каждого доступного актива до проверки по будущим свечам. Четыре площадки используют один фиксированный стартовый бюджет. Решения не подключены к рабочему помощнику. На основной истории за 102 недели получено 5 недель от +5% чистыми и −52,41% суммарно.
+
+[Спецификация, воспроизведение и результаты проверки](HISTORICAL_FORECAST.md)
