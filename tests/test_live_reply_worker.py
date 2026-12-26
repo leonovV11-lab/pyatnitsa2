@@ -420,8 +420,8 @@ class LiveReplyTests(unittest.IsolatedAsyncioTestCase):
              command(3, "/arena_paper BTC")],
             asyncio.CancelledError,
         ]
-        positions = SimpleNamespace(command=AsyncMock(), callback=AsyncMock())
-        assistant = SimpleNamespace(handle=AsyncMock())
+        positions = Mock(command=AsyncMock(), callback=AsyncMock())
+        assistant = Mock(spec=SessionAssistant, handle=AsyncMock())
         with (patch("live_reply_worker.arena_owner_reply", new_callable=AsyncMock,
                     return_value="Историческое демо") as replay,
               patch("live_reply_worker.emit"),

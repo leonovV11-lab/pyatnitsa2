@@ -33,10 +33,12 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
             counts = Mock(return_value={"created": 4, "sent": 1, "pending": 1, "expired": 1, "unconfirmed": 1})
             assistant = SessionAssistant(sessions, ROUTE, None, live.telegram.count_session_sent, delivery_counts=counts)
             missing = await assistant.handle(1, "/status", as_of=STAMP)
+            assert missing is not None
             self.assertIn("Поиск выключен", missing.text)
             for i, step in enumerate(("/start", "OKX, 100 USDT, 1ч", "Нет активов"), 2):
                 await assistant.handle(i, step, as_of=STAMP)
             waiting = await assistant.handle(5, "/status", as_of=STAMP)
+            assert waiting is not None
             self.assertIn("Начать", waiting.text)
             self.assertIn("Поиск выключен", waiting.text)
             counts.assert_not_called()
@@ -44,6 +46,7 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
             with patch("live_session_assistant.emit") as logs:
                 await assistant.handle(6, "Начать", as_of=STAMP)
                 active = await assistant.handle(7, "/status", as_of=STAMP+5)
+            assert active is not None
             self.assertIn("Старт", active.text)
             self.assertIn("создано 4", active.text)
             self.assertIn("Telegram принял 1", active.text)
@@ -53,6 +56,7 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
             logs.assert_called_once_with({"type": "session_transition", "before": "confirm", "after": "active"})
             await assistant.handle(8, "/stop", as_of=STAMP+8)
             stopped = await assistant.handle(9, "/status", as_of=STAMP+9)
+            assert stopped is not None
             self.assertIn("остановлена", stopped.text)
             self.assertIn("/start", stopped.text)
 
@@ -64,7 +68,7 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
             wallet = AsyncMock(return_value=snapshot)
             assistant = SessionAssistant(
                 sessions, ROUTE, None, journal.telegram.count_session_sent,
-                wallet_readers={"okx": SimpleNamespace(wallet=wallet)},
+                wallet_readers={"okx": Mock(wallet=wallet)},
             )
 
             invalid = await assistant.handle(0, "/balance unsupported", as_of=STAMP)
@@ -108,7 +112,7 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
             wallet = AsyncMock(return_value=snapshot)
             assistant = SessionAssistant(
                 sessions, ROUTE, None, journal.telegram.count_session_sent,
-                wallet_readers={"okx": SimpleNamespace(wallet=wallet)},
+                wallet_readers={"okx": Mock(wallet=wallet)},
             )
 
             await assistant.handle(1, "/start", as_of=STAMP)
@@ -131,7 +135,7 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
             wallet = AsyncMock(return_value=snapshot)
             assistant = SessionAssistant(
                 sessions, ROUTE, None, journal.telegram.count_session_sent,
-                wallet_readers={"okx": SimpleNamespace(wallet=wallet)},
+                wallet_readers={"okx": Mock(wallet=wallet)},
             )
 
             await assistant.handle(1, "/start", as_of=STAMP)
@@ -161,7 +165,7 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
 
             assistant = SessionAssistant(
                 sessions, ROUTE, None, journal.telegram.count_session_sent,
-                wallet_readers={"okx": SimpleNamespace(wallet=wallet)},
+                wallet_readers={"okx": Mock(wallet=wallet)},
             )
 
             await assistant.handle(1, "/start", as_of=STAMP)
@@ -186,7 +190,7 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
             wallet = AsyncMock(side_effect=ReadPermissionRequired("no key details"))
             assistant = SessionAssistant(
                 sessions, ROUTE, None, journal.telegram.count_session_sent,
-                wallet_readers={"okx": SimpleNamespace(wallet=wallet)},
+                wallet_readers={"okx": Mock(wallet=wallet)},
             )
             await assistant.handle(1, "/start", as_of=STAMP)
             await assistant.handle(2, "OKX", as_of=STAMP)

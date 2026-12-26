@@ -42,8 +42,15 @@ def drawdown(nav: np.ndarray) -> float:
 
 class Book:
     def __init__(self, markets: dict[str, Market], mode: Mode, start: int, end: int):
-        if end <= start or (end - start) % WEEK or start < DATA_START or start % STEP:
-            raise ValueError("whole weeks only")
+        if (
+            end <= start
+            or ((end - start) % WEEK and end - start != 5 * DAY)
+            or start < DATA_START
+            or start % STEP
+        ):
+            raise ValueError(
+                "whole weeks or a separate five-day transfer slice required"
+            )
         self.start = start
         self.end = end
         self.offset = (start - DATA_START) // 60
@@ -259,6 +266,9 @@ class Book:
             or (self.used > 1.00000001).any()
         ):
             raise ArithmeticError("invalid NAV")
+        if (self.end - self.start) % WEEK:
+            # Deliberately omit an incomplete interval from every weekly counter.
+            return
         active = Counter((t["stamp"] - self.start) // WEEK for t in self.trades)
         for k, week in enumerate(range(self.start, self.end, WEEK)):
             a = k * (WEEK // 60)

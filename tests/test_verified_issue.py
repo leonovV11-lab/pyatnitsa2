@@ -81,6 +81,7 @@ class VerifiedTests(unittest.IsolatedAsyncioTestCase):
         for i in range(60):
             result = self.issue(i)
             self.assertIsNotNone(result)
+            assert result is not None
             with closing(self.db.connect()) as conn, conn:
                 conn.execute(
                     "UPDATE telegram_deliveries SET state=? WHERE signal_id=?",
@@ -118,6 +119,7 @@ class VerifiedTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(count, n)
                 if not n:
                     self.assertIn("наблюден", reason.lower())
+                    assert self.monitor.publisher is not None
                     self.monitor.publisher.flush.assert_not_awaited()
         with closing(self.db.connect()) as conn:
             self.assertEqual(

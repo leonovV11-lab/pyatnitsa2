@@ -97,6 +97,8 @@ def rank_diagnostic(frame: pd.DataFrame) -> dict:
 
 
 def summarize(book: Book) -> dict:
+    if not book.weeks:
+        raise ValueError("cannot mix partial observations with full weeks")
     r = np.asarray([w["return_pct"] for w in book.weeks])
     pnls = np.asarray([t["pnl"] for t in book.trades], float)
     completed = [t for t in book.trades if t["exit_at"] is not None]

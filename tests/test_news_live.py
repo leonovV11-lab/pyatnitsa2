@@ -125,6 +125,7 @@ class LiveSignalTests(unittest.TestCase):
             event = db.observe(release(now))
             self.assertIsNotNone(event)
             first = db.issue(event, "okx", "BTC/USDT", {"loss": 7.0}, cap=10, as_of=now)
+            assert first is not None
             self.assertEqual(first["status"], "active")
             self.assertIsNone(db.issue(event, "okx", "ETH/USDT", {"loss": 4.0}, cap=10, as_of=now))
             db = LiveJournal(Path(root) / "live.sqlite3")
@@ -172,6 +173,7 @@ class LiveSignalTests(unittest.TestCase):
             card = db.issue(event, "okx", "BTC/USDT", plan, as_of=midnight - 2, **options)
             self.assertIsNotNone(card)
             self.assertIsNotNone(db.telegram.claim_send("owner", midnight - 2))
+            assert card is not None
             db.telegram.finish_send(card["id"], DeliveryResult("sent", message_id=50), midnight - 2)
 
             db = LiveJournal(Path(root) / "live.sqlite3")
@@ -201,6 +203,7 @@ class LiveSignalTests(unittest.TestCase):
             plan = {"loss": 0.20, "qty": 0.1, "price": 30}
             card = db.issue(event, "okx", "BTC/USDT", plan, as_of=midnight - 3, **options)
             db.telegram.claim_send("owner", midnight - 3)
+            assert card is not None
             db.telegram.finish_send(card["id"], DeliveryResult("sent", message_id=50), midnight - 3)
             with patch("live_slots.time.time", return_value=midnight - 2):
                 self.assertEqual(db.slots.respond(card["id"], "enter", route="owner", message_id=50), "entered")
@@ -219,6 +222,7 @@ class LiveSignalTests(unittest.TestCase):
             card = db.issue(event, "okx", "BTC/USDT", plan, as_of=now, **options)
             self.assertIsNotNone(card)
             db.telegram.claim_send("owner", now)
+            assert card is not None
             db.telegram.finish_send(card["id"], DeliveryResult("sent", message_id=50), now)
             self.assertEqual(db.slots.respond(card["id"], "skip", route="owner", message_id=50), "skipped")
             self.assertIsNotNone(db.issue(event, "okx", "ETH/USDT", plan, as_of=now + 1, **options))
@@ -350,6 +354,7 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
                 await monitor.scan_once()
                 await monitor.scan_once()
                 send.assert_awaited_once()
+                assert send.await_args is not None
                 payload = send.await_args.args[2]
                 self.assertEqual(payload["source"], MARKET_CHART_SOURCE)
                 self.assertIsNone(payload["url"])
@@ -652,12 +657,12 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
             reader = SimpleNamespace(wallet=AsyncMock(side_effect=[FillHistoryUnavailable("timeout"), snapshot]))
             market = Mock(spec=Market, exchange="okx")
             market.instrument_rules = AsyncMock(side_effect=lambda symbol: InstrumentRules(
-                "okx", symbol, symbol.replace("/", "-"), *symbol.split("/"),
+                "okx", symbol, symbol.replace("/", "-"), symbol.split("/")[0], symbol.split("/")[1],
                 Decimal("0.01"), Decimal("0.001"), Decimal("0.001"), None, min_notional=Decimal(5),
             ))
             monitor = LiveMonitor(None, None, journal, options, publisher=publisher, technical_fee_rate=0.001,
                                   sessions=sessions, markets={"okx": market},
-                                  position_ops=SimpleNamespace(readers={"okx": reader}, ledger=ExecutionLedger(journal.connect)))
+                                  position_ops=Mock(spec=PositionOperations, readers={"okx": reader}, ledger=ExecutionLedger(journal.connect)))
             monitor.listed_news = {(event["id"], event["revision"])}
             candidates = [(event, symbol, {"setup": {"symbol": symbol}, "market": {}}) for symbol in symbols]
             quotes = {symbol: Quote(symbol, "okx", 99.99, 100, 10, 10, now) for symbol in symbols}
@@ -1064,6 +1069,7 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
             if (telegram and history_supported and not revised and team_complete
                     and not history_changed and not source_lost_on_final_quote):
                 send.assert_awaited_once()
+                assert send.await_args is not None
                 self.assertEqual(send.await_args.args[1], 1234)
             else:
                 send.assert_not_awaited()

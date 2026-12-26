@@ -44,6 +44,7 @@ from live_pressure_watch import PressureWatch
 from live_public_venues import PublicVenueRegistry
 from live_readiness import readiness_report
 from live_reply_worker import (
+    PollHealth,
     check_reply_transport,
     run_replies,
     run_trade_notices,
@@ -642,6 +643,7 @@ class LiveMonitor:
         self.manual_replies = manual_replies
         self.daily_risk_cap = daily_risk_cap
         self.technical_fee_rate = technical_fee_rate
+        self.poll_health: PollHealth | None = None
         self.experimental_continuation = getattr(options, "experimental_continuation", False)
         self.confirmed_continuation = getattr(options, "experimental_confirmed_continuation", False)
         self.minute_confirmed_continuation = getattr(options, "experimental_minute_continuation", False)
@@ -1111,6 +1113,9 @@ class LiveMonitor:
                     self.journal.market_evidence.record(event, "market_chart", book, as_of=time.time())
         if observations:
             self.journal.market_evidence.record_entry_observations(self.venue, observations, as_of=time.time())
+        if self.poll_health is not None and self.poll_health.status(time.monotonic()) != "ready":
+            return 0, "Ожидаю подтверждения приёма команд Telegram. Наблюдения продолжаются."
+
         def rank(row):
             plan, event, symbol, draft = row
             evidence = plan["execution_expectancy"]
@@ -1311,6 +1316,8 @@ class LiveMonitor:
         selected_session = None
         if self.position_ops is not None:
             self.position_ops.source_health = dict(health)
+        if self.poll_health is not None:
+            emit({"type": "telegram_poll_health", "state": self.poll_health.status(time.monotonic())})
         if self.sessions is not None and self.publisher is not None:
             selected_session = self.sessions.active(self.publisher.route, as_of=now)
             if selected_session is None or selected_session.venue is None:
@@ -1541,10 +1548,12 @@ async def run_monitor(options, journal, publisher=None):
                         edit_lock=publisher.edit_lock,
                     ))
                 elif assistant is not None:
-                    tasks.create_task(run_replies(
+                    monitor.poll_health = PollHealth()
+                    receiver = tasks.create_task(run_replies(
                         publisher.bot, publisher.chat_id, publisher.route, None, wake, assistant=assistant,
-                        positions=positions,
+                        positions=positions, health=monitor.poll_health,
                     ))
+                    receiver.add_done_callback(monitor.poll_health.finished)
                     if positions is not None:
                         tasks.create_task(run_trade_notices(
                             publisher.bot, publisher.chat_id, assistant, positions.notices,

@@ -4,6 +4,7 @@ import asyncio
 import re
 import time
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from sqlite3 import Connection, OperationalError
 from time import monotonic
@@ -323,11 +324,32 @@ def _log_response(status: str, received: float, started: float, message_age_ms: 
     })
 
 
+@dataclass
+class PollHealth:
+    """Monotonic heartbeat, independent of market scans and outgoing traffic."""
+
+    last_success: float | None = None
+    stopped: bool = False
+
+    def status(self, now: float) -> str:
+        if self.stopped:
+            return "stopped"
+        if self.last_success is None:
+            return "waiting"
+        return "ready" if 0 <= now - self.last_success <= 3 * _POLL_TIMEOUT else "stale"
+
+    def finished(self, task: asyncio.Task) -> None:
+        self.stopped = True
+        if not task.cancelled():
+            emit({"type": "telegram_poll_health", "state": "stopped"})
+
+
 async def run_replies(
     bot: Bot, chat_id: int, route: str, slots: ReplySlots | None, wake: asyncio.Event, *,
     edit_lock: asyncio.Lock | None = None,
     assistant: SessionAssistant | None = None,
     positions: PositionOperations | None = None,
+    health: PollHealth | None = None,
 ) -> None:
     """Poll private owner commands or manual replies without modifying webhook settings."""
     chat_id = parse_chat_id(chat_id)
@@ -371,6 +393,8 @@ async def run_replies(
             continue
 
         received = monotonic()
+        if health is not None:
+            health.last_success = received
         emit({"type": "telegram_poll", "updates": len(updates), "duration_ms": int((received - polling) * 1000)})
         delay = 1
         for update in updates:

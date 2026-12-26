@@ -22,7 +22,7 @@ def issue(journal, now, *, route="owner"):
     return journal.issue(event, "okx", "BTC/USDT", {"loss": 2.0}, cap=10, as_of=now, telegram_route=route)
 
 
-def queue_setup(journal, now, *, expires_at):
+def queue_setup(journal, now, *, expires_at) -> dict:
     payload = {"type": "technical_setup", "id": "setup-alert"}
     with closing(journal.connect()) as db, db:
         db.execute("""
@@ -129,6 +129,7 @@ class DeliveryJournalTests(unittest.TestCase):
             self.assertIsNone(second.telegram.claim_send("different-owner", now))
             self.assertIsNotNone(first.telegram.claim_send("owner", now))
             self.assertIsNone(second.telegram.claim_send("owner", now))
+            assert alert is not None
             first.telegram.finish_send(alert["id"], DeliveryResult("sent", message_id=21), now + 1)
             self.assertEqual(second.telegram.counts()["sent"], 1)
             self.assertIsNone(second.telegram.claim_send("owner", now + 2))
@@ -158,6 +159,7 @@ class DeliveryJournalTests(unittest.TestCase):
             journal = LiveJournal(Path(root) / "news.sqlite3")
             alert = issue(journal, now)
             self.assertIsNotNone(journal.telegram.claim_send("owner", now))
+            assert alert is not None
             journal.telegram.finish_send(alert["id"], DeliveryResult("rate_limited", retry_after=1), now + 1)
             self.assertIsNone(journal.telegram.claim_send("owner", now + 1.5))
             self.assertIsNotNone(journal.telegram.claim_send("owner", now + 2.5))
@@ -212,6 +214,7 @@ class TelegramPublisherTests(unittest.IsolatedAsyncioTestCase):
         ):
             clock.time.side_effect = [102.0, 105.0, 105.0]
             await publisher.flush()
+        assert send.await_args is not None
         self.assertIs(send.await_args.args[2]["_read_configured"], False)
         self.assertNotIn("_read_configured", signal)
         logs.assert_called_once_with({
@@ -232,12 +235,14 @@ class TelegramPublisherTests(unittest.IsolatedAsyncioTestCase):
                 patch("live_delivery.emit"),
             ):
                 await publisher.flush()
+                assert send.await_args is not None
                 self.assertEqual(send.await_args.args[1:3], (1234, alert))
                 edit.assert_not_awaited()
                 journal.invalidate({"fed": "timeout"}, now + 1)
                 await publisher.flush()
                 await publisher.flush()
                 edit.assert_awaited_once()
+                assert edit.await_args is not None
                 self.assertEqual(edit.await_args.args[1:3], (1234, 42))
                 self.assertEqual(edit.await_args.args[-1], "source_unavailable")
                 self.assertEqual(send.await_count, 1)

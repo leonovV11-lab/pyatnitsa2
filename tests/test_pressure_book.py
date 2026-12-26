@@ -91,6 +91,20 @@ class BookTests(unittest.TestCase):
         self.assertLessEqual(max(book.used), 1.0)
         self.assertLessEqual(max(book.slots), 5)
 
+    def test_partial_transfer_cannot_produce_a_weekly_hit(self):
+        from research_pressure_metrics import summarize
+
+        b = replay(
+            pd.DataFrame([idea(T)]),
+            {"BTC": market()},
+            Mode("primary"),
+            start=T,
+            end=T + 5 * DAY,
+        )
+        self.assertEqual(b.weeks, [])
+        self.assertEqual(len(b.nav), 7201)
+        self.assertRaises(ValueError, summarize, b)
+
     def test_reject_outcomes_passed_as_inputs(self):
         frame = pd.DataFrame([idea(T, actual6h=0.6)])
         self.assertRaises(
