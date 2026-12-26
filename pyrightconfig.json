@@ -173,6 +173,9 @@
     "research_radar_data.py",
     "research_radar_events.py",
     "research_radar_study.py",
+    "research_radar_audit.py",
+    "research_radar_ranking.py",
+    "research_radar_verify.py",
     "research_review_value.py",
     "news_live.py"
   ],
