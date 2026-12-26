@@ -336,7 +336,10 @@ class SessionJournal:
 
     def active(self, route: str, *, as_of: float, db: Connection | None = None) -> Session | None:
         session = _latest(db, route, as_of) if db is not None else self.get(route, as_of=as_of)
-        return session if session is not None and session.phase == "active" else None
+        if (session is None or session.phase != "active" or session.started_at is None
+                or session.ends_at is None or not session.started_at <= as_of < session.ends_at):
+            return None
+        return session
 
     @staticmethod
     def weekly_target_level(db: Connection, route: str, venue: str, *, week_start: float) -> int:

@@ -758,7 +758,7 @@ class LiveMonitor:
             emit({"type": "market_radar", "venue": self.venue, **view.metrics()})
         # This prioritizes a new chart check only. A move that already happened
         # never becomes an entry, nor can it bypass the execution history check.
-        movers = view.priority if view is not None else ()
+        movers = tuple(s for s in view.priority if s in active) if view is not None else ()
         priorities = dict.fromkeys(
             symbol for symbol in (*CATALOG_REFERENCE_PAIRS, *movers[:3], *related, *movers[3:], *self.liquid_pairs)
             if symbol in active

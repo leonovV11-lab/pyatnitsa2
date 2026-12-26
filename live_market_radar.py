@@ -24,6 +24,8 @@ _HORIZONS = (60, 300)
 _HISTORY_LIMIT = int(max(_HORIZONS) / _INTERVAL) + 3
 _MIN_MOVE = 0.001
 _NOTIFY_INTERVAL = 15.0
+_BULLETIN_INTERVAL = 60.0
+_BULLETIN_LIMIT = 5
 _Session = tuple[int, Market]
 _Current = Callable[[], _Session | None]
 _History = dict[str, list[tuple[float, float]]]
@@ -221,6 +223,7 @@ class MarketRadar:
         self._clock, self._monotonic, self._sleep = clock, monotonic, sleep
         self._next_notify = -math.inf
         self._subscription: tuple[int, str] | None = None
+        self.subscription_version = 0
         self._cooldown: dict[str, float] = {}
         self._next_bulletin = -math.inf
         self._reset(None)
@@ -232,6 +235,7 @@ class MarketRadar:
             self._subscription = None
         self._next_notify = -math.inf
         self._cooldown.clear()
+        self._bulletins: dict[str, float] = {}
         self.outcomes = RadarOutcomes()
         self._view = RadarSnapshot()
         self._history: _History = {}
@@ -240,7 +244,18 @@ class MarketRadar:
     def follow(self, session_id: int, venue: str, enabled: bool) -> None:
         # In-memory and limited to the confirmed session. Never restore an
         # opt-in for a new session, another venue or after a restart.
-        self._subscription = (session_id, venue) if enabled else None
+        key = (session_id, venue)
+        if enabled and self._subscription != key:
+            self.subscription_version += 1
+            self._subscription = key
+            # A just-enabled viewer may see this exact fresh snapshot once.
+            current = self.snapshot(session_id, venue, now=self._clock())
+            until = self._monotonic() + DEFAULT_QUOTE_MAX_AGE
+            self._bulletins = dict.fromkeys(current.priority[:_BULLETIN_LIMIT], until)
+        elif not enabled and self._subscription == key:
+            # A late failure from a previous subscription must not revoke a new one.
+            self._subscription = None
+            self._bulletins.clear()
 
     def following(self, session_id: int, venue: str) -> bool:
         return self._subscription == (session_id, venue)
@@ -248,13 +263,23 @@ class MarketRadar:
     def defer(self, seconds: int) -> None:
         self._next_bulletin = max(self._next_bulletin, self._monotonic() + seconds)
 
+    def notice_delay(self) -> float | None:
+        """Wake at the end of a cooldown even if no further symbol crosses."""
+        if not self._bulletins:
+            return None
+        # The previous snapshot may expire just before its replacement arrives.
+        return max(1.0, self._next_bulletin - self._monotonic())
+
     def notice(self, session_id: int, venue: str) -> str | None:
         now = self._monotonic()
-        if not self.following(session_id, venue) or now < self._next_bulletin:
+        if self._key != (session_id, venue) or not self.following(session_id, venue):
+            return None
+        self._bulletins = {s: end for s, end in self._bulletins.items() if end > now}
+        if not self._bulletins or now < self._next_bulletin:
             return None
         view = self.snapshot(session_id, venue, now=self._clock())
         self._cooldown = {s: at for s, at in self._cooldown.items() if at > now}
-        picked = [s for s in view.priority if s not in self._cooldown][:5]
+        picked = [s for s in view.priority if s in self._bulletins and s not in self._cooldown]
         if not picked:
             return None
         lines = [f"{venue.upper()} · обзор движения, не сигнал на покупку.",
@@ -265,7 +290,8 @@ class MarketRadar:
             self._cooldown[symbol] = now + 300
         # Claim before awaiting Telegram. An unconfirmed receipt must not
         # trigger a repeat of an old price observation.
-        self.defer(60)
+        self._bulletins.clear()
+        self._next_bulletin = now + _BULLETIN_INTERVAL
         lines.append("Движение уже произошло. /radar — последующие проверки. /radar_off — отключить обзоры.")
         return "\n".join(lines)
 
@@ -328,6 +354,20 @@ class MarketRadar:
         self._pending.update(new)
         self._view, self._history = view, history
         now = self._monotonic()
+        if self._key is not None and self._subscription == self._key:
+            # One bounded digest, independent of chart wake-ups. Keep only
+            # continuous, fresh moves and rank them by the latest observation.
+            pending = {}
+            for symbol in view.priority:
+                if self._cooldown.get(symbol, -math.inf) > now:
+                    continue
+                expiry = (now + _BULLETIN_INTERVAL + _INTERVAL if symbol in new
+                          else self._bulletins.get(symbol, -math.inf))
+                if expiry > now:
+                    pending[symbol] = expiry
+                    if len(pending) == _BULLETIN_LIMIT:
+                        break
+            self._bulletins = pending
         if self._pending and now >= self._next_notify:
             at = self._clock()
             if not any(_fresh(_stamp(view.quotes[s]), at) for s in self._pending):
@@ -358,9 +398,10 @@ class MarketRadar:
                     continue
 
                 view, history = await self._poll(session[1])
-                if not self._matches(_active(current)):
-                    self._reset(None)
-                    await self._sleep(1)
+                active = _active(current)
+                if not self._matches(active):
+                    self._reset(active)
+                    due = 0.0
                     continue
                 self._publish(view, history, notify)
                 if view.consecutive_errors:

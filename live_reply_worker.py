@@ -30,7 +30,7 @@ from telegram.error import (
 )
 
 from live_market_radar import MarketRadar
-from live_position_ops import PositionOperations
+from live_position_ops import PositionOperations, PositionReply
 from live_session import Session, moscow_week_start
 from live_session_assistant import SessionAssistant
 from live_telegram import (
@@ -247,20 +247,27 @@ async def _send_confirmed(bot: Bot, chat_id: int, text: str, *, keyboard=None,
 async def run_radar_notices(bot: Bot, chat_id: int, radar: MarketRadar, current, update: asyncio.Event) -> None:
     """Optional owner-only readout. No trading keyboard, slots, retries or PnL."""
     while True:
-        await update.wait()
+        try:
+            async with asyncio.timeout(radar.notice_delay()):
+                await update.wait()
+        except TimeoutError:
+            pass
         update.clear()
         try:
             active = current()
             if active is None:
                 continue
-            text = radar.notice(active[0], active[1].exchange)
+            key = active[0], active[1].exchange
+            text = radar.notice(*key)
             if text is None:
                 continue
+            subscription = radar.subscription_version
             result, seconds = await _send_confirmed(bot, chat_id, text)
-            if result == "rate_limited":
-                radar.defer(seconds)
-            elif result == "rejected":
-                radar.follow(active[0], active[1].exchange, False)
+            if subscription == radar.subscription_version and radar.following(*key):
+                if result == "rate_limited":
+                    radar.defer(seconds)
+                elif result == "rejected":
+                    radar.follow(*key, False)
             _log("radar_" + result)
         except Exception:  # noqa: BLE001 - optional bulletins must not stop owner commands or the scanner
             _log("radar_unavailable")
@@ -453,13 +460,26 @@ async def run_replies(
                         if await _send_owner_text(bot, chat_id, body):
                             _log("paper_arena_replied")
                     elif assistant is not None and slots is None and message.text:
-                        command = message.text.strip().partition(" ")[0].casefold()
+                        command = arena_command[0].casefold() if arena_command else ""
                         stamp = getattr(message, "date", None)
                         age = (
                             int(max(0, time.time() - stamp.timestamp()) * 1000)
                             if isinstance(stamp, datetime) and stamp.tzinfo else None
                         )
-                        action = await positions.command(message.text) if positions is not None else None
+                        action = None
+                        if positions is not None and command in ("/radar_on", "/radar_off"):
+                            now = time.time()
+                            session = assistant.journal.active(route, as_of=now)
+                            if session is None:
+                                action = PositionReply("Для обзора рынка начни сессию через /start.")
+                            elif (not isinstance(stamp, datetime) or not stamp.tzinfo or session.started_at is None
+                                  or session.ends_at is None or not session.started_at <= now < session.ends_at
+                                  or not int(session.started_at) <= stamp.timestamp() <= now):
+                                # Telegram dates have whole-second precision. Never apply
+                                # an earlier session's queued command to this subscription.
+                                action = PositionReply("Уведомления не изменены. Повтори команду в текущей сессии.")
+                        if positions is not None and action is None:
+                            action = await positions.command(message.text)
                         reply = (
                             await assistant.handle(update.update_id, message.text, as_of=time.time())
                             if action is None else None

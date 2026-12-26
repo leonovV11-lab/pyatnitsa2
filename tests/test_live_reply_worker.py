@@ -1,6 +1,7 @@
 import asyncio
 import unittest
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -106,6 +107,31 @@ class LiveReplyTests(unittest.IsolatedAsyncioTestCase):
         self.slots.skip_pending.assert_called_once_with(ROUTE)
         self.assertTrue(self.wake.is_set())
         self.assertEqual(self.bot.send_message.await_args.kwargs["chat_id"], CHAT_ID)
+
+    async def test_radar_toggles_require_a_timestamp_in_the_active_session(self):
+        now = 1_800_000_000
+        assistant = Mock()
+        assistant.journal.active.return_value = SimpleNamespace(started_at=now - 60, ends_at=now + 60)
+        positions = AsyncMock()
+        positions.command.return_value = SimpleNamespace(text="ok", reply_to=None, choices=())
+        updates = []
+        for i, (text, offset) in enumerate((
+            ("/radar_on", -61), ("/radar_off", -61), ("/radar_on", None),
+            ("/radar_on\nextra", -61), ("/radar_on", -10), ("/radar_off", -1),
+        )):
+            msg = command(i, text)
+            if offset is not None:
+                msg.message.date = datetime.fromtimestamp(now + offset, UTC)
+            updates.append(msg)
+        self.bot.get_webhook_info.return_value = SimpleNamespace(url="")
+        self.bot.get_updates.side_effect = [updates, asyncio.CancelledError]
+        self.bot.send_message.return_value = SimpleNamespace(chat=chat(), message_id=42)
+        with (patch("live_reply_worker.time.time", return_value=now), patch("live_reply_worker.emit"),
+              self.assertRaises(asyncio.CancelledError)):
+            await run_replies(self.bot, CHAT_ID, ROUTE, None, self.wake, assistant=assistant, positions=positions)
+        self.assertEqual(positions.command.await_args_list, [call("/radar_on"), call("/radar_off")])
+        self.assertEqual(self.bot.send_message.await_count, len(updates))
+        assistant.handle.assert_not_called()
 
     async def test_preflight_checks_existing_webhook_without_deleting_it(self):
         self.bot.get_webhook_info.return_value = SimpleNamespace(url="")
@@ -298,8 +324,6 @@ class LiveReplyTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Началась новая неделя", self.bot.send_message.await_args.kwargs["text"])
 
     async def test_v3_receiver_recovers_and_tracks_delay_without_payload(self):
-        from datetime import UTC, datetime
-
         from telegram.error import Forbidden
 
         with TemporaryDirectory() as root:

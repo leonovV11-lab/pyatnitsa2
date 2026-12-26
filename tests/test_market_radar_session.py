@@ -63,6 +63,7 @@ class RadarWiringTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIsNone(monitor.radar_session())
             answer = await ops.command("/radar")
+            assert answer is not None
             self.assertIn("/start", answer.text)
             now = time.time()
             for i, text in enumerate(
@@ -70,7 +71,11 @@ class RadarWiringTests(unittest.IsolatedAsyncioTestCase):
             ):
                 sessions.handle("one", i, text, as_of=now)
             active = sessions.active("one", as_of=now)
+            assert active is not None
             self.assertEqual(monitor.radar_session(), (active.id, market))
+            with patch("news_live.time.time", return_value=now - 1):
+                self.assertIsNone(monitor.radar_session())
+            self.assertIsNone(sessions.active("one", as_of=now - 0.1))
             monitor.sweep_session = active.id
             catalog = ("BTC/USDT", "ETH/USDT", *(f"C{i}/USDT" for i in range(100)))
             focus = catalog[-1]
@@ -93,11 +98,25 @@ class RadarWiringTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(focus, selected[:8])
                 self.assertEqual(len(selected), len(set(selected)))
                 quotes.assert_not_awaited()
+                # Ineligible leaders must not use the slots for priority chart checks.
+                radar.snapshot.return_value = RadarSnapshot(
+                    catalog=len(catalog),
+                    quotes=books,
+                    priority=("A/BTC", "B/BTC", "C/BTC", focus),
+                )
+                ranked = await monitor.scan_symbols(tuple(f"C{i}" for i in range(24)))
+                self.assertIn(focus, ranked[:8])
             message = await ops.command("/radar")
+            assert message is not None
             self.assertIn("102/102", message.text)
             self.assertIn("наблюдение", message.text)
             self.assertEqual(radar.snapshot.call_args.args, (active.id, "okx"))
             self.assertEqual(radar.report.call_args.args, (active.id, "okx"))
+            with patch.dict(ops.markets, clear=True):
+                pending = await ops.command("/radar_on")
+                assert pending is not None
+                self.assertIn("не подключена", pending.text)
+                radar.follow.assert_not_called()
             await ops.command("/radar_on")
             radar.follow.assert_called_with(active.id, "okx", True)
             await ops.command("/radar_off")
@@ -105,4 +124,6 @@ class RadarWiringTests(unittest.IsolatedAsyncioTestCase):
             sessions.handle("one", 5, "/stop", as_of=now + 1)
             with patch("time.time", return_value=now + 2):
                 self.assertIsNone(monitor.radar_session())
-                self.assertIn("/start", (await ops.command("/radar")).text)
+                after = await ops.command("/radar")
+                assert after is not None
+                self.assertIn("/start", after.text)

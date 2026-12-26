@@ -430,6 +430,8 @@ class PositionOperations:
                 return PositionReply("Для обзора рынка начни сессию через /start.")
             if self.radar is None:
                 return PositionReply("Обзор всех котировок в этом режиме отключён. Доступна команда /watch.")
+            if command != "/radar_off" and self.markets.get(session.venue) is None:
+                return PositionReply("Биржа сессии пока не подключена. После восстановления котировок повтори команду.")
             if command != "/radar":
                 enabled = command == "/radar_on"
                 self.radar.follow(session.id, session.venue, enabled)
