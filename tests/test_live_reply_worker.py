@@ -297,6 +297,67 @@ class LiveReplyTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.wake.is_set())
             self.assertIn("Началась новая неделя", self.bot.send_message.await_args.kwargs["text"])
 
+    async def test_v3_receiver_recovers_and_tracks_delay_without_payload(self):
+        from datetime import UTC, datetime
+
+        from telegram.error import Forbidden
+
+        with TemporaryDirectory() as root:
+            assistant, _ = self.weekly_session(root, 1_800_000_000)
+            self.bot.get_webhook_info.side_effect = [
+                SimpleNamespace(url="https://invalid.example/private"), SimpleNamespace(url=""),
+                SimpleNamespace(url=""),
+            ]
+            self.bot.send_message.return_value = SimpleNamespace(chat=chat(), message_id=42)
+            msg = command(5, "/status extra_private_text")
+            msg.message.date = datetime.fromtimestamp(1_799_999_994, UTC)
+            self.bot.get_updates.side_effect = [Forbidden("secret"), [], [msg], asyncio.CancelledError]
+            with (
+                patch("live_reply_worker.time.time", return_value=1_800_000_000),
+                patch("live_reply_worker.asyncio.sleep", new_callable=AsyncMock) as sleep,
+                patch("live_reply_worker.emit") as log,
+                self.assertRaises(asyncio.CancelledError),
+            ):
+                await run_replies(self.bot, CHAT_ID, ROUTE, None, self.wake, assistant=assistant)
+            self.bot.delete_webhook.assert_not_awaited()
+            self.assertGreaterEqual(sleep.await_count, 2)
+            events = [entry.args[0] for entry in log.call_args_list]
+            for secret in ("secret", "extra_private_text", "invalid.example", str(CHAT_ID), ROUTE):
+                self.assertNotIn(secret, str(events))
+            self.assertTrue(any(e.get("status") == "telegram_polling_rejected" for e in events))
+            self.assertTrue(any(e["type"] == "telegram_poll" and e["updates"] == 0 for e in events))
+            self.assertTrue(any(e["type"] == "telegram_response" and e["message_age_ms"] == 6000
+                                and e["status"] == "sent" for e in events))
+            self.assertIn("Опрос Telegram", self.bot.send_message.await_args.kwargs["text"])
+            self.assertEqual(self.bot.get_updates.await_args.kwargs["offset"], 6)
+
+    async def test_receiver_keeps_offset_on_recovery_and_does_not_claim_unconfirmed_response(self):
+        from telegram.error import BadRequest, InvalidToken
+
+        with TemporaryDirectory() as root:
+            assistant, _ = self.weekly_session(root, 1_800_000_000)
+            self.bot.get_webhook_info.side_effect = [
+                InvalidToken("secret"), SimpleNamespace(url=""), SimpleNamespace(url=""),
+            ]
+            self.bot.send_message.return_value = SimpleNamespace(chat=chat(CHAT_ID + 1), message_id=42)
+            self.bot.get_updates.side_effect = [
+                [command(5, "/status")], BadRequest("secret"), [command(6, "/help")], asyncio.CancelledError,
+            ]
+            with (
+                patch("live_reply_worker.time.time", return_value=1_800_000_000),
+                patch("live_reply_worker.asyncio.sleep", new_callable=AsyncMock) as sleep,
+                patch("live_reply_worker.emit") as log,
+                self.assertRaises(asyncio.CancelledError),
+            ):
+                await run_replies(self.bot, CHAT_ID, ROUTE, None, self.wake, assistant=assistant)
+            self.assertEqual([u.kwargs["offset"] for u in self.bot.get_updates.await_args_list], [None, 6, 6, 7])
+            self.assertEqual(sleep.await_args_list, [call(60), call(60)])
+            events = [entry.args[0] for entry in log.call_args_list]
+            self.assertNotIn("secret", str(events))
+            self.assertNotIn("command_replied", str(events))
+            self.assertEqual([e["status"] for e in events if e["type"] == "telegram_response"],
+                             ["unconfirmed", "unconfirmed"])
+
     async def test_help_distinguishes_weekly_goal_from_day_and_session_reports(self):
         with TemporaryDirectory() as folder:
             assistant, _ = self.weekly_session(folder, 1_800_000_000)

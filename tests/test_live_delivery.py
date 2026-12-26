@@ -42,6 +42,46 @@ class DeliveryJournalTests(unittest.TestCase):
             self.assertIsNone(journal.telegram.claim_send("owner", now, session_only=True))
             self.assertEqual(journal.telegram.counts(), {"skipped": 1})
 
+    def test_v3_session_counts_include_expiry_and_isolate_owner(self):
+        now = time.time()
+        with TemporaryDirectory() as root:
+            live = LiveJournal(Path(root) / "news.sqlite3")
+            setup = queue_setup(live, now, expires_at=now+5)
+            setup["session_id"] = 81
+            with closing(live.connect()) as db, db:
+                db.execute("UPDATE live_setups SET payload=?", (json.dumps(setup),))
+            self.assertEqual(live.telegram.session_counts("owner", 81)["pending"], 1)
+            self.assertIsNone(live.telegram.claim_send("owner", now+5))
+            result = live.telegram.session_counts("owner", 81)
+            self.assertEqual((result["created"], result["sent"], result["expired"]), (1, 0, 1))
+            self.assertEqual(live.telegram.session_counts("other", 81)["created"], 0)
+            self.assertEqual(live.telegram.session_counts("owner", 82)["created"], 0)
+
+    def test_queued_cards_from_ended_session_cannot_delay_current_cards(self):
+        from live_session import SessionJournal
+
+        now = time.time()
+        with TemporaryDirectory() as root:
+            live = LiveJournal(Path(root) / "news.sqlite3")
+            sessions = SessionJournal(live.connect)
+            for i, step in enumerate(("/start", "OKX, 100 USDT, 1ч", "Нет активов", "Начать"), 1):
+                sessions.handle("owner", i, step, as_of=now)
+            with closing(live.connect()) as db, db:
+                for i, session_id in enumerate((99, 99, 1)):
+                    signal_id = f"card-{i}"
+                    payload = {"session_id": session_id, "id": signal_id}
+                    db.execute("""
+                        INSERT INTO live_setups (id,event_id,revision,source,venue,symbol,issued_at,expires_at,status,payload)
+                        VALUES (?, ?, 'rev', 'fed', 'okx', 'BTC/USDT', ?, ?, 'active', ?)
+                    """, (signal_id, signal_id, now + i, now + 5, json.dumps(payload)))
+                    live.telegram.enqueue(db, signal_id, "owner", now)
+            current = live.telegram.claim_send("owner", now + 2, session_only=True)
+            self.assertEqual(current, {"session_id": 1, "id": "card-2"})
+            self.assertEqual(live.telegram.session_counts("owner", 99)["skipped"], 2)
+            self.assertEqual(live.telegram.session_counts("owner", 1)["pending"], 1)
+            self.assertIsNone(live.telegram.claim_send("owner", now + 32, session_only=True))
+            self.assertEqual(live.telegram.session_counts("owner", 1)["unconfirmed"], 1)
+
     def test_photo_delivery_keeps_edit_format_across_restart(self):
         now = time.time()
         with TemporaryDirectory() as root:
@@ -154,6 +194,30 @@ class TelegramPublisherTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await run(options, None))
         monitor.assert_not_awaited()
         bot.send_message.assert_not_awaited()
+
+    async def test_publisher_tracks_remaining_ttl_and_does_not_log_private_details(self):
+        from unittest.mock import Mock
+
+        outbox = Mock()
+        signal = {"session_id": 77, "id": "test-key", "venue": "okx", "issued_at": 100, "expires_at": 110}
+        outbox.claim_send.return_value = signal
+        outbox.finish_send.return_value = "sent"
+        outbox.claim_update.return_value = None
+        publisher = TelegramPublisher(object(), 1234, "test-route", outbox)
+        publisher.read_venues = frozenset({"binance"})
+        with (
+            patch("live_delivery.send_signal", new=AsyncMock(return_value=DeliveryResult("sent", message_id=42))) as send,
+            patch("live_delivery.time") as clock,
+            patch("live_delivery.emit") as logs,
+        ):
+            clock.time.side_effect = [102.0, 105.0, 105.0]
+            await publisher.flush()
+        self.assertIs(send.await_args.args[2]["_read_configured"], False)
+        self.assertNotIn("_read_configured", signal)
+        logs.assert_called_once_with({
+            "type": "telegram_delivery", "status": "sent", "reason": None,
+            "queue_ms": 2000, "request_ms": 3000, "ttl_ms": 5000,
+        })
 
     async def test_publisher_sends_to_owner_then_edits_the_same_message_once(self):
         now = time.time()

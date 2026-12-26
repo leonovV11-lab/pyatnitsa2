@@ -314,7 +314,11 @@ class CcxtMarket(Market):
             raise MarketError("Crossed spot quote")
         return Quote(symbol, self.exchange, bid, ask, bid_size, ask_size, at, source)
 
-    async def quotes(self, symbols, *, require_catalog=False):
+    async def catalog_quotes(self, symbols):
+        return await self.quotes(symbols, batch_only=True)
+
+    async def quotes(self, symbols, *, require_catalog=False, batch_only=False):
+        """One native batch for a market sweep. Selected instruments may also use depth."""
         requested = tuple(dict.fromkeys(symbols))
         if not requested:
             return {}
@@ -334,6 +338,8 @@ class CcxtMarket(Market):
                         continue
             except MarketError:
                 pass
+        if batch_only:
+            return {symbol: quote for symbol, quote in quotes.items() if quote.is_fresh()}
         missing = [symbol for symbol in listed if symbol not in quotes][:_BOOK_FALLBACK_LIMIT]
         result = await asyncio.gather(*(self.quote(symbol) for symbol in missing), return_exceptions=True)
         for symbol, quote in zip(missing, result, strict=True):

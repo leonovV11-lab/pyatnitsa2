@@ -23,7 +23,7 @@ from live_position_ops import PositionOperations, _fixed, _modeled_size
 from live_session import SessionJournal
 from live_session_pnl import FillHistoryUnavailable
 from live_telegram import DeliveryResult
-from live_venue_readers import BinanceVenueReader, OkxVenueReader
+from live_venue_readers import BinanceVenueReader, OkxVenueReader, WalletSnapshot
 from market import InstrumentRules, Market, MarketError, OrderBook, Quote
 from news_live import LiveJournal, LiveMonitor
 
@@ -79,6 +79,191 @@ class BuyDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         reader.read = AsyncMock(side_effect=read)
         reader.order_state = AsyncMock(side_effect=lambda symbol, order: states[order])
 
+    def legacy_duplicate(self, live, first, issued_at):
+        # Earlier versions could publish a second valid card for this asset in the same session.
+        signal = "f" * 32
+        with closing(live.connect()) as db, db:
+            db.execute("""
+                INSERT INTO live_setups(id,event_id,revision,source,venue,symbol,issued_at,expires_at,status,payload)
+                SELECT ?, 'legacy', revision,source,venue,symbol,?,expires_at,status,
+                       json_set(payload,'$.id',?,'$.event_id','legacy','$.issued_at',?)
+                FROM live_setups WHERE id=?
+            """, (signal, issued_at, signal, issued_at, first["id"]))
+            live.telegram.enqueue(db, signal, "owner", issued_at)
+        card = live.telegram.claim_send("owner", issued_at)
+        self.assertEqual(card["id"], signal)
+        live.telegram.finish_send(signal, DeliveryResult("sent", message_id=10), issued_at + 2)
+        return card
+
+    async def test_no_candidates_does_not_issue_an_execution_success(self):
+        now = int(time.time()) - 8
+        with TemporaryDirectory() as folder:
+            _, _, _, _, reader, ops = self.make_case(folder, now)
+            await ops._reconcile_venue("okx", reader)
+            self.assertEqual(ops.sync_health["okx"], (0.0, 0, 0))
+            self.assertIn("нет новых проверок", ops.status())
+            reader.read.assert_not_awaited()
+
+    async def test_checked_size_accounts_for_existing_base_and_saves_timestamp_and_reason(self):
+        now = 1_800_000_000
+        with TemporaryDirectory() as folder, patch("live_position_ops.time.time", return_value=now + 5):
+            live, _, active, ledger, reader, ops = self.make_case(folder, now)
+            card = self.send_card(live, active, now)
+            rules = InstrumentRules("okx", "BTC/USDT", "BTC-USDT", "BTC", "USDT", Decimal("0.01"),
+                                    Decimal("0.001"), Decimal("0.001"), None)
+            depth = OrderBook("BTC/USDT", "okx", ((Decimal("99.99"), Decimal(3)),),
+                              ((Decimal(100), Decimal(3)),), now + 4, now + 4)
+            market = Market(None, "okx")
+            ops = PositionOperations(ledger, ops.sessions, "owner", {"okx": market}, {"okx": reader},
+                                     live.setup_current)
+            reader.fee_rate = AsyncMock(return_value=Decimal("0.001"))
+            reader.wallet = AsyncMock(side_effect=[
+                WalletSnapshot(Decimal(100), (("BTC", Decimal(size)),), (("USDT", Decimal(100)),))
+                for size in ("0.10", "0.21")
+            ])
+            with (
+                patch.object(market, "instrument_rules", new=AsyncMock(return_value=rules)),
+                patch.object(market, "depth", new=AsyncMock(return_value=depth)),
+            ):
+                reply = await ops.callback(f"ps:r:{card['id']}", 9)
+                assert reply is not None
+                self.assertIsNotNone(reply.plan_ref)
+                self.assertIn("Объём рассчитан", reply.text)
+                self.assertIn("0.099 BTC", reply.text)
+                self.assertIn("остаток BTC", reply.text)
+                with closing(ledger.connect()) as db:
+                    stamp, sized, reason = db.execute("SELECT checked_at,sized,reason FROM position_entry_checks").fetchone()
+                    self.assertEqual((stamp, sized, reason), (now + 5, 1, None))
+                failed = await ops.callback(f"ps:r:{card['id']}", 9)
+                assert failed is not None
+                self.assertIsNone(failed.plan_ref)
+                self.assertIn("лимит", failed.text)
+                with closing(ledger.connect()) as db:
+                    self.assertIn("BTC", db.execute("SELECT reason FROM position_entry_checks").fetchone()[0])
+            reader.wallet.assert_awaited_with(include_funding=False)
+            reader.balance.assert_not_awaited()
+
+    async def test_unavailable_purchase_history_recovers_after_restart_and_grace(self):
+        now = int(time.time()) - 8
+        with TemporaryDirectory() as folder:
+            live, sessions, active, ledger, reader, ops = self.make_case(folder, now)
+            card = self.send_card(live, active, now)
+            reader.read = AsyncMock(side_effect=FillHistoryUnavailable("history unavailable"))
+            await ops._reconcile_venue("okx", reader)
+            with closing(ledger.connect()) as db:
+                row = db.execute("SELECT last_success,matched,total FROM execution_sync").fetchone()
+                self.assertEqual(tuple(row), (None, 0, 1))
+            self.assertIn("неполная", ops.status())
+            later = now + 86401
+            buy = Fill("1", "11", "buy", Decimal("0.2"), Decimal(100), Decimal(0), "", now + 4)
+            self.set_purchases(reader, later, (buy, now + 3))
+            with patch("live_position_ops.time.time", return_value=later):
+                restarted = PositionOperations(ledger, sessions, "owner", {}, {"okx": reader}, live.setup_current)
+                await restarted._reconcile_venue("okx", reader)
+            self.assertEqual(ledger.orders("owner", card["id"]), [("11", "buy")])
+            self.assertLessEqual(reader.read.await_args_list[0].kwargs["end"] - now, 180)
+
+    async def test_failure_does_not_replace_verified_empty_result_or_allow_sizing(self):
+        now = int(time.time()) - 10
+        with TemporaryDirectory() as folder:
+            live, _, active, ledger, reader, ops = self.make_case(folder, now)
+            self.send_card(live, active, now)
+            reader.read = AsyncMock(return_value=[])
+            with patch("live_position_ops.time.time", return_value=now + 5):
+                await ops._reconcile_venue("okx", reader)
+            self.assertEqual(ops.sync_health["okx"], (now + 5, 1, 1))
+            self.assertIn("новых привязок 0", ops.status())
+            reader.read = AsyncMock(side_effect=TimeoutError)
+            await ops._reconcile_venue("okx", reader)
+            self.assertEqual(ops.sync_health["okx"], (now + 5, 0, 1))
+            self.assertIn("история покупок неполная", ops.status())
+            scope = AccountScope("owner", "okx", "uid:" + "a" * 64)
+            with closing(ledger.connect()) as db, self.assertRaisesRegex(PositionError, "неполн"):
+                ops._risk_usage(db, scope, [], [], [], {"USDT": Decimal(1)}, time.time())
+
+    async def test_old_failed_window_does_not_hide_a_recent_buy_in_the_same_market(self):
+        start = 1_800_000_000
+        later = start + 86400
+        with TemporaryDirectory() as folder, patch("live_position_ops.time.time", return_value=start + 8):
+            live, sessions, active, ledger, reader, ops = self.make_case(folder, start)
+            old = self.send_card(live, active, start)
+            sessions.handle("owner", 5, "/stop", as_of=start + 80)
+            recent = start_session(sessions, "OKX", 6, later)
+            current = self.send_card(live, recent, later, message_id=11)
+            buy = Fill("1", "11", "buy", Decimal("0.2"), Decimal(100), Decimal(0), "", later + 4)
+            self.set_purchases(reader, later + 8, (buy, later + 3))
+            market_read = reader.read
+
+            async def read(symbol, *, start, end):
+                if start < later:
+                    raise FillHistoryUnavailable("Earlier history unavailable")
+                return await market_read(symbol, start=start, end=end)
+
+            reader.read = AsyncMock(side_effect=read)
+            with patch("live_position_ops.time.time", return_value=later + 8):
+                await ops._reconcile_venue("okx", reader)
+            self.assertEqual(ledger.orders("owner", current["id"]), [("11", "buy")])
+            self.assertEqual(ops.sync_health["okx"][0], 0)
+            with closing(ledger.connect()) as db:
+                coverage = dict(db.execute("SELECT signal,through FROM purchase_coverage"))
+            self.assertIsNone(coverage[old["id"]])
+            self.assertEqual(coverage[current["id"]], later + 8)
+
+    async def test_ambiguous_purchase_survives_expiry_until_owner_decides(self):
+        now = int(time.time()) - 10
+        with TemporaryDirectory() as folder:
+            live, _, active, ledger, reader, ops = self.make_case(folder, now)
+            card = self.send_card(live, active, now)
+            outside = Fill("1", "11", "buy", Decimal("0.2"), Decimal(101), Decimal(0), "", now + 4)
+            self.set_purchases(reader, now + 8, (outside, now + 3))
+            await ops._reconcile_venue("okx", reader)
+            self.assertEqual(ops.sync_health["okx"][0], 0)
+            with patch("live_position_ops.time.time", return_value=now + 600):
+                await ops._reconcile_venue("okx", reader)
+                pending = await ops.command("/positions")
+                assert pending is not None
+                self.assertIn(f"ps:x:{card['id']}:11", [action for _, action in pending.choices])
+                await ops.callback(f"ps:x:{card['id']}:11", None)
+                await ops._reconcile_venue("okx", reader)
+                decided = await ops.command("/positions")
+                assert decided is not None
+                self.assertEqual(decided.choices, ())
+                self.assertEqual(ledger.open_positions("owner"), [])
+
+    async def test_manual_binding_retires_a_queued_purchase_question(self):
+        now = int(time.time()) - 10
+        with TemporaryDirectory() as folder:
+            live, _, active, ledger, reader, ops = self.make_case(folder, now)
+            card = self.send_card(live, active, now)
+            outside = Fill("1", "11", "buy", Decimal("0.2"), Decimal(101), Decimal(0), "", now + 4)
+            self.set_purchases(reader, now + 8, (outside, now + 3))
+            await ops._reconcile_venue("okx", reader)
+            question = ops.notices.claim("owner", as_of=time.time())
+            assert question is not None
+            reply = await ops.callback(f"ps:b:{card['id']}:11", None)
+            assert reply is not None
+            self.assertIn("Исполнение связано", reply.text)
+            self.assertFalse(ops.notices.mark_sending("owner", question, as_of=time.time()))
+            outdated = await ops.callback(f"ps:x:{card['id']}:11", None)
+            assert outdated is not None
+            self.assertIn("уже обработана", outdated.text)
+            self.assertEqual(ledger.orders("owner", card["id"]), [("11", "buy")])
+
+    async def test_one_event_counts_only_outstanding_reservations_in_the_same_scope(self):
+        now = int(time.time()) - 5
+        with TemporaryDirectory() as folder:
+            live, _, active, ledger, _, ops = self.make_case(folder, now)
+            card = self.send_card(live, active, now)
+            scope = AccountScope("owner", "okx", "uid:" + "a" * 64)
+            hold = {"signal": card["id"], "symbol": "BTC/USDT", "value_usdt": "17", "risk_usdt": "0.1"}
+            with closing(ledger.connect()) as db:
+                args = (db, scope, [], [], [hold], {"USDT": Decimal(1)}, time.time())
+                match = ops._risk_usage(*args, event_id=card["event_id"])
+                other = ops._risk_usage(*args, event_id="unrelated")
+            self.assertEqual(match.committed_for_event, Decimal(17))
+            self.assertEqual(other.committed_for_event, 0)
+            self.assertEqual(match.committed_usdt, other.committed_usdt)
+
     async def test_reconcile_links_confirmed_purchase_and_replies_once_after_restart(self):
         now = int(time.time()) - 8
         with TemporaryDirectory() as folder:
@@ -87,7 +272,8 @@ class BuyDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             buy = Fill("1", "11", "buy", Decimal("0.2"), Decimal(100), Decimal(0), "", now + 4)
             self.set_purchases(reader, now + 8, (buy, now + 3))
 
-            await ops._reconcile_venue("okx", reader)
+            with patch("live_position_ops.time.time", return_value=now + 8):
+                await ops._reconcile_venue("okx", reader)
 
             self.assertEqual(ledger.orders("owner", card["id"]), [("11", "buy")])
             self.assertEqual(ops.notices.health("owner"), {"pending": 1})
@@ -97,6 +283,7 @@ class BuyDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             message = notice.payload["text"].casefold()
             self.assertIn("вижу покупку", message)
             self.assertIn("жду продажу", message)
+            self.assertIn("Покупка → автообнаружение · медиана 4.0 с (1)", ops.report(active))
             ops.notices.complete("owner", notice, "sent", as_of=time.time())
 
             restarted = PositionOperations(ExecutionLedger(live.connect), sessions, "owner", {},
@@ -138,7 +325,8 @@ class BuyDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 first = self.send_card(live, active, now)
                 buy = Fill("1", "11", "buy", Decimal("0.2"), Decimal(100), Decimal(0), "", now + 5)
                 if second_card:
-                    second = self.send_card(live, active, now + 1, message_id=10)
+                    second = self.legacy_duplicate(live, first, now + 1)
+                    assert second is not None
                     self.set_purchases(reader, now + 8, (buy, now + 4))
                     expected_choices = {f"ps:b:{card['id']}:11" for card in (first, second)}
                     expected_notices = 1
@@ -160,6 +348,53 @@ class BuyDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                     choices.update(callback for _, callback in notice.payload["choices"])
                 self.assertEqual(choices, expected_choices)
 
+    async def test_terminal_sale_is_rechecked_when_portfolio_is_flat(self):
+        now = 1_800_000_015.0
+        with TemporaryDirectory() as folder, patch("live_position_ops.time.time", return_value=now + 10):
+            live, _, active, ledger, reader, ops = self.make_case(folder, now)
+            card = self.send_card(live, active, now)
+            for identity, side, stamp in (("11", "buy", now + 3), ("12", "sell", now + 4)):
+                fill = Fill(identity, identity, side, Decimal(1), Decimal(100), Decimal(0), "", stamp)
+                state = OrderState(identity, side, Decimal(0), True, now + 9, fill.quantity)
+                ledger.bind("owner", card["id"], active.id, "okx", "BTC/USDT", "uid:" + "a" * 64,
+                            side, [fill], start=now + 2, order_state=state)
+            reader.order_state = AsyncMock(return_value=state)
+            await ops._reconcile_venue("okx", reader)
+            reader.order_state.assert_awaited_once_with("BTC/USDT", "12")
+            self.assertEqual(ops.sync_health["okx"], (now + 10, 1, 1))
+            reader.order_state = AsyncMock(return_value=replace(state, executed=Decimal("0.5")))
+            await ops._reconcile_venue("okx", reader)
+            self.assertEqual(ops.sync_health["okx"], (now + 10, 0, 1))
+
+    async def test_stale_order_response_does_not_advance_the_cursor(self):
+        now = int(time.time()) - 10
+        with TemporaryDirectory() as folder:
+            live, _, active, ledger, reader, ops = self.make_case(folder, now)
+            card = self.send_card(live, active, now)
+            buy = Fill("1", "11", "buy", Decimal("0.2"), Decimal(100), Decimal(0), "", now + 4)
+            self.set_purchases(reader, now + 8, (buy, now + 3))
+            with patch("live_position_ops.time.time", return_value=now + 600):
+                await ops._reconcile_venue("okx", reader)
+                self.assertEqual(ops.sync_health["okx"], (0.0, 0, 1))
+                self.assertEqual(ledger.orders("owner", card["id"]), [])
+                self.set_purchases(reader, now + 600, (buy, now + 3))
+                await ops._reconcile_venue("okx", reader)
+                self.assertEqual(ledger.orders("owner", card["id"]), [("11", "buy")])
+
+    async def test_late_fill_from_timely_order_waits_for_manual_confirmation(self):
+        now = int(time.time()) - 80
+        with TemporaryDirectory() as folder:
+            live, _, active, ledger, reader, ops = self.make_case(folder, now)
+            card = self.send_card(live, active, now)
+            buy = Fill("1", "11", "buy", Decimal("0.2"), Decimal(100), Decimal(0), "", now + 63)
+            self.set_purchases(reader, now + 80, (buy, now + 4))
+            await ops._reconcile_venue("okx", reader)
+            self.assertEqual(ledger.orders("owner", card["id"]), [])
+            pending = await ops.command("/positions")
+            assert pending is not None
+            self.assertIn(f"ps:b:{card['id']}:11", [action for _, action in pending.choices])
+            self.assertEqual(ops.sync_health["okx"][0], 0)
+
     async def test_unavailable_second_order_does_not_make_first_purchase_unique(self):
         now = int(time.time()) - 8
         with TemporaryDirectory() as folder:
@@ -177,6 +412,7 @@ class BuyDiscoveryTests(unittest.IsolatedAsyncioTestCase):
 
             reader.order_state.side_effect = state_for
             await ops._reconcile_venue("okx", reader)
+            self.assertEqual(ops.sync_health["okx"], (0.0, 0, 1))
 
             self.assertEqual(ledger.orders("owner", card["id"]), [])
 
@@ -245,13 +481,39 @@ class ExitNoticeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("BTC/USDT · OKX · Вторая цель 105 USDT", notice.payload["text"])
         self.assertIn("Лучшая цена в стакане для продажи 106 USDT", notice.payload["text"])
         self.assertIn("ручную продажу остатка 0.2 BTC", notice.payload["text"])
+        self.assertIn("Ордер не выставлен", notice.payload["text"])
+        self.assertIn("оценка после комиссии", notice.payload["text"])
+        self.assertNotIn("Обнаружение уровня → отправка", self.ops.report(self.session))
         self.ops.notices.complete("owner", notice, "sent", as_of=time.time())
+        self.assertIn("Обнаружение уровня → отправка", self.ops.report(self.session))
 
         restarted = self.operations()
         await self.watch(104, ops=restarted)
         await self.watch(106, ops=restarted)
         self.assertEqual(restarted.notices.health("owner"), {"sent": 1})
         self.assertEqual(self.ledger.orders("owner", self.signal), [("11", "buy")])
+
+    async def test_exit_timing_survives_retry_and_distinguishes_quote_detection_and_first_sale(self):
+        detected = self.now + 5
+        with patch("live_position_ops.time.time", return_value=detected):
+            await self.watch(97, observed_at=detected - 2)
+        first = self.ops.notices.claim("owner", as_of=detected)
+        assert first is not None
+        self.assertEqual(first.payload["detected_at"], detected)
+        self.assertEqual(first.payload["exit_quote_at"], detected - 2)
+        self.ops.notices.complete("owner", first, "rate_limited", as_of=detected + 1, delay=2)
+        retry = self.ops.notices.claim("owner", as_of=detected + 3)
+        assert retry is not None
+        self.ops.notices.complete("owner", retry, "sent", as_of=detected + 4)
+        fill = Fill("2", "12", "sell", Decimal("0.2"), Decimal(96), Decimal(0), "", detected + 7)
+        self.ledger.bind("owner", self.signal, self.session.id, "okx", "BTC/USDT", "acct", "sell", [fill])
+        restart = self.operations()
+        early = restart.window_report(self.session, as_of=detected + 3)
+        self.assertNotIn("Обнаружение уровня → отправка", early)
+        for report in (restart.report(self.session), restart.window_report(self.session, as_of=detected + 8)):
+            self.assertIn("Обнаружение уровня → отправка уведомления · медиана 4.0 с (1)", report)
+            self.assertIn("Первая продажа после уведомления · медиана 3.0 с", report)
+            self.assertNotIn("Покупка → автообнаружение", report)
 
     async def test_second_target_supersedes_prepared_first_notice_after_partial_sale(self):
         self.confirm_plan()
@@ -287,6 +549,19 @@ class ExitNoticeTests(unittest.IsolatedAsyncioTestCase):
         assert notice is not None
         self.assertIn("остаток позиции 0.17 BTC", notice.payload["text"])
         self.assertIn("По плану осталось продать 0.07 BTC", notice.payload["text"])
+
+    async def test_stop_with_insufficient_top_bid_warns_without_valuing_whole_position(self):
+        quote = replace(self.quote(97)["BTC/USDT"], bid_size=0.01)
+        with (
+            patch("live_position_ops.load_fresh_quotes", new=AsyncMock(return_value={quote.symbol: quote})),
+            patch.object(self.ops, "_mark_position", new=AsyncMock()),
+        ):
+            await self.ops._watch_prices_once()
+        notice = self.ops.notices.claim("owner", as_of=time.time())
+        assert notice is not None
+        self.assertIn("не хватало объёма", notice.payload["text"])
+        self.assertNotIn("оценка после комиссии", notice.payload["text"])
+        self.assertIn("Ордер не выставлен", notice.payload["text"])
 
     async def test_stale_bid_does_not_trigger_stop_and_unchecked_first_target_has_no_size(self):
         await self.watch(97, observed_at=self.now - 100)
@@ -445,6 +720,11 @@ class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
                 reply = await ops.callback(f"ps:r:{card['id']}", 9)
             assert reply is not None
             self.assertIn("ты указал BTC 0.002", reply.text)
+            self.assertIn("Объём не рассчитан", reply.text)
+            with closing(ledger.connect()) as db:
+                check = db.execute("SELECT * FROM position_entry_checks WHERE signal=?", (card["id"],)).fetchone()
+                self.assertEqual(check["sized"], 0)
+                self.assertIn("нужен Read", check["reason"])
             self.assertEqual(ledger.positions("owner"), [])
 
     def test_order_plan_respects_tick_minimum_and_actual_depth(self):
@@ -513,11 +793,16 @@ class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
                 db.execute("INSERT INTO execution_sync VALUES(?,?,?,?,?,?,?)",
                            ("owner", "okx", scope.account, now, now, 1, 1))
 
-            reserved, version, _ = ops._reserve(held, active, scope, rules, book, plan, Decimal(100), rates, now)
+            with self.assertRaisesRegex(PositionError, "BTC"):
+                ops._reserve(held, active, scope, rules, book, plan, Decimal(100), rates, now)
+            # The oversized manual BTC purchase leaves only unrelated assets eligible.
+            eth_rules = replace(rules, symbol="ETH/USDT", base="ETH", native_id="ETH-USDT")
+            eth_book = replace(book, symbol=eth_rules.symbol)
+            reserved, version, _ = ops._reserve(held, active, scope, eth_rules, eth_book, plan, Decimal(100), rates, now)
             ops.risk.mark_shown("owner", "held", version, now)
             partial = Fill("2", "12", "buy", Decimal("0.05"), Decimal(100), Decimal(0), "", now)
             remaining = reserved.quantity - partial.quantity
-            ledger.bind("owner", "held", active.id, "okx", "BTC/USDT", scope.account, "buy", [partial], start=now - 5,
+            ledger.bind("owner", "held", active.id, "okx", "ETH/USDT", scope.account, "buy", [partial], start=now - 5,
                         order_state=OrderState("12", "buy", remaining, False, now, partial.quantity,
                                                now - 1, limit_price=reserved.price))
             with closing(ledger.connect()) as db, db:
@@ -528,12 +813,14 @@ class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
                 """, (active.id, now + 30, scope.account))
             sessions.handle("owner", 6, "/stop", as_of=now)
             replacement = start_session(sessions, "OKX", 7, now + 1, budget=500)
+            sol_rules = replace(rules, symbol="SOL/USDT", base="SOL", native_id="SOL-USDT")
+            sol_book = replace(book, symbol=sol_rules.symbol)
             with patch("live_position_ops.time.time", return_value=now + 1):
-                third, _, total = ops._reserve({**first, "id": "third"}, replacement, scope, rules, book, plan,
+                third, _, total = ops._reserve({**first, "id": "third"}, replacement, scope, sol_rules, sol_book, plan,
                                                 Decimal(500), rates, now + 1)
-            btc_committed = Decimal(75) + remaining * reserved.price * (1 + reserved.fee_rate)
-            self.assertEqual(total.committed_usdt, btc_committed + 2)
-            self.assertEqual(total.committed_by_base, (("BTC", btc_committed),))
+            eth_committed = Decimal(5) + remaining * reserved.price * (1 + reserved.fee_rate)
+            self.assertEqual(total.committed_usdt, Decimal(70) + eth_committed + 2)
+            self.assertEqual(total.committed_by_base, (("BTC", Decimal(70)), ("ETH", eth_committed)))
             self.assertEqual(third.quantity, Decimal("0.08"))
             self.assertLessEqual(total.committed_usdt + third.notional_with_cost, Decimal(100))
 

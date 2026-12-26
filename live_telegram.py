@@ -253,7 +253,7 @@ def _render(signal: dict, reason: str | None = None) -> tuple[str, float]:
         market_label = f"{label} · {market_label}"
     if reason is None:
         title = market_label if technical else f"Покупка на споте · {market_label}"
-        lines = [f"Пятница 2 · {title}"]
+        lines = [f"Пятница 2 · {title}", f"Действует до {local_expiry} МСК."]
     else:
         status = UPDATE_TEXT.get(reason, "ОТМЕНЁН. Сигнал больше не действует.")
         lines = [
@@ -285,8 +285,17 @@ def _render(signal: dict, reason: str | None = None) -> tuple[str, float]:
             f"В расчёте комиссия {fee_rate:.2%} и запас на издержки {extra_cost:.2%} на сторону.",
             f"При обеих целях с повышенными издержками · {_decimal_text(stressed_ratio, 4)} R",
             "Стоп и цели описывают расчётный сценарий.",
-            "Объём позиции и фактическая доходность требуют данных о портфеле и исполнениях.",
         ]
+        if signal.get("session_id") is not None and reason is None:
+            lines += [
+                "Сделки вручную. Стоп на бирже не выставлен.",
+                "«Проверить вход сейчас» сверяет цену. " + (
+                    "Объём доступен только после проверки счёта через Read."
+                    if _supports_read(signal) else "Объём по счёту недоступен. Использую публичные данные."
+                ),
+            ]
+        else:
+            lines.append("Объём позиции и фактическая доходность требуют данных о портфеле и исполнениях.")
         if signal.get("session_id") is not None:
             cost = fee_rate + extra_cost
             stop_pct, tp1_pct, tp2_pct = [
@@ -315,7 +324,7 @@ def _render(signal: dict, reason: str | None = None) -> tuple[str, float]:
         lines += ["", *evidence]
     if reason is None:
         lines += [
-            "", f"Действует до {local_expiry} МСК.",
+            "",
             "Если цена изменилась или срок истёк, котировка историческая и сигнал устарел.",
         ]
     else:
@@ -352,17 +361,23 @@ def _photo_caption(text: str) -> str:
     return encoded[:2044].decode("utf-16-le", errors="ignore").rsplit("\n", 1)[0] + "\n…"
 
 
-def _setup_buttons(signal: dict, caption: str) -> InlineKeyboardMarkup | None:
+def _supports_read(signal: dict) -> bool:
+    return signal.get("venue") in SUPPORTED_EXCHANGES and signal.get("_read_configured") is not False
+
+
+def _setup_buttons(signal: dict, caption: str, *, closed: bool = False) -> InlineKeyboardMarkup | None:
     rows = []
     if signal.get("url") and signal["url"] not in caption:
         rows.append([InlineKeyboardButton("Источник новости", url=signal["url"])])
     if type(signal.get("session_id")) is int and re.fullmatch(r"[a-f0-9]{32}", signal["id"]):
         identity = signal["id"]
-        rows.append([InlineKeyboardButton("Проверить вход сейчас", callback_data=f"ps:r:{identity}")])
-        if signal.get("venue") in SUPPORTED_EXCHANGES:
+        if not closed:
+            rows.append([InlineKeyboardButton("Проверить вход сейчас", callback_data=f"ps:r:{identity}")])
+        if _supports_read(signal):
             rows.append([InlineKeyboardButton("Привязать покупку", callback_data=f"ps:b:{identity}"),
                          InlineKeyboardButton("Привязать продажу", callback_data=f"ps:s:{identity}")])
-        rows.append([InlineKeyboardButton("Пропустить", callback_data=f"ps:k:{identity}")])
+        if not closed:
+            rows.append([InlineKeyboardButton("Пропустить", callback_data=f"ps:k:{identity}")])
     return InlineKeyboardMarkup(rows) if rows else None
 
 
@@ -418,7 +433,7 @@ async def edit_signal(
         text, _ = _render(signal, reason)
         markup: _ReplyMarkup = {}
         if signal.get("type") == "technical_setup":
-            markup["reply_markup"] = _setup_buttons(signal, text)
+            markup["reply_markup"] = _setup_buttons(signal, text, closed=True)
         elif signal.get("reply_required") is True:
             markup["reply_markup"] = reply_markup(signal["id"], response_state)
     except (AttributeError, OverflowError, OSError, TypeError, ValueError):
@@ -428,7 +443,7 @@ async def edit_signal(
             caption = _photo_caption(text)
             message = await bot.edit_message_caption(
                 chat_id=chat_id, message_id=message_id, caption=caption,
-                parse_mode=None, reply_markup=_setup_buttons(signal, caption), **TIMEOUTS,
+                parse_mode=None, reply_markup=_setup_buttons(signal, caption, closed=True), **TIMEOUTS,
             )
         else:
             message = await bot.edit_message_text(

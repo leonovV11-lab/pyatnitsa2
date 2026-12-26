@@ -61,35 +61,43 @@ class TelegramOutbox:
                 WHERE route=? AND state='sending' AND attempted_at<=?
             """, (route, now - ATTEMPT_TIMEOUT))
             db.execute("""
+                UPDATE telegram_deliveries SET state='skipped', reason='signal_expired'
+                WHERE route=? AND state='pending' AND EXISTS (
+                    SELECT 1 FROM telegram_signal_records s WHERE s.id=telegram_deliveries.signal_id
+                    AND s.status IN ('active', 'expired') AND s.expires_at<=?
+                )
+            """, (route, now))
+            db.execute("""
                 UPDATE telegram_deliveries SET state='skipped', reason='signal_expired_or_cancelled'
                 WHERE route=? AND state='pending' AND EXISTS (
                     SELECT 1 FROM telegram_signal_records s WHERE s.id=telegram_deliveries.signal_id
-                    AND (s.status!='active' OR s.expires_at<=?)
+                    AND s.status!='active'
                 )
-            """, (route, now))
-            row = db.execute("""
+            """, (route,))
+            # Discard stale cards in the same pass, without holding the write lock for an unbounded queue.
+            rows = db.execute("""
                 SELECT d.signal_id, s.payload FROM telegram_deliveries d
                 JOIN telegram_signal_records s ON s.id=d.signal_id
                 WHERE d.route=? AND d.state='pending' AND d.next_attempt_at<=?
-                ORDER BY s.issued_at LIMIT 1
-            """, (route, now)).fetchone()
-            if row is None:
-                return None
-            payload = json.loads(row["payload"])
-            session_id = payload.get("session_id")
-            if session_id is None and session_only or (
-                session_id is not None and not has_active_session(db, route, session_id, as_of=now)
-            ):
-                db.execute(
-                    "UPDATE telegram_deliveries SET state='skipped',reason='session_ended' WHERE signal_id=?",
-                    (row["signal_id"],),
-                )
-                return None
-            db.execute("""
-                UPDATE telegram_deliveries SET state='sending', attempts=attempts+1, attempted_at=?
-                WHERE signal_id=?
-            """, (now, row["signal_id"]))
-            return payload
+                ORDER BY s.issued_at, d.rowid LIMIT 32
+            """, (route, now)).fetchall()
+            for row in rows:
+                payload = json.loads(row["payload"])
+                session_id = payload.get("session_id")
+                if (session_id is None and session_only) or (
+                    session_id is not None and not has_active_session(db, route, session_id, as_of=now)
+                ):
+                    db.execute(
+                        "UPDATE telegram_deliveries SET state='skipped',reason='session_ended' WHERE signal_id=?",
+                        (row["signal_id"],),
+                    )
+                    continue
+                db.execute("""
+                    UPDATE telegram_deliveries SET state='sending', attempts=attempts+1, attempted_at=?
+                    WHERE signal_id=?
+                """, (now, row["signal_id"]))
+                return payload
+            return None
 
     def finish_send(self, signal_id, result, now):
         with closing(self.connect()) as db, db:
@@ -156,6 +164,22 @@ class TelegramOutbox:
             rows = db.execute("SELECT state, COUNT(*) AS total FROM telegram_deliveries GROUP BY state")
             return {row["state"]: row["total"] for row in rows}
 
+    def session_counts(self, route: str, session_id: int) -> dict[str, int]:
+        """Count each queued card once, including unknown delivery outcomes."""
+        with closing(self.connect()) as db:
+            row = db.execute("""
+                SELECT COUNT(*) AS created,
+                    COUNT(*) FILTER (WHERE d.state='sent') AS sent,
+                    COUNT(*) FILTER (WHERE d.state IN ('pending', 'sending')) AS pending,
+                    COUNT(*) FILTER (WHERE d.state='skipped' AND d.reason='signal_expired') AS expired,
+                    COUNT(*) FILTER (WHERE d.state='skipped' AND d.reason IS NOT 'signal_expired') AS skipped,
+                    COUNT(*) FILTER (WHERE d.state='unconfirmed') AS unconfirmed,
+                    COUNT(*) FILTER (WHERE d.state='rejected') AS rejected
+                FROM telegram_deliveries d JOIN live_setups s ON s.id=d.signal_id
+                WHERE d.route=? AND json_extract(s.payload,'$.session_id')=?
+            """, (route, session_id)).fetchone()
+            return dict(row)
+
     def count_session_sent(self, route: str, session_id: int) -> int:
         with closing(self.connect()) as db:
             return db.execute("""
@@ -173,16 +197,31 @@ class TelegramPublisher:
         self.slots = slots
         self.session_only = session_only
         self.edit_lock = asyncio.Lock()
+        self.read_venues: frozenset[str] | None = None
+
+    def _render_context(self, signal: dict) -> dict:
+        if self.read_venues is not None and signal.get("session_id") is not None:
+            return {**signal, "_read_configured": signal.get("venue") in self.read_venues}
+        return signal
 
     async def flush(self):
-        signal = self.outbox.claim_send(self.route, time.time(), session_only=self.session_only)
+        claimed_at = time.time()
+        signal = self.outbox.claim_send(self.route, claimed_at, session_only=self.session_only)
         if signal is not None:
-            result = await send_signal(self.bot, self.chat_id, signal)
-            status = self.outbox.finish_send(signal["id"], result, time.time())
-            emit({"type": "telegram_delivery", "signal_id": signal["id"], "status": status, "reason": result.reason})
+            result = await send_signal(self.bot, self.chat_id, self._render_context(signal))
+            finished = time.time()
+            status = self.outbox.finish_send(signal["id"], result, finished)
+            issued, expires = signal.get("issued_at"), signal.get("expires_at")
+            emit({
+                "type": "telegram_delivery", "status": status, "reason": result.reason,
+                "queue_ms": int(max(0, claimed_at - issued) * 1000) if isinstance(issued, (float, int)) else None,
+                "request_ms": int(max(0, finished - claimed_at) * 1000),
+                "ttl_ms": int((expires - finished) * 1000) if isinstance(expires, (float, int)) else None,
+            })
         update = self.outbox.claim_update(self.route, time.time())
         if update is not None:
             signal, message_id, reason = update
+            signal = self._render_context(signal)
             async with self.edit_lock:
                 if self.slots is not None and signal.get("type") != "technical_setup" and signal.get("reply_required"):
                     state = self.slots.state(signal["id"], route=self.route)
@@ -190,8 +229,7 @@ class TelegramPublisher:
                 else:
                     result = await edit_signal(self.bot, self.chat_id, message_id, signal, reason)
             self.outbox.finish_update(signal["id"], result)
-            emit({"type": "telegram_update", "signal_id": signal["id"], "status": result.status,
-                  "reason": result.reason})
+            emit({"type": "telegram_update", "status": result.status, "reason": result.reason})
 
     async def run(self):
         while True:

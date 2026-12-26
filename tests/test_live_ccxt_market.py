@@ -68,6 +68,18 @@ class CcxtMarketTests(unittest.IsolatedAsyncioTestCase):
         await market.close()
         self.client.close.assert_awaited_once()
 
+    async def test_catalog_batch_never_falls_back_to_individual_books(self):
+        market = CcxtMarket("kraken")
+        self.assertIn("BTC/USD", await market.catalog_quotes(("BTC/USD",)))
+        self.client.fetch_bids_asks.return_value = {}
+        self.assertEqual(await market.quotes(("BTC/USD",), batch_only=True), {})
+        self.client.fetch_bids_asks.side_effect = RuntimeError("batch unavailable")
+        self.assertEqual(await market.quotes(("BTC/USD",), batch_only=True), {})
+        self.client.has["fetchBidsAsks"] = "emulated"
+        self.assertEqual(await CcxtMarket("kraken").catalog_quotes(("BTC/USD",)), {})
+        self.assertEqual(self.client.fetch_bids_asks.await_count, 3)
+        self.client.fetch_order_book.assert_not_awaited()
+
     async def test_incomplete_quotes_fall_back_to_depth_and_stale_books_fail(self):
         market = CcxtMarket("kraken")
         self.client.fetch_bids_asks.return_value["BTC/USD"]["askVolume"] = None

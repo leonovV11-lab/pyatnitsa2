@@ -35,6 +35,8 @@ _ZERO = Decimal(0)
 _REPORT_GROUPS = 6
 _SESSION_WINDOW_SECONDS = 12 * 60 * 60
 _WINDOW_MARK_MAX_AGE = 20
+_WALLET_SCOPE = ("Доходность всего кошелька здесь не рассчитана. Для неё нужны снимки активов "
+                 "и обязательств, история пополнений и выводов.")
 
 
 def _plain(value: Decimal, *, signed: bool = False, exact: bool = False) -> str:
@@ -301,6 +303,38 @@ def _currency_lines(group: _Group, venue: str, quote: str, *, session_cutoff: bo
     return lines
 
 
+def _notice_delays(
+    db: Connection, route: str, venue: str | None, session_id: int | None, *, start: float, cutoff: float,
+) -> list[str]:
+    # Only auto-detected fills and actually sent exits have the required timestamps.
+    if "sent_at" not in {row[1] for row in db.execute("PRAGMA table_info(trade_notices)")}:
+        return []
+    entries, exits = [], []
+    rows = db.execute("""
+        SELECT json_extract(n.payload, '$.detected_at') AS detected,
+               json_extract(n.payload, '$.first_fill_at') AS filled,
+               json_extract(n.payload, '$.exit_quote_at') AS quote, n.state, n.sent_at
+        FROM trade_notices n JOIN signal_positions p ON p.route=n.route
+          AND p.signal=json_extract(n.payload, '$.detected_signal')
+        WHERE n.route=? AND (? IS NULL OR p.venue=?) AND (? IS NULL OR p.session=?)
+          AND n.identity LIKE 'position:%'
+    """, (route, venue, venue, session_id, session_id))
+    for row in rows:
+        at, filled, quote, sent = row["detected"], row["filled"], row["quote"], row["sent_at"]
+        if at is None or not start <= at <= cutoff:
+            continue
+        if filled is not None and start <= filled <= at:
+            entries.append(at - filled)
+        if quote is not None and quote <= at and row["state"] == "sent" and sent is not None and at <= sent <= cutoff:
+            exits.append(sent - at)
+    lines = []
+    if entries:
+        lines.append(f"Покупка → автообнаружение · медиана {median(entries):.1f} с ({len(entries)}).")
+    if exits:
+        lines.append(f"Обнаружение уровня → отправка уведомления · медиана {median(exits):.1f} с ({len(exits)}).")
+    return lines
+
+
 def position_statistics(
     ledger: ExecutionLedger, route: str, *, venue: str | None, session: Session | None, as_of: float,
     marks: Mapping[str, tuple[float, Decimal]],
@@ -352,12 +386,37 @@ def position_statistics(
             ledger, route, db=db, session_id=session_id, as_of=cutoff, venue=venue,
             start=(session.started_at or 0) if session is not None else 0,
         )
+        execution.extend(_notice_delays(db, route, venue, session_id, cutoff=cutoff,
+                                        start=(session.started_at or 0) if session is not None else 0))
     lines = [*_delivery(cards, first_buys, entry_costs, as_of), *execution]
     for (exchange, quote), group in sorted(groups.items())[:_REPORT_GROUPS]:
         lines.extend(_currency_lines(group, exchange, quote, session_cutoff=session_cutoff))
     if len(groups) > _REPORT_GROUPS:
         lines.append(f"Остальных групп площадка/валюта {len(groups) - _REPORT_GROUPS}.")
     return "\n".join(lines)
+
+
+def has_unresolved_purchase(db: Connection, route: str, venue: str, account: str) -> bool:
+    pending = db.execute("""
+        SELECT 1 FROM unlinked_buys b
+        WHERE b.route=? AND b.venue=? AND b.account=? AND b.state='pending'
+        AND NOT EXISTS (
+            SELECT 1 FROM signal_order_links l WHERE l.venue=b.venue AND l.account=b.account
+            AND l.symbol=b.symbol AND l.order_id=b.order_id
+        ) LIMIT 1
+    """, (route, venue, account)).fetchone()
+    return pending is not None
+
+
+def has_unresolved_sale(db: Connection, route: str, venue: str, account: str) -> bool:
+    pending = db.execute("""
+        SELECT 1 FROM unlinked_sales sale WHERE route=? AND venue=? AND account=? AND state='pending'
+        AND NOT EXISTS (
+            SELECT 1 FROM signal_order_links link WHERE link.venue=sale.venue AND link.account=sale.account
+            AND link.symbol=sale.symbol AND link.order_id=sale.order_id
+        ) LIMIT 1
+    """, (route, venue, account)).fetchone()
+    return pending is not None
 
 
 def _sync_current(
@@ -369,16 +428,9 @@ def _sync_current(
     """, (route, venue, as_of)).fetchone()
     if (sync is None or sync["account"] != account or not execution_sync_is_fresh(sync["last_success"], as_of=as_of)
             or sync["last_success"] < latest_sale
-            or sync["matched"] != sync["total"]):
+            or sync["total"] <= 0 or sync["matched"] != sync["total"]):
         return False
-    unresolved = db.execute("""
-        SELECT 1 FROM unlinked_sales sale WHERE route=? AND venue=? AND account=? AND state='pending'
-        AND NOT EXISTS (
-            SELECT 1 FROM signal_order_links link WHERE link.venue=sale.venue AND link.account=sale.account
-            AND link.symbol=sale.symbol AND link.order_id=sale.order_id
-        ) LIMIT 1
-    """, (route, venue, account)).fetchone()
-    return unresolved is None
+    return not (has_unresolved_sale(db, route, venue, account) or has_unresolved_purchase(db, route, venue, account))
 
 
 @dataclass
@@ -442,10 +494,10 @@ def _sales(
             if is_open or from_previous_week:
                 # Partial sales and gains on inventory with no Monday valuation cannot certify this week.
                 continue
-            if sales and ledger.linked_orders(route, position.signal, pending_only=True, db=db):
-                orders_complete = False
         if not sales:
             continue
+        if ledger.linked_orders(route, position.signal, pending_only=True, db=db):
+            orders_complete = False
         count = len(sales)
         latest_sale = max(latest_sale, max(sales))
         sold += count
@@ -489,13 +541,76 @@ def daily_target_report(
     """Describe linked sales today, including sales of earlier inventory."""
     sales = _sales(ledger, route, venue=venue, as_of=as_of, weekly=False)
     date = datetime.fromtimestamp(sales.start, _MOSCOW_TIME).strftime("%d.%m.%Y")
-    lines = [f"📊 {venue.upper()} · {date} МСК"]
+    lines = [f"📊 {venue.upper()} · {date} МСК", "Учтены привязанные продажи за день. " + _WALLET_SCOPE]
     if sales.budget is not None:
         lines.append(f"Дневной бюджет первой сессии {_plain(sales.budget)} USDT.")
     else:
         lines.append("Для расчёта процента нужен бюджет первой подтверждённой сессии за сегодня.")
     lines.extend(_sales_lines(sales, venue, read_configured=read_configured, weekly=False))
     return "\n".join(lines)
+
+
+def record_depth_mark(
+    db: Connection, route: str, position: Position, *, observed_at: float, source_at: float | None,
+    proceeds: Decimal,
+) -> None:
+    """Retain the latest full-size simulated exit independently of the 12h snapshot."""
+    if (not math.isfinite(observed_at) or observed_at <= 0 or position.quantity <= 0
+            or not proceeds.is_finite() or proceeds <= 0
+            or (source_at is not None and (not math.isfinite(source_at) or source_at < observed_at))):
+        return
+    db.execute("""
+        INSERT INTO position_depth_marks VALUES(?,?,?,?,?,?)
+        ON CONFLICT(route,signal) DO UPDATE SET observed_at=excluded.observed_at,
+            source_at=excluded.source_at, quantity=excluded.quantity, proceeds=excluded.proceeds
+        WHERE excluded.observed_at>position_depth_marks.observed_at
+    """, (route, position.signal, observed_at, source_at, str(position.quantity), str(proceeds)))
+
+
+def _weekly_mark_lines(
+    db: Connection, ledger: ExecutionLedger, route: str, venue: str, as_of: float, opened: int,
+) -> list[str]:
+    """Estimate only linked inventory at the report time. Never feed an estimate to the weekly goal."""
+    proceeds: list[Decimal] = []
+    gains: list[Decimal] = []
+    accounts = set()
+    exchange_times = 0
+    for position in ledger.positions(route, venue=venue, closed_since=as_of, db=db):
+        fills = [Fill.from_record(row) for row in ledger.records(route, position.signal, db=db)]
+        fills = [fill for fill in fills if fill.stamp <= as_of]
+        base, quote = position.symbol.split("/")
+        quantity = _open_quantity(fills, base)
+        if quantity <= 0 or quote != "USDT":
+            continue
+        accounts.add(position.account)
+        latest = max(fill.stamp for fill in fills)
+        row = db.execute("""
+            SELECT quantity,proceeds,source_at FROM position_depth_marks
+            WHERE route=? AND signal=? AND observed_at BETWEEN ? AND ?
+            AND (source_at IS NULL OR source_at<=?)
+        """, (route, position.signal, max(latest, as_of - DEFAULT_QUOTE_MAX_AGE), as_of, as_of)).fetchone()
+        if row is None or Decimal(row["quantity"]) != quantity:
+            continue
+        value = Decimal(row["proceeds"])
+        if not value.is_finite() or value <= 0:
+            continue
+        proceeds.append(value)
+        exchange_times += row["source_at"] is not None
+        cost = ledger.valuation(route, position, db=db, end=as_of).open_cost
+        if cost is not None:
+            gains.append(value - cost)
+    lines = [(f"Свежая глубина на весь остаток {len(proceeds)}/{opened}. "
+              f"С меткой биржи {exchange_times}, только с временем запроса {len(proceeds) - exchange_times}.")]
+    if len(proceeds) != opened or len(accounts) != 1:
+        lines.append("Стоимость открытых позиций и открытый PnL неизвестны. Полной оценки одного счёта нет.")
+        return lines
+    lines.append(f"Оценка продажи открытых остатков после комиссии ≈{_plain(sum(proceeds, _ZERO))} USDT.")
+    if len(gains) == opened:
+        lines.append(f"Открытый PnL от цены покупки ≈{_plain(sum(gains, _ZERO), signed=True)} USDT.")
+    else:
+        lines.append("Открытый PnL неизвестен из-за неполной себестоимости.")
+    lines.append("Эта оценка не входит в подтверждённый итог недели.")
+    return lines
 
 
 def weekly_target_report(
@@ -506,10 +621,11 @@ def weekly_target_report(
         db.execute("BEGIN")
         sales = _sales(ledger, route, venue=venue, as_of=as_of, weekly=True, db=db)
         reached = SessionJournal.weekly_target_level(db, route, venue, week_start=sales.start)
+        marks = _weekly_mark_lines(db, ledger, route, venue, as_of, sales.opened) if sales.opened else []
     date = datetime.fromtimestamp(sales.start, _MOSCOW_TIME).strftime("%d.%m.%Y")
     lines = [
         f"📊 {venue.upper()} · Неделя с {date} 00:00 МСК",
-        "Итог по закрытым привязанным сделкам в USDT. Доходность всего кошелька не рассчитывается.",
+        "Итог по закрытым привязанным сделкам в USDT. " + _WALLET_SCOPE,
         "Для подтверждения цели учитываю только точный результат после комиссий.",
     ]
     target = f"Недельная цель +{WEEKLY_CONTINUATION_PERCENT}%"
@@ -519,6 +635,7 @@ def weekly_target_report(
     else:
         lines.append(f"{target}. Нужен бюджет первой подтверждённой сессии недели.")
     lines.append(f"Открытых позиций {sales.opened}.")
+    lines.extend(marks)
     if sales.carried:
         lines.append(f"Продажи по позициям с прошлых недель исключены. Таких позиций {sales.carried}.")
     lines.extend(_sales_lines(sales, venue, read_configured=read_configured, weekly=True))
@@ -576,20 +693,24 @@ def _sales_lines(sales: _Sales, venue: str, *, read_configured: bool, weekly: bo
 
 def record_session_window_mark(
     db: Connection, route: str, position: Position, *, observed_at: float, proceeds: Decimal,
+    source_at: float | None = None,
 ) -> None:
     """Save the closest executable mark before the session's 12-hour reporting boundary."""
-    if not math.isfinite(observed_at) or not proceeds.is_finite() or proceeds <= 0 or position.quantity <= 0:
+    if (not math.isfinite(observed_at) or observed_at <= 0 or position.quantity <= 0
+            or not proceeds.is_finite() or proceeds <= 0
+            or (source_at is not None and (not math.isfinite(source_at) or source_at < observed_at))):
         return
     db.execute("""
-        INSERT INTO session_window_marks(route,signal,observed_at,quantity,proceeds)
-        SELECT ?,?,?,?,? FROM live_sessions AS s
+        INSERT INTO session_window_marks(route,signal,observed_at,quantity,proceeds,source_at)
+        SELECT ?,?,?,?,?,? FROM live_sessions AS s
         WHERE s.route=? AND s.id=? AND s.started_at<=? AND
             MIN(s.started_at+?,s.ends_at) BETWEEN ? AND ?
         ON CONFLICT(route,signal) DO UPDATE SET
-            observed_at=excluded.observed_at, quantity=excluded.quantity, proceeds=excluded.proceeds
+            observed_at=excluded.observed_at, quantity=excluded.quantity, proceeds=excluded.proceeds,
+            source_at=excluded.source_at
         WHERE excluded.observed_at > session_window_marks.observed_at
-    """, (route, position.signal, observed_at, str(position.quantity), str(proceeds),
-          route, position.session, observed_at, _SESSION_WINDOW_SECONDS, observed_at,
+    """, (route, position.signal, observed_at, str(position.quantity), str(proceeds), source_at,
+          route, position.session, observed_at, _SESSION_WINDOW_SECONDS, source_at or observed_at,
           observed_at + _WINDOW_MARK_MAX_AGE))
 
 
@@ -613,6 +734,7 @@ def session_window_report(
         f"📊 12 часов · {venue.upper()} · сессия №{session.id}",
         f"{start_text} — {cutoff_text} МСК · {duration_minutes // 60} ч {duration_minutes % 60:02d} мин.",
         f"Бюджет на старте {_plain(budget)} USDT.",
+        "Учтены привязанные сделки сессии. " + _WALLET_SCOPE,
     ]
     if cutoff < deadline:
         lines.append("Сессия завершена раньше 12 часов." if cutoff == end else "Окно ещё продолжается.")
@@ -622,6 +744,7 @@ def session_window_report(
     flows: list[RealizedFlow] = []
     estimated: list[RealizedFlow] = []
     mark_values: list[Decimal] = []
+    exchange_times = 0
     sold = unsupported = carried = opened = unattributed = 0
     accounts: set[str] = set()
     last_sale = start
@@ -661,17 +784,26 @@ def session_window_report(
             if quantity <= 0 or value.open_cost is None:
                 continue
             last_fill = max(fill.stamp for fill in fills)
-            if cutoff == as_of and cutoff < deadline and cutoff < end and (mark := marks.get(position.signal)):
+            ongoing = cutoff == as_of and cutoff < deadline and cutoff < end
+            if ongoing:
+                snapshot = db.execute("""
+                    SELECT quantity,proceeds,source_at FROM position_depth_marks WHERE route=? AND signal=?
+                    AND observed_at BETWEEN ? AND ? AND (source_at IS NULL OR source_at<=?)
+                """, (route, position.signal, max(last_fill, cutoff - DEFAULT_QUOTE_MAX_AGE), cutoff, cutoff)).fetchone()
+            else:
+                snapshot = db.execute("""
+                    SELECT quantity,proceeds,source_at FROM session_window_marks WHERE route=? AND signal=?
+                    AND observed_at BETWEEN ? AND ? AND (source_at IS NULL OR source_at<=?)
+                """, (route, position.signal, max(last_fill, cutoff - _WINDOW_MARK_MAX_AGE), cutoff, cutoff)).fetchone()
+            if snapshot is not None and Decimal(snapshot["quantity"]) == quantity:
+                proceeds = Decimal(snapshot["proceeds"])
+                if proceeds.is_finite() and proceeds > 0:
+                    mark_values.append(proceeds - value.open_cost)
+                    exchange_times += snapshot["source_at"] is not None
+            elif ongoing and (mark := marks.get(position.signal)):
                 observed_at, amount = mark
                 if max(last_fill, cutoff - DEFAULT_QUOTE_MAX_AGE) <= observed_at <= cutoff and amount.is_finite():
                     mark_values.append(amount)
-                    continue
-            snapshot = db.execute("""
-                SELECT quantity,proceeds FROM session_window_marks WHERE route=? AND signal=?
-                AND observed_at BETWEEN ? AND ?
-            """, (route, position.signal, max(last_fill, cutoff - _WINDOW_MARK_MAX_AGE), cutoff)).fetchone()
-            if snapshot is not None and Decimal(snapshot["quantity"]) == quantity:
-                mark_values.append(Decimal(snapshot["proceeds"]) - value.open_cost)
         required_sync = cutoff if cutoff < as_of or cutoff == deadline or cutoff == end else last_sale
         current = read_configured and len(accounts) == 1 and _sync_current(
             db, route, venue, next(iter(accounts)), as_of=as_of, latest_sale=required_sync,
@@ -679,6 +811,7 @@ def session_window_report(
         execution = execution_detail_lines(
             ledger, route, db=db, session_id=session.id, as_of=cutoff, venue=venue, start=start,
         )
+        execution.extend(_notice_delays(db, route, venue, session.id, start=start, cutoff=cutoff))
 
     if carried:
         lines.append(f"Переходящие позиции прежних сессий {carried} · отдельный учёт.")
@@ -708,6 +841,9 @@ def session_window_report(
         if mark_values:
             marked = sum(mark_values, _ZERO)
             lines.append(f"Оценка открытого PnL {_plain(marked, signed=True)} USDT · {len(mark_values)}/{opened} поз.")
+            lines.append(f"С меткой биржи {exchange_times}, без метки биржи {len(mark_values) - exchange_times}.")
         else:
             lines.append(f"Свежих оценок открытых позиций на границе окна 0/{opened}.")
+        if len(mark_values) != opened:
+            lines.append("Общий открытый PnL неизвестен. Нет полной оценки по глубине стакана.")
     return "\n".join((*lines, *execution))

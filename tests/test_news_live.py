@@ -15,6 +15,7 @@ import pandas as pd
 
 from live_delivery import TelegramPublisher
 from live_execution_ledger import ExecutionLedger
+from live_expectancy import ExecutionExpectancy
 from live_position_ops import PositionOperations
 from live_session import SessionJournal, moscow_week_start
 from live_session_pnl import FillHistoryUnavailable
@@ -30,6 +31,7 @@ from news_live import (
     run_monitor,
 )
 from official_news import NewsItem
+from strategies import BASELINE
 
 
 def release(now, revision="r1", source="fed"):
@@ -82,6 +84,9 @@ class LiveSignalTests(unittest.TestCase):
                 stamp = now + index
                 self.assertIsNotNone(journal.issue_setup(event, "okx", f"ASSET{index}/USDT",
                                                          technical_plan(stamp), as_of=stamp, telegram_route="owner"))
+            # Delivered cards consume the rolling quota even after the alert expires.
+            with closing(journal.connect()) as db, db:
+                db.execute("UPDATE telegram_deliveries SET state='sent'")
             journal = LiveJournal(path)
             self.assertIsNone(journal.issue_setup(event, "binance", "NEW/USDT", technical_plan(now + 299),
                                                   as_of=now + 299, telegram_route="owner"))
@@ -321,6 +326,9 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
                 patch("news_live.fetch_official_news", new=AsyncMock(return_value=([], {"fed": "down"}))),
                 patch("news_live.fetch_discovery_news", new=AsyncMock(return_value=([], {}))),
                 patch("news_live.prepare_chart_candidate", new=AsyncMock(return_value=(draft, ""))) as chart,
+                patch.object(monitor, "technical_history", return_value={
+                    ("BTC/USDT", MARKET_CHART_SOURCE, BASELINE): ExecutionExpectancy(50, 50, 26, 0.8, 0.2, "supported"),
+                }),
                 patch("news_live.load_fresh_quotes", new=AsyncMock(return_value={
                     "BTC/USDT": Quote("BTC/USDT", "okx", 99.99, 100, 10, 10, now),
                 })),
@@ -347,7 +355,7 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(payload["url"])
                 caption = _render(payload)[0]
                 self.assertIn("По графику", caption)
-                self.assertIn("мало сопоставимых исполнений", caption)
+                self.assertIn("положительная оценка", caption)
                 self.assertEqual(journal.market_evidence.entry_observation_counts(), [
                     {"venue": "okx", "source": MARKET_CHART_SOURCE, "decision": "eligible", "n": 1},
                 ])
@@ -658,6 +666,9 @@ class LiveFlowTests(unittest.IsolatedAsyncioTestCase):
                 return {**technical_plan(now), "quote_asset": setup["symbol"].split("/")[1]}, ""
 
             with (
+                patch.object(monitor, "technical_history", return_value={
+                    (symbol, "fed", BASELINE): ExecutionExpectancy(50, 50, 26, 0.8, 0.2, "supported") for symbol in symbols
+                }),
                 patch("news_live.load_fresh_quotes", new=AsyncMock(return_value=quotes)) as load_quotes,
                 patch("news_live.refresh_technical_setup", new=AsyncMock(side_effect=price)),
                 patch("live_delivery.send_signal", new=AsyncMock(

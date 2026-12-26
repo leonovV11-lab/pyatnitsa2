@@ -13,6 +13,7 @@ from live_position_ops import PositionOperations
 from live_position_report import (
     daily_target_report,
     position_statistics,
+    record_depth_mark,
     record_session_window_mark,
     session_window_report,
     verified_daily_profit,
@@ -194,12 +195,15 @@ class PositionReportTests(unittest.TestCase):
         position = self.ledger.get("owner", "linked")
         assert position is not None
         with closing(self.journal.connect()) as db, db:
-            record_session_window_mark(db, "owner", position, observed_at=cutoff - 3, proceeds=Decimal(108))
+            record_session_window_mark(db, "owner", position, observed_at=cutoff - 3,
+                                       source_at=cutoff - 2, proceeds=Decimal(108))
+            record_session_window_mark(db, "owner", position, observed_at=cutoff - 1,
+                                       source_at=cutoff + 1, proceeds=Decimal(900))
             record_session_window_mark(db, "owner", position, observed_at=cutoff + 1, proceeds=Decimal(900))
         self.trade("linked", [(cutoff + 20, "sell", 1, 555)])
         with closing(self.journal.connect()) as db, db:
             db.execute("UPDATE signal_order_links SET reconciled=1")
-            db.execute("INSERT INTO execution_sync VALUES('owner','okx','acct',?,?,0,0)", (cutoff + 22, cutoff + 22))
+            db.execute("INSERT INTO execution_sync VALUES('owner','okx','acct',?,?,1,1)", (cutoff + 22, cutoff + 22))
         reopened = ExecutionLedger(self.journal.connect)
         result = session_window_report(reopened, "owner", session=session, as_of=cutoff + 25,
                                        marks={}, read_configured=True)
@@ -210,6 +214,8 @@ class PositionReportTests(unittest.TestCase):
         self.assertIn("Чистый PnL привязанных продаж +30 USDT · 1 из 1", result)
         self.assertIn("+6.00% от бюджета на старте", result)
         self.assertIn("Оценка открытого PnL +8 USDT · 1/1 поз.", result)
+        self.assertIn("С меткой биржи 1, без метки биржи 0", result)
+        self.assertIn("обязательств", result)
         self.assertNotIn("+455", result)
         self.assertNotIn("+800", result)
 
@@ -224,6 +230,20 @@ class PositionReportTests(unittest.TestCase):
         self.assertIn("Свежих оценок открытых позиций на границе окна 0/1", result)
         self.assertNotIn("цел", result)
         self.assertNotIn("+24.00%", result)
+        self.assertIn("Общий открытый PnL неизвестен", result)
+
+    def test_twelve_hour_report_migrates_legacy_marks_without_inventing_exchange_time(self):
+        sessions = SessionJournal(self.journal.connect)
+        self.trade("position", [(110, "buy", 2, 100)])
+        with closing(self.journal.connect()) as db, db:
+            db.execute("""CREATE TABLE session_window_marks (
+                route TEXT NOT NULL, signal TEXT NOT NULL, observed_at REAL NOT NULL,
+                quantity TEXT NOT NULL, proceeds TEXT NOT NULL, PRIMARY KEY(route,signal))""")
+            db.execute("INSERT INTO session_window_marks VALUES('owner','position',197,'2','205')")
+        ops = PositionOperations(self.ledger, sessions, "owner", {}, {}, self.journal.setup_current)
+        result = ops.window_report(self.session, as_of=270)
+        self.assertIn("Оценка открытого PnL +5 USDT · 1/1 поз.", result)
+        self.assertIn("С меткой биржи 0, без метки биржи 1", result)
 
     def prepare_day(self, day: float | None = None) -> float:
         if day is None:
@@ -237,7 +257,7 @@ class PositionReportTests(unittest.TestCase):
                     INSERT INTO live_sessions(route,phase,budget,venue,started_at,ends_at)
                     VALUES('owner','ended',?,?,?,?)
                 """, (budget, venue, day + offset, day + offset + 5))
-            db.execute("INSERT INTO execution_sync VALUES('owner','okx','acct',?,?,0,0)",
+            db.execute("INSERT INTO execution_sync VALUES('owner','okx','acct',?,?,1,1)",
                        (day + 30, day + 30))
         return day
 
@@ -318,6 +338,16 @@ class PositionReportTests(unittest.TestCase):
         self.assertIn("Подключи Read", result)
         self.assertNotIn("0.00%", result)
 
+    def test_legacy_idle_sync_cannot_confirm_profit_or_goal(self):
+        day = self.prepare_week()
+        self.trade("new", [(day + 4, "buy", 1, 100), (day + 5, "sell", 1, 110)])
+        self.reconcile(day + 9)
+        with closing(self.journal.connect()) as db, db:
+            db.execute("UPDATE execution_sync SET matched=0,total=0")
+        self.assertIsNone(verified_daily_profit(self.ledger, "owner", venue="okx", as_of=day + 10))
+        self.assertIsNone(self.verified_week(day + 10))
+        self.assertIn("неполная или устарела", self.weekly(day + 10))
+
     def test_day_waits_for_reconciliation_after_most_recent_sale(self):
         day = self.prepare_day()
         self.trade("new", [(day + 4, "buy", 1, 100), (day + 33, "sell", 1, 110)])
@@ -396,6 +426,8 @@ class PositionReportTests(unittest.TestCase):
         self.assertIn("Неделя с 14.12.2026", result)
         self.assertIn("закрытым", result)
         self.assertIn("кошелька", result)
+        self.assertIn("пополнений", result)
+        self.assertIn("обязательств", result)
         self.assertIn("+10.00% от бюджета", result)
         self.assertIn("Недельная цель +5% достигнута", result)
         self.assertIsNone(self.verified_week(cutoff))
@@ -417,6 +449,47 @@ class PositionReportTests(unittest.TestCase):
         self.reconcile(week + 45)
         self.assertEqual(self.verified_week(week + 45), (Decimal(100), Decimal(-2)))
         self.assertIn("До цели осталось 7 USDT", self.weekly(week + 45))
+
+    def test_week_prices_all_open_inventory_from_depth_without_certifying_estimated_returns(self):
+        week = self.prepare_week()
+        self.trade("profit", [(week + 2, "buy", 1, 100), (week + 5, "sell", 1, 110)])
+        self.trade("held", [(week - 7, "buy", 1, 80)])
+        self.trade("open", [(week + 7, "buy", 2, 100), (week + 20, "sell", 1, 103)])
+        at = week + 30
+        self.reconcile(at)
+        opened = self.ledger.get("owner", "open")
+        held = self.ledger.get("owner", "held")
+        assert opened is not None and held is not None
+        with closing(self.journal.connect()) as db, db:
+            record_depth_mark(db, "owner", opened, observed_at=at - 1,
+                              source_at=at, proceeds=Decimal(102))
+        partial = self.weekly(at)
+        self.assertIn("Свежая глубина на весь остаток 1/2", partial)
+        self.assertIn("неизвестны", partial)
+        self.assertNotIn("≈102", partial)
+        with closing(self.journal.connect()) as db, db:
+            record_depth_mark(db, "owner", held, observed_at=at,
+                              source_at=None, proceeds=Decimal(84))
+        report = self.weekly(at)
+        self.assertIn("С меткой биржи 1, только с временем запроса 1", report)
+        self.assertIn("после комиссии ≈186 USDT", report)
+        self.assertIn("от цены покупки ≈+6 USDT", report)
+        self.assertNotIn("достигнута", report)
+        self.assertIsNone(self.verified_week(at))
+        self.assertIn("неизвестны", self.weekly(at + 6))
+
+    def test_week_rejects_marks_before_the_last_fill_or_for_the_wrong_quantity(self):
+        week = self.prepare_week()
+        self.trade("open", [(week + 7, "buy", 2, 100), (week + 20, "sell", 1, 103)])
+        opened = self.ledger.get("owner", "open")
+        assert opened is not None
+        with closing(self.journal.connect()) as db, db:
+            record_depth_mark(db, "owner", opened, observed_at=week + 19,
+                              source_at=None, proceeds=Decimal(103))
+        self.assertIn("неизвестны", self.weekly(week + 21))
+        with closing(self.journal.connect()) as db, db:
+            db.execute("UPDATE position_depth_marks SET observed_at=?,quantity='2'", (week + 21,))
+        self.assertIn("неизвестны", self.weekly(week + 21))
 
     def test_week_never_rounds_a_near_miss_up_to_the_target(self):
         week = self.prepare_week()
@@ -488,6 +561,16 @@ class PositionReportTests(unittest.TestCase):
         self.assertIn("+4.00%", self.weekly(week + 40))
         self.assertIn("До цели осталось 1 USDT", self.weekly(week + 40))
         self.assertIn("была достигнута", self.weekly(week + 40))
+
+    def test_pending_purchase_blocks_weekly_progress_in_the_same_transaction(self):
+        week = self.prepare_week()
+        self.trade("profit", [(week + 2, "buy", 1, 100), (week + 5, "sell", 1, 110)])
+        self.reconcile(week + 30)
+        with closing(self.journal.connect()) as db, db:
+            db.execute("INSERT INTO unlinked_buys VALUES('owner','okx','acct','BTC/USDT','999','test','pending')")
+            self.assertIsNone(self.verified_week(week + 30, db=db))
+            db.execute("UPDATE unlinked_buys SET state='ignored'")
+            self.assertEqual(self.verified_week(week + 30, db=db), (Decimal(100), Decimal(10)))
 
     def test_week_blocks_missing_fees_other_quotes_and_mixed_accounts(self):
         week = self.prepare_week()

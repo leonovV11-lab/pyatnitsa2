@@ -43,6 +43,23 @@ class SessionJournalTests(unittest.TestCase):
         self.handle(1000 + update_id, "Нет активов", offset=offset)
         return self.reply(update_id, "Начать", offset=offset)
 
+    def test_v3_session_states_survive_expiry_restart_and_manual_stop(self):
+        from live_session import session_scan_phase
+
+        self.assertEqual(session_scan_phase(None), "no_session")
+        self.assertEqual(session_scan_phase(self.state(1, "/start")), "no_venue")
+        self.assertEqual(session_scan_phase(self.state(2, "OKX, 100 USDT, 1м")), "holdings")
+        self.assertEqual(session_scan_phase(self.state(3, "Нет активов")), "confirm")
+        self.assertEqual(session_scan_phase(self.state(4, "Начать")), "active")
+        self.assertEqual(session_scan_phase(self.journal.get(ROUTE, as_of=START+60)), "expired")
+        self.journal.claim_finished(ROUTE, as_of=START+60)
+        reopened = SessionJournal(self.connect)
+        self.assertEqual(session_scan_phase(reopened.get(ROUTE, as_of=START+61)), "expired")
+        self.state(5, "/start", offset=65)
+        self.state(6, "/stop", offset=66)
+        self.assertEqual(session_scan_phase(reopened.get(ROUTE, as_of=START+67)), "stopped")
+        self.assertEqual(session_scan_phase(reopened.reportable(ROUTE, as_of=START+67)), "expired")
+
     def test_week_starts_at_monday_midnight_in_moscow_across_new_year(self):
         monday = datetime(2026, 12, 27, 21, tzinfo=UTC).timestamp()
         week = 7 * 86400

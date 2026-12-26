@@ -8,7 +8,7 @@ import math
 import re
 import sqlite3
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from contextlib import AsyncExitStack, closing
 from dataclasses import dataclass
@@ -40,6 +40,7 @@ from live_market_check import (
 from live_portfolio import MAX_PORTFOLIO_AGE_SECONDS, read_portfolio
 from live_position_ops import PositionOperations, deployed_revision
 from live_position_report import verified_weekly_profit
+from live_pressure_watch import PressureWatch
 from live_public_venues import PublicVenueRegistry
 from live_readiness import readiness_report
 from live_reply_worker import (
@@ -52,6 +53,7 @@ from live_session import (
     SessionJournal,
     has_active_session,
     moscow_week_start,
+    session_scan_phase,
 )
 from live_session_assistant import LoadVenue, SessionAssistant
 from live_session_pnl import FillHistoryUnavailable
@@ -152,6 +154,7 @@ def event_priority_assets(events):
     """Prioritize the monitored crypto bases for verified releases linked to them."""
     assets = set()
     for event in events:
+        assets.update(event.get("mentioned_assets", ()))
         if classify_live_event(event["source"], event["title"])[1]:
             assets.update(("BTC", "ETH"))
         elif event["source"] == "sec":
@@ -323,12 +326,17 @@ class LiveJournal(HeadlineJournal):
 
     @staticmethod
     def _technical_slots(db, route, as_of) -> int:
-        consumed = db.execute("""
-            SELECT COUNT(*) FROM live_setups s
-            JOIN telegram_deliveries d ON d.signal_id=s.id
-            WHERE d.route=? AND s.issued_at>?
-        """, (route, as_of - TECHNICAL_WINDOW_SECONDS)).fetchone()[0]
-        return max(0, MAX_TECHNICAL_SETUPS_PER_WINDOW - consumed)
+        # Pending and uncertain deliveries reserve a slot. A terminal failure
+        # releases it, but still consumes a bounded attempt in this window.
+        attempts, consumed = db.execute("""
+            SELECT COUNT(*), COUNT(*) FILTER (
+                WHERE d.state NOT IN ('skipped','rejected')
+                  AND (d.state!='pending' OR (s.status='active' AND s.expires_at>?)))
+            FROM live_setups s JOIN telegram_deliveries d ON d.signal_id=s.id
+            WHERE d.route=? AND (s.issued_at>? OR d.sent_at>?)
+        """, (as_of, route, as_of - TECHNICAL_WINDOW_SECONDS, as_of - TECHNICAL_WINDOW_SECONDS)).fetchone()
+        return max(0, min(MAX_TECHNICAL_SETUPS_PER_WINDOW - consumed,
+                          2 * MAX_TECHNICAL_SETUPS_PER_WINDOW - attempts))
 
     def technical_slots(self, route, as_of) -> int:
         with closing(self.connect()) as db:
@@ -371,6 +379,17 @@ class LiveJournal(HeadlineJournal):
             if not chart_only and self.current_revision(db, event["id"], as_of) != event["revision"]:
                 return None
             if not self._technical_slots(db, telegram_route, as_of):
+                return None
+            # Serialize candidates from different releases and scans, including
+            # a chart and an official release competing for the same spot buy.
+            overlap = db.execute("""
+                SELECT 1 FROM live_setups s JOIN telegram_deliveries d ON d.signal_id=s.id
+                WHERE d.route=? AND s.venue=? AND s.symbol=? AND s.status='active'
+                  AND s.expires_at>? AND d.state NOT IN ('skipped','rejected')
+                  AND json_extract(s.payload,'$.session_id') IS ?
+                LIMIT 1
+            """, (telegram_route, venue, symbol, as_of, session.id if session is not None else None)).fetchone()
+            if overlap:
                 return None
             result = db.execute("""
                 INSERT OR IGNORE INTO live_setups
@@ -639,9 +658,11 @@ class LiveMonitor:
         self.paper_arena: BackgroundPaperArena | None = None
         self.paper_arena_catalog = ()
         self.early = None
+        self.pressure_watch = None
         if (sessions is not None and technical_fee_rate is not None and all_pairs and collect_market_evidence
                 and getattr(options, "session_assistant", False)):
             self.early = EarlyMonitor(journal.connect)
+            self.pressure_watch = PressureWatch(journal.connect)
         self.liquid_pairs = ()
         self.liquidity_refresh_at = 0.0
         self.scan_market = ScanMarket(self.market)
@@ -689,10 +710,12 @@ class LiveMonitor:
     async def scan_symbols(self, priority_assets=()):
         self.sweep_result = None
         if not self.all_pairs and self.venue in SUPPORTED_EXCHANGES:
+            self.sweep.coverage.begin(self.options.symbols, now=time.time(), manual=True)
             return tuple(self.options.symbols)
         symbols = await self.market.spot_symbols()
         self.paper_arena_catalog = tuple(symbols)
         self.catalog_size = len(symbols)
+        self.sweep.coverage.begin(symbols, now=time.time())
         if symbols and time.monotonic() >= self.liquidity_refresh_at:
             try:
                 self.liquid_pairs = tuple(await self.market.universe(limit=CATALOG_PRIORITY_LIMIT))
@@ -701,23 +724,30 @@ class LiveMonitor:
                 self.liquidity_refresh_at = time.monotonic() + CATALOG_VOLUME_RETRY
             else:
                 self.liquidity_refresh_at = time.monotonic() + CATALOG_VOLUME_TTL
-        active = set(symbols)
+        technical = self.technical_fee_rate is not None and self.sessions is not None
+        active = self.sweep.coverage.comparable if technical else set(symbols)
         related = (symbol for symbol in symbols if symbol.partition("/")[0] in priority_assets)
         priorities = dict.fromkeys(symbol for symbol in (*CATALOG_REFERENCE_PAIRS, *related, *self.liquid_pairs)
                                   if symbol in active)
         priority = tuple(priorities)[:CATALOG_PRIORITY_LIMIT]
         # Release-linked priorities change independently of the catalog rotation.
-        rotating = tuple(symbol for symbol in symbols if symbol not in CATALOG_REFERENCE_PAIRS)
+        rotating = tuple(symbol for symbol in symbols if symbol in active and symbol not in CATALOG_REFERENCE_PAIRS)
         regular = self.rotate_pairs(rotating, priority)
-        if (not active or self.technical_fee_rate is None or self.sessions is None
-                or self.venue not in SUPPORTED_EXCHANGES):
+        if not active or not technical:
             return regular
         try:
-            books = await self.market.quotes(symbols)
+            if self.venue in SUPPORTED_EXCHANGES:
+                books = await self.market.quotes(symbols)
+            elif (getattr(getattr(self.market, "capabilities", None), "batch_quotes", False) is True
+                  and (catalog_quotes := getattr(self.market, "catalog_quotes", None)) is not None):
+                page = self.sweep.coverage.quote_batch(symbols)
+                books = await catalog_quotes(page)
+            else:
+                return regular
         except MarketError:
             return regular
         observed = time.time()
-        self.sweep_result = self.sweep.select(active, books, regular, now=observed)
+        self.sweep_result = self.sweep.select(self.sweep.coverage.catalog, books, regular, now=observed)
         if self.early is not None and self.venue == "okx":
             try:
                 self.early.settle(books, now=observed)
@@ -726,18 +756,7 @@ class LiveMonitor:
         return (*priority, *self.sweep_result.extra, *regular[len(priority):])
 
     def rotate_pairs(self, rotating, priority):
-        if not rotating:
-            self.market_cursor = 0
-            return priority
-        current = self.market_cursor % len(rotating)
-        batch = []
-        for next_cursor, symbol in enumerate(rotating[current:], start=current + 1):
-            if symbol not in priority:
-                batch.append(symbol)
-                if len(batch) == PAIRS_PER_CATALOG_SCAN - len(priority):
-                    break
-        self.market_cursor = next_cursor % len(rotating)
-        return (*priority, *batch)
+        return self.sweep.coverage.rotate(rotating, priority, PAIRS_PER_CATALOG_SCAN)
 
     def watch(self, event, symbol, reason, **details):
         identity = event["id"], symbol
@@ -751,8 +770,7 @@ class LiveMonitor:
     async def refresh_sources(self):
         async with self.source_refresh_lock:
             items, health = await fetch_official_news(self.public_session)
-            for item in items:
-                self.journal.observe(item)
+            self.journal.observe_batch(items)
             listed = {(item.id, item.revision) for item in items if health.get(item.source) == "ok"}
             self.listed_news = listed
             for change in self.journal.invalidate(health, time.time(), listed):
@@ -1015,6 +1033,11 @@ class LiveMonitor:
     def technical_blocker(self, event):
         return "" if event["source"] == MARKET_CHART_SOURCE else self.review_blocker(event)
 
+    def technical_history(self, route):
+        if self.position_ops is None:
+            return {}
+        return read_live_expectancy(self.position_ops.ledger, route, venue=self.venue, as_of=time.time())
+
     async def publish_technical_setups(
         self, candidates, *, selected_session: Session | None = None,
     ) -> tuple[int, str]:
@@ -1047,10 +1070,8 @@ class LiveMonitor:
                 return 0, "Биржа не подтвердила доступный баланс."
             available = dict(wallet.available_by_asset)
         eligible.sort(key=lambda row: (-row[2]["setup"].get("score", 0), row[1], row[0]["id"]))
-        cohorts = (
-            read_live_expectancy(self.position_ops.ledger, publisher.route, venue=self.venue, as_of=time.time())
-            if self.position_ops is not None else {}
-        )
+        cohorts = self.technical_history(publisher.route)
+        research_only = Counter()
         books = await load_fresh_quotes(self.market, (symbol for _, symbol, _ in eligible))
         priced = []
         observations = []
@@ -1064,9 +1085,18 @@ class LiveMonitor:
                 empty_ranges += 1
             if entry_plan is not None:
                 cohort = (symbol, event["source"], entry_plan["strategy"])
-                entry_plan["execution_expectancy"] = cohorts.get(cohort, ExecutionExpectancy()).public()
-                priced.append((entry_plan, event, symbol, draft))
-            if self.sampler is not None:
+                estimate = cohorts.get(cohort, ExecutionExpectancy())
+                entry_plan["execution_expectancy"] = estimate.public()
+                # An advisory session must never promote a small or weak sample.
+                # The public, non-session chart feed has no account or sizing.
+                supported = (estimate.status == "supported" and estimate.lower_net_pct is not None
+                             and math.isfinite(estimate.lower_net_pct) and estimate.lower_net_pct > 0)
+                if not supported and (session is not None or estimate.status != "unknown"):
+                    decision = "observe_" + estimate.status
+                    research_only[estimate.status] += 1
+                else:
+                    priced.append((entry_plan, event, symbol, draft))
+            if self.sampler is not None or session is not None:
                 observations.append({
                     "event_id": event["id"], "revision": event["revision"], "source": event["source"],
                     "known_at": event["known_at"], "symbol": symbol, "decision": decision,
@@ -1089,9 +1119,11 @@ class LiveMonitor:
                     -plan["stressed_ratio"], -draft["setup"].get("score", 0), symbol, event["id"])
 
         priced.sort(key=rank)
-        chart_pairs = {symbol for _, event, symbol, _ in priced if event["source"] == MARKET_CHART_SOURCE}
-        news_pairs = {symbol for _, event, symbol, _ in priced if event["source"] != MARKET_CHART_SOURCE}
-        competing_pairs = chart_pairs & news_pairs
+        related = defaultdict(set)
+        for _, source_event, asset, _ in priced:
+            related[asset].add((source_event["source"], source_event["id"]))
+        if research_only:
+            emit({"type": "technical_observations", "venue": self.venue, "counts": dict(research_only)})
         issued_pairs = set()
         issued = 0
         for plan, event, symbol, draft in priced:
@@ -1099,13 +1131,14 @@ class LiveMonitor:
                 break
             if self.technical_blocker(event):
                 continue
-            if symbol in competing_pairs and symbol in issued_pairs:
+            if symbol in issued_pairs:
                 continue
             market = draft["market"]
             alert = self.journal.issue_setup(
                 event, self.venue, symbol, plan, as_of=time.time(), telegram_route=publisher.route,
                 details={"reaction_pct": market.get("reaction_pct"), "btc_reaction_pct": market.get("btc_reaction_pct"),
-                         "execution_expectancy": plan["execution_expectancy"]},
+                         "execution_expectancy": plan["execution_expectancy"],
+                         "supporting_events": sorted(related[symbol])},
                 session=session, chart_bars=market.get("bars_5m"),
             )
             if alert is not None:
@@ -1117,6 +1150,9 @@ class LiveMonitor:
         if issued:
             await publisher.flush()
             return issued, ""
+        if research_only and not priced:
+            return 0, (f"Только наблюдение. Мало исполнений у {research_only['unknown']}, "
+                       f"слабый результат у {research_only['weak']}. Нет допустимой цены у {empty_ranges}.")
         if empty_ranges:
             return 0, (f"После расходов нет допустимой цены входа у {empty_ranges} из {len(eligible)} "
                        "проверенных вариантов.")
@@ -1283,6 +1319,7 @@ class LiveMonitor:
                 if self.position_ops is not None:
                     self.position_ops.scan_summary = None
                 emit({"type": "scan_idle", "source_health": health, "source_transports": source_transports,
+                      "phase": session_scan_phase(self.sessions.get(self.publisher.route, as_of=now)),
                       "reason": "no_confirmed_venue_session"})
                 return
             if self.technical_fee_rate is not None:
@@ -1350,11 +1387,25 @@ class LiveMonitor:
               "technical_candidates": len(technical_setups or ())})
         if technical_setups is not None and selected_session is not None:
             market_setups, rejected = await self.chart_setups(symbols)
+            coverage_stats = self.sweep.coverage.finish(symbols, self.scan_market.closed_frames, now=time.time())
             technical_setups.extend(market_setups)
             emit({"type": "chart_scan_coverage", "venue": self.venue, "checked": len(symbols),
+                  "rotation": coverage_stats.metrics(),
                   "candidates": len(market_setups), "rejected": dict(rejected)})
             issued, reason = await self.publish_technical_setups(technical_setups, selected_session=selected_session)
             early_summary = ""
+            pressure_summary = ""
+            if self.pressure_watch is not None:
+                try:
+                    stats = self.pressure_watch.observe(
+                        self.venue, self.scan_market.closed_frames, symbols, now=time.time(),
+                    )
+                    pressure_summary = " V3 · только наблюдение."
+                    if stats["new"] or stats["settled"]:
+                        emit({"type": "pressure_shadow", "venue": self.venue, **stats})
+                except (ArithmeticError, ValueError, KeyError, TypeError, sqlite3.Error):
+                    emit({"type": "pressure_shadow_unavailable", "venue": self.venue})
+                    pressure_summary = " V3 · нет полных данных."
             if self.early is not None and self.venue == "okx":
                 # Run after ordinary delivery. No experimental setup enters the Telegram queue.
                 events_for_study = [
@@ -1372,16 +1423,18 @@ class LiveMonitor:
                 except (TimeoutError, ValueError, ArithmeticError, sqlite3.Error, aiohttp.ClientError):
                     emit({"type": "early_monitor_unavailable", "stage": "observation"})
             if self.position_ops is not None:
-                summary = (f"{self.venue.upper()} · графики {len(symbols)}, прошло техотбор {len(market_setups)}. "
-                           f"Подтверждённых релизов в окне {len(verified_events)}. Новых карточек {issued}.")
+                checked = datetime.fromtimestamp(time.time(), MOSCOW_TIME).strftime("%d.%m %H:%M:%S")
+                summary = (f"Проверка {checked} МСК · {self.venue.upper()} · графики {len(symbols)}, прошло техотбор {len(market_setups)}. "
+                           f"Подтверждённых релизов в окне {len(verified_events)}. В очередь поставлено {issued}. Проверка по истории исполнений.")
                 if sweep is not None:
                     summary += (f" Свежие котировки {sweep.fresh} из {self.catalog_size}, "
                                 f"спред в норме у {sweep.tight}, вне очереди {len(sweep.extra)}.")
                 elif self.all_pairs and self.venue in SUPPORTED_EXCHANGES:
                     summary += " Обзор котировок недоступен, идёт обычный обход."
+                summary += coverage_stats.telegram()
                 paper_summary = self.paper_arena.summary(selected_session.id) if self.paper_arena else ""
                 self.position_ops.scan_summary = (
-                    selected_session.id, f"{summary} {reason}{early_summary}{paper_summary}".strip(),
+                    selected_session.id, f"{summary} {reason}{early_summary}{pressure_summary}{paper_summary}".strip(),
                 )
         else:
             await self.publish_technical_setups(technical_setups, selected_session=selected_session)
@@ -1430,6 +1483,7 @@ async def run_monitor(options, journal, publisher=None):
             cleanup.push_async_callback(registry.close)
             sessions = SessionJournal(journal.connect, venues=tuple(markets))
             readers = configured_readers(private)
+            publisher.read_venues = frozenset(readers)
             positions = PositionOperations(
                 ExecutionLedger(journal.connect), sessions, publisher.route, markets, readers, journal.setup_current,
             )
@@ -1438,9 +1492,11 @@ async def run_monitor(options, journal, publisher=None):
                 sessions, publisher.route, okx if isinstance(okx, OkxVenueReader) else None,
                 journal.telegram.count_session_sent, position_report=positions.report, read_venues=readers,
                 load_venue=registry.load, wallet_readers=readers, window_report=positions.window_report,
+                delivery_counts=journal.telegram.session_counts,
             )
             emit({"type": "session_assistant", "venues": sorted(markets), "fill_sources_configured": sorted(readers),
-                  "revision": deployed_revision(), "early_shadow": options.all_pairs and options.collect_market_evidence})
+                  "revision": deployed_revision(), "selection": "verified-executions", "goal": "weekly",
+                  "team_active": bool(options.team), "early_shadow": options.all_pairs and options.collect_market_evidence})
         monitor = LiveMonitor(public, private, journal, options, publisher=publisher,
                               all_pairs=options.all_pairs, manual_replies=options.manual_replies,
                               collect_market_evidence=options.collect_market_evidence,

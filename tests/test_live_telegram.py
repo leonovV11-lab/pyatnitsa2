@@ -91,6 +91,46 @@ class LiveTelegramTests(unittest.IsolatedAsyncioTestCase):
         self.bot.edit_message_caption.assert_awaited_once()
         self.bot.edit_message_text.assert_not_awaited()
 
+    async def test_v3_session_card_makes_manual_execution_and_size_check_explicit(self):
+        alert = technical_setup()
+        alert["session_id"] = 2
+        alert["id"] = "b"*32
+        self.assertEqual((await send_signal(self.bot, CHAT_ID, alert)).status, "sent")
+        text = self.bot.send_message.await_args.kwargs["text"]
+        self.assertIn("Проверить вход сейчас", text)
+        self.assertIn("вручную", text)
+        self.assertIn("Стоп", text)
+        self.assertNotIn("Объём:", text)
+
+    async def test_long_photo_preserves_expiry_and_omits_binding_without_read(self):
+        alert = technical_setup()
+        alert.update(
+            session_id=3, id="c" * 32, chart_bars=[{"time": "fixture"}], headline="📢" * 275,
+            url="https://example.org/" + "a" * 950, _read_configured=False,
+        )
+        self.bot.send_photo.return_value = SimpleNamespace(message_id=35, chat=chat())
+        with patch("live_telegram.render_signal_chart", return_value=b"fixture chart"):
+            sent = await send_signal(self.bot, CHAT_ID, alert)
+        self.assertEqual(sent.status, "sent")
+        kwargs = self.bot.send_photo.await_args.kwargs
+        caption = kwargs["caption"]
+        self.assertIn("Действует до 25.11.2026 14:34:04 МСК", caption)
+        self.assertIn("Объём по счёту недоступен", caption)
+        self.assertLessEqual(len(caption.encode("utf-16-le")), 2048)
+        labels = [button.text for row in kwargs["reply_markup"].inline_keyboard for button in row]
+        self.assertIn("Источник новости", labels)
+        self.assertIn("Проверить вход сейчас", labels)
+        self.assertNotIn("Привязать покупку", labels)
+
+    async def test_expired_session_card_keeps_fill_binding_but_hides_entry(self):
+        alert = technical_setup()
+        alert.update(session_id=3, id="d" * 32, _read_configured=True)
+        result = await edit_signal(self.bot, CHAT_ID, 35, alert, "alert_expired")
+        self.assertEqual(result.status, "sent")
+        markup = self.bot.edit_message_text.await_args.kwargs["reply_markup"]
+        labels = [button.text for row in markup.inline_keyboard for button in row]
+        self.assertEqual(labels, ["Привязать покупку", "Привязать продажу"])
+
     async def test_public_only_venue_card_keeps_price_check_and_omits_order_binding(self):
         alert = technical_setup()
         alert["venue"] = "bybit"

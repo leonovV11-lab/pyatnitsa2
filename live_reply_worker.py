@@ -4,8 +4,9 @@ import asyncio
 import re
 import time
 from contextlib import closing
-from datetime import timedelta
+from datetime import datetime, timedelta
 from sqlite3 import Connection, OperationalError
+from time import monotonic
 from typing import Protocol
 
 from telegram import (
@@ -114,16 +115,10 @@ async def _send_owner_text(
     bot: Bot, chat_id: int, text: str, *, keyboard: ReplyKeyboardMarkup | InlineKeyboardMarkup | None = None,
     reply_to: int | None = None,
 ) -> bool:
-    try:
-        await bot.send_message(
-            chat_id=chat_id, text=text, allow_paid_broadcast=False, reply_markup=keyboard,
-            reply_parameters=ReplyParameters(reply_to, allow_sending_without_reply=True) if reply_to else None,
-            **TIMEOUTS,
-        )
-    except (TelegramError, OSError):
+    status, _ = await _send_confirmed(bot, chat_id, text, keyboard=keyboard, reply_to=reply_to)
+    if status != "sent":
         _log("acknowledgment_unavailable")
-        return False
-    return True
+    return status == "sent"
 
 
 async def _edit_buttons(bot: Bot, chat_id: int, message_id: int, signal_id: str, state: str | None) -> None:
@@ -265,7 +260,8 @@ async def run_trade_notices(bot: Bot, chat_id: int, assistant: SessionAssistant,
 
     while True:
         try:
-            assistant.journal.claim_finished(route, as_of=time.time(), enqueue=enqueue)
+            if assistant.journal.claim_finished(route, as_of=time.time(), enqueue=enqueue) is not None:
+                emit({"type": "session_transition", "before": "active", "after": "expired"})
             notice = notices.claim(route, as_of=time.time())
             if notice is not None:
                 now = time.time()
@@ -305,6 +301,28 @@ async def run_trade_notices(bot: Bot, chat_id: int, assistant: SessionAssistant,
         await asyncio.sleep(3)
 
 
+async def _wait_for_polling(bot: Bot, *, allow_webhook_handoff: bool = False) -> bool:
+    """Keep the session receiver alive without overriding another Telegram client."""
+    while True:
+        status = await check_reply_transport(bot)
+        emit({"type": "telegram_commands_check", "status": status})
+        if status == "ready":
+            return True
+        if status == "webhook_configured" and allow_webhook_handoff:
+            _log("telegram_polling_external_webhook")
+            return False
+        await asyncio.sleep(15 if status == "telegram_unavailable" else 60)
+
+
+def _log_response(status: str, received: float, started: float, message_age_ms: int | None = None) -> None:
+    emit({
+        "type": "telegram_response", "status": status,
+        "queue_ms": int((started - received) * 1000),
+        "handler_ms": int((monotonic() - started) * 1000),
+        "message_age_ms": message_age_ms,
+    })
+
+
 async def run_replies(
     bot: Bot, chat_id: int, route: str, slots: ReplySlots | None, wake: asyncio.Event, *,
     edit_lock: asyncio.Lock | None = None,
@@ -317,17 +335,15 @@ async def run_replies(
     allowed_updates = (
         _POLL_TYPES if slots is not None or positions is not None or assistant is not None else (Update.MESSAGE,)
     )
-    if slots is None:
-        while (status := await check_reply_transport(bot)) == "telegram_unavailable":
-            emit({"type": "telegram_commands_check", "status": status})
-            await asyncio.sleep(15)
-        emit({"type": "telegram_commands_check", "status": status})
-        if status != "ready":
-            return
+    if slots is None and not await _wait_for_polling(
+        bot, allow_webhook_handoff=assistant is None and positions is None,
+    ):
+        return
     offset = None
     delay = 1
     while True:
         try:
+            polling = monotonic()
             updates = await bot.get_updates(offset=offset, timeout=_POLL_TIMEOUT, allowed_updates=allowed_updates,
                                             **TIMEOUTS)
         except Conflict:
@@ -339,9 +355,11 @@ async def run_replies(
             continue
         except (InvalidToken, Forbidden, BadRequest):
             _log("telegram_polling_rejected")
-            if slots is None:
-                return
-            raise RuntimeError("telegram_polling_rejected") from None
+            if slots is not None:
+                raise RuntimeError("telegram_polling_rejected") from None
+            await asyncio.sleep(60)
+            await _wait_for_polling(bot)
+            continue
         except RetryAfter as error:
             _log("telegram_polling_rate_limited")
             await asyncio.sleep(_retry_seconds(error))
@@ -352,8 +370,11 @@ async def run_replies(
             delay = min(delay * 2, 15)
             continue
 
+        received = monotonic()
+        emit({"type": "telegram_poll", "updates": len(updates), "duration_ms": int((received - polling) * 1000)})
         delay = 1
         for update in updates:
+            started = monotonic()
             try:
                 if update.callback_query is not None and slots is not None:
                     await _callback(bot, update.callback_query, chat_id, route, slots, wake, lock)
@@ -369,6 +390,7 @@ async def run_replies(
                                 state, _ = await _send_confirmed(
                                     bot, chat_id, action.text, keyboard=keyboard, reply_to=action.reply_to,
                                 )
+                                _log_response(state, received, started)
                                 if state == "sent":
                                     positions.confirm_shown(action, as_of=time.time())
                                 else:
@@ -384,30 +406,44 @@ async def run_replies(
                         if await _send_owner_text(bot, chat_id, body):
                             _log("paper_arena_replied")
                     elif assistant is not None and slots is None and message.text:
-                        command = message.text.partition(" ")[0].casefold()
+                        command = message.text.strip().partition(" ")[0].casefold()
+                        stamp = getattr(message, "date", None)
+                        age = (
+                            int(max(0, time.time() - stamp.timestamp()) * 1000)
+                            if isinstance(stamp, datetime) and stamp.tzinfo else None
+                        )
                         action = await positions.command(message.text) if positions is not None else None
                         reply = (
                             await assistant.handle(update.update_id, message.text, as_of=time.time())
                             if action is None else None
                         )
                         if action is not None:
-                            await _send_owner_text(bot, chat_id, action.text, reply_to=action.reply_to,
-                                                   keyboard=_choices_keyboard(action.choices))
+                            state, _ = await _send_confirmed(
+                                bot, chat_id, action.text, reply_to=action.reply_to,
+                                keyboard=_choices_keyboard(action.choices),
+                            )
+                            _log_response(state, received, started, age)
                         if reply is not None:
                             if reply.wake:
                                 wake.set()
                             body = reply.text
-                            if positions is not None and command == "/status":
-                                body += "\n" + positions.status()
+                            if command == "/status":
+                                body += "\nОпрос Telegram работает."
+                                if age is not None:
+                                    body += f" Возраст команды при обработке {age / 1000:.1f} с."
+                                if positions is not None:
+                                    body += "\n" + positions.status()
                             if positions is not None and command == "/help":
                                 body += "\n/positions — открытые позиции. /stats OKX — результат по площадке."
                                 body += ("\n/week OKX — чистый итог с понедельника по МСК и прогресс "
                                          f"к недельной цели +{WEEKLY_CONTINUATION_PERCENT}%.")
-                                body += "\n/day OKX — чистый итог по сделкам за сегодня по МСК."
+                                body += "\n/day OKX — закрытия по привязанным карточкам за сегодня по МСК."
                                 body += "\n/buy_id ID_карточки ID_ордера и /sell_id — привязка по номеру."
                             if command == "/help":
                                 body += "\n/arena_paper [BTC] — автономная арена, историческая проверка."
-                            if await _send_owner_text(bot, chat_id, body, keyboard=reply.keyboard):
+                            state, _ = await _send_confirmed(bot, chat_id, body, keyboard=reply.keyboard)
+                            _log_response(state, received, started, age)
+                            if state == "sent":
                                 _log("command_replied")
                     elif slots is None:
                         command = (message.text or "").strip().partition(" ")[0].casefold()

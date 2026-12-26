@@ -1,16 +1,16 @@
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from live_telegram import MARKET_CHART_SOURCE
 from market import MarketError, Quote
 from market_sweep import EntryWatch, MarketSweep
-from news_live import LiveMonitor, main
+from news_live import LiveMonitor, classify_live_event, event_priority_assets, main
 from strategies import EMPTY_ENTRY_RANGE, PRICE_OUTSIDE_RANGE, build_levels
 
 
-def book(symbol, at, price=100):
+def book(symbol, at, price: float = 100):
     return Quote(symbol, "okx", price, price + 0.1, 5, 5, at, at)
 
 
@@ -80,7 +80,7 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
                                      universe=AsyncMock(return_value=[]), quotes=AsyncMock())
         options = SimpleNamespace(symbols=["BTC/USDT"], venue="okx")
         self.monitor = LiveMonitor(None, None, None, options, publisher=object(), technical_fee_rate=0.002,
-                                   sessions=object(), all_pairs=True, markets={"okx": self.venue, "binance": self.venue})
+                                   sessions=Mock(), all_pairs=True, markets={"okx": self.venue, "binance": self.venue})
 
     async def scan(self, at, price):
         self.venue.quotes.return_value = {self.far: book(self.far, at, price)}
@@ -101,6 +101,79 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(first + second + last), set(self.symbols))
         self.assertEqual(self.venue.quotes.await_count, 3)
 
+    async def test_coverage_requires_current_benchmark_and_survives_catalog_churn(self):
+        excluded = ("SOL/BTC", "SOL/XYZ")
+        self.venue.spot_symbols.return_value = (*self.symbols, *excluded)
+        first = await self.scan(1000, 100)
+        frames = {(s, tf, 90): (900, range(30)) for s in first for tf in ("5m", "15m")}
+        frames["P1/USDT", "5m", 90] = 900, range(29)
+        stats = self.monitor.sweep.coverage.finish(first, frames, now=1001)
+        self.assertEqual((stats.catalog, stats.comparable, stats.btc_quote, stats.missing_benchmark),
+                         (183, 181, 1, 1))
+        self.assertEqual((stats.ready, stats.never_ready), (63, 118))
+        self.assertEqual(stats.exchange_clocks, 1)
+        self.venue.spot_symbols.return_value = ("NEW/USDT", *reversed(self.symbols))
+        second = await self.scan(1060, 100)
+        self.assertEqual(set(first) & set(second), {"BTC/USDT"})
+        self.monitor.sweep.coverage.finish(second, frames, now=1061)
+        third = await self.scan(1120, 100)
+        self.assertEqual(set(first + second + third), set(self.symbols))
+        stats = self.monitor.sweep.coverage.finish(third, frames, now=1121)
+        self.assertEqual(stats.last_rotation_seconds, 121)
+        self.assertEqual(stats.oldest_ready_seconds, 120)
+        self.assertIn("NEW/USDT", await self.scan(1180, 100))
+        stats = self.monitor.sweep.coverage.finish(first, frames, now=1201)
+        self.assertEqual(stats.ready, 0)
+        self.assertEqual(self.monitor.sweep.coverage.ages(now=1201)["P0/USDT"], 200)
+
+    async def test_ccxt_uses_only_one_rotating_batch_per_scan_without_individual_books(self):
+        self.monitor.venue = "kraken"
+        self.venue.capabilities = SimpleNamespace(batch_quotes=True)
+        self.venue.catalog_quotes = AsyncMock(return_value={})
+        for _ in range(6):
+            await self.monitor.scan_symbols()
+        calls = self.venue.catalog_quotes.await_args_list
+        self.assertEqual(len(calls), 6)
+        self.assertTrue(all(len(c.args[0]) <= 64 for c in calls))
+        self.assertEqual(set().union(*(c.args[0] for c in calls)), set(self.symbols))
+        self.venue.quotes.assert_not_awaited()
+        self.venue.quote.assert_not_awaited()
+
+    async def test_scan_distinguishes_quote_clocks_from_completed_charts_in_status_and_logs(self):
+        self.monitor.options.budget, self.monitor.options.team = None, False
+        position_ops = Mock(catalog_health={})
+        self.monitor.position_ops = position_ops
+        self.monitor.publisher = SimpleNamespace(route="test")
+        self.monitor.sessions = Mock()
+        self.monitor.sessions.active.return_value = SimpleNamespace(id="test", venue="okx")
+        self.monitor.journal = Mock()
+        self.monitor.journal.current_news.return_value = []
+        self.venue.quotes.return_value = {
+            "BTC/USDT": book("BTC/USDT", 999),
+            self.far: replace(book(self.far, 998), source_at=None),
+        }
+        with (
+            patch("news_live.time.time", return_value=1000),
+            patch.object(self.monitor, "refresh_sources", new=AsyncMock(return_value=([], {}, set()))),
+            patch("news_live.fetch_discovery_news", new=AsyncMock(return_value=([], {}))),
+            patch.object(self.monitor, "refresh_recorded_history", return_value=[]),
+            patch.object(self.monitor, "update_weekly_target"),
+            patch.object(self.monitor, "chart_setups", new=AsyncMock(return_value=([], {}))),
+            patch.object(self.monitor, "publish_technical_setups", new=AsyncMock(return_value=(0, ""))),
+            patch("news_live.emit") as logs,
+        ):
+            await self.monitor.scan_once()
+        rotation = next(c.args[0]["rotation"] for c in logs.call_args_list if c.args[0]["type"] == "chart_scan_coverage")
+        self.assertEqual((rotation["scheduled"], rotation["ready"]), (64, 0))
+        self.assertEqual((rotation["exchange_clocks"], rotation["request_clocks"]), (1, 1))
+        self.assertEqual(rotation["oldest_quote_seconds"], 2)
+        self.assertIn("Свежие графики 0/64", position_ops.scan_summary[1])
+
+    def test_explicit_mention_can_prioritize_chart_but_cannot_authorize_signal(self):
+        event = {"source": "doe", "title": "Solana", "mentioned_assets": ["SOL"]}
+        self.assertEqual(event_priority_assets([event]), {"SOL"})
+        self.assertFalse(classify_live_event("doe", "Solana")[1])
+
     async def test_changing_venue_resets_references(self):
         await self.scan(1000, 100)
         self.monitor.select_session_venue("binance")
@@ -117,9 +190,11 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, (None, PRICE_OUTSIDE_RANGE))
         self.assertIn(self.far, self.monitor.sweep.waiting)
         self.assertIn(self.far, await self.scan(1060, 100))
+        assert self.monitor.sweep_result is not None
         self.assertEqual(self.monitor.sweep_result.returned, 1)
         self.assertIn(self.far, self.monitor.sweep.waiting)
         self.assertIn(self.far, await self.scan(1120, 100))
+        assert self.monitor.sweep_result is not None
         self.assertEqual(self.monitor.sweep_result.returned, 1)
 
     async def test_stop_cancels_watched_candle_even_on_regular_rotation(self):
@@ -138,7 +213,7 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
     async def test_manual_selection_and_other_venues_skip_bulk_request(self):
         self.monitor.sessions = None
         await self.scan(1000, 100)
-        self.monitor.sessions = object()
+        self.monitor.sessions = Mock()
         self.monitor.all_pairs = False
         self.assertEqual(await self.scan(1000, 100), ("BTC/USDT",))
         self.monitor.venue = "other"

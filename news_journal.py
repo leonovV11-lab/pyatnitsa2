@@ -14,6 +14,18 @@ from official_news import NewsItem
 DISCOVERY_WINDOW = 36 * 3600
 REACTION_WINDOW = 90 * 60
 
+# Explicit names and cash tags only. A mention is a lookup hint, never a direction.
+_ASSET_NAMES = {"bitcoin": "BTC", "ethereum": "ETH", "solana": "SOL", "dogecoin": "DOGE",
+                "cardano": "ADA", "litecoin": "LTC", "chainlink": "LINK", "xrp": "XRP",
+                "polkadot": "DOT", "tether": "USDT", "usdc": "USDC"}
+_NAME_PATTERN = re.compile(r"\b(?:" + "|".join(_ASSET_NAMES) + r")\b", re.IGNORECASE | re.ASCII)
+_TAG_PATTERN = re.compile(r"(?<!\w)\$(" + "|".join(_ASSET_NAMES.values()) + r")\b")
+
+
+def headline_assets(title: str) -> list[str]:
+    names = {_ASSET_NAMES[name.lower()] for name in _NAME_PATTERN.findall(title)}
+    return sorted(names.union(_TAG_PATTERN.findall(title)))
+
 
 FAMILY_RULES = {
     "nvidia": ("nvidia_leadership", r"\b(?:CEO|Chief Executive Officer|interim chief executive)\b", False),
@@ -53,16 +65,28 @@ class HeadlineJournal:
         db.row_factory = sqlite3.Row
         return db
 
-    def observe(self, item: NewsItem):
+    @staticmethod
+    def _insert_headline(db, item: NewsItem):
         payload = asdict(item)
         known = max(item.published_at, item.fetched_at)
         payload["known_at"] = known
+        payload["publication_delay_seconds"] = known - item.published_at
+        payload["mentioned_assets"] = headline_assets(item.title)
+        result = db.execute(
+            "INSERT OR IGNORE INTO official_headlines VALUES (?, ?, ?, ?, ?, ?)",
+            (item.id, item.revision, item.source, item.published_at, known, json.dumps(payload, ensure_ascii=False)),
+        )
+        return payload if result.rowcount else None
+
+    def observe(self, item: NewsItem):
         with closing(self.connect()) as db, db:
-            result = db.execute(
-                "INSERT OR IGNORE INTO official_headlines VALUES (?, ?, ?, ?, ?, ?)",
-                (item.id, item.revision, item.source, item.published_at, known, json.dumps(payload, ensure_ascii=False)),
-            )
-            return payload if result.rowcount else None
+            return self._insert_headline(db, item)
+
+    def observe_batch(self, items):
+        """Persist a poll atomically and retain the original first-observation clock."""
+        with closing(self.connect()) as db, db:
+            for item in items:
+                self._insert_headline(db, item)
 
     def current_news(self, as_of):
         with closing(self.connect()) as db:
@@ -75,7 +99,11 @@ class HeadlineJournal:
                 )
                 SELECT payload FROM ranked WHERE latest = 1 ORDER BY published_at DESC, event_id
             """, (as_of, as_of - DISCOVERY_WINDOW, as_of))
-            return [json.loads(row["payload"]) for row in rows]
+            events = [json.loads(row["payload"]) for row in rows]
+            for event in events:
+                if "mentioned_assets" not in event:
+                    event["mentioned_assets"] = headline_assets(event["title"])
+            return events
 
     def claim_review(self, review_id, event, now):
         with closing(self.connect()) as db, db:

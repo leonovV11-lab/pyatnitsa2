@@ -241,6 +241,32 @@ class ParseOfficialFeedTests(unittest.TestCase):
 
 
 class FetchOfficialFeedTests(unittest.IsolatedAsyncioTestCase):
+    async def test_energy_department_cannot_mask_an_eia_refusal_or_redirect(self):
+        eia, doe = REGISTERED_SOURCES["eia"], REGISTERED_SOURCES["doe"]
+        session = Session({eia.feed_url: Response(403), doe.feed_url: Response(200, rss(
+            entry("https://www.energy.gov/articles/independent-update"),
+            entry("https://elsewhere.test/articles/unverified"),
+        ))})
+        client = cast(ClientSession, session)
+        with patch("official_news.time.time", return_value=NOW):
+            items, health = await fetch_official_news(client, sources=(eia, doe))
+        self.assertEqual(health, {"eia": "http_403", "doe": "ok"})
+        self.assertEqual([(i.source, i.publisher) for i in items], [("doe", doe.publisher)])
+        state = source_transport_status(client, as_of=NOW + 20)
+        self.assertEqual(state["doe"]["publication_age_seconds"], NOW + 20 - items[0].published_at)
+        self.assertEqual(state["eia"]["consecutive_failures"], 1)
+        self.assertEqual(state["eia"]["retry_at"], NOW + 300)
+        with patch("official_news.time.time", return_value=NOW + 25):
+            self.assertEqual(await fetch_official_news(client, sources=(eia,)), ([], {"eia": "http_403_cooldown"}))
+        self.assertEqual(len(session.calls), 2)
+        session.responses[eia.feed_url] = Response(200, rss(entry("/todayinenergy/detail.php?id=12345")))
+        with patch("official_news.time.time", return_value=NOW + 300):
+            _, health = await fetch_official_news(client, sources=(eia,))
+        self.assertEqual(health, {"eia": "ok"})
+        recovered = source_transport_status(client, as_of=NOW + 300)["eia"]
+        self.assertIsNone(recovered["retry_at"])
+        self.assertEqual(recovered["consecutive_failures"], 0)
+
     async def test_publisher_release_id_deduplicates_two_verified_feed_transports(self):
         alternate = replace(NVIDIA, feed_url=f"https://{NVIDIA.article_host}/another-feed.rss")
         first = entry().replace("</item>", "<guid isPermaLink='false'>release-42</guid></item>")

@@ -3,7 +3,7 @@
 import json
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
@@ -33,12 +33,28 @@ class RiskUsage:
     pending_risk_usdt: Decimal = _ZERO
     realized_losses_usdt: Decimal = _ZERO
     committed_by_base: tuple[tuple[str, Decimal], ...] = ()
+    committed_for_event: Decimal = _ZERO
+    unlinked_base_cost: Decimal = _ZERO
+
+    def with_wallet_base(
+        self, base: str, *, held: Decimal, linked: Decimal, ask_usdt: Decimal,
+    ) -> "RiskUsage":
+        """Add only units outside the ledger. Pending buys and reserves are not wallet units."""
+        if (any(not value.is_finite() or value < 0 for value in (held, linked, ask_usdt))
+                or ask_usdt == 0 or held < linked):
+            raise MarketError(f"Остаток {base} не согласуется с привязанными позициями. Нужна сверка.")
+        cost = (held - linked) * ask_usdt
+        if not cost:
+            return self
+        return replace(self, committed_usdt=self.committed_usdt + cost, unlinked_base_cost=cost,
+                       committed_by_base=(*self.committed_by_base, (base, cost)))
 
 
 def common_shock(used: RiskUsage, base: str, proposed_cost: Decimal) -> tuple[Decimal, Decimal, list[tuple[str, Decimal]]]:
-    """Estimate a 5% simultaneous move down using committed buy costs, including the new plan."""
-    exposure = dict(used.committed_by_base)
-    exposure[base] = exposure.get(base, _ZERO) + proposed_cost
+    """Estimate a 5% simultaneous move on tracked costs, wallet remainder and the proposed buy."""
+    exposure: dict[str, Decimal] = {}
+    for asset, committed in (*used.committed_by_base, (base, proposed_cost)):
+        exposure[asset] = exposure.get(asset, _ZERO) + committed
     total_cost = used.committed_usdt + proposed_cost
     biggest = sorted(exposure.items(), key=lambda row: (-row[1], row[0]))[:3]
     return total_cost, total_cost * Decimal("0.05"), biggest
@@ -50,12 +66,24 @@ def moscow_day_start(stamp: float) -> float:
 
 def envelope(
     budget: Decimal, free_quote: Decimal, reserved_quote: Decimal, quote_per_usdt: Decimal,
-    daily_limit: Decimal, used: RiskUsage,
+    daily_limit: Decimal, used: RiskUsage, *, base: str | None = None,
 ) -> tuple[Decimal, Decimal]:
+    amounts = (budget, free_quote, reserved_quote, quote_per_usdt, daily_limit, used.committed_usdt,
+               used.open_risk_usdt, used.pending_risk_usdt, used.realized_losses_usdt, used.committed_for_event,
+               *(value for _, value in used.committed_by_base))
+    if any(not value.is_finite() or value < 0 for value in amounts) or quote_per_usdt == 0:
+        raise MarketError("Невозможно подтвердить остаток, курс или использованный риск.")
+    # Multiple cards for either one asset or one event share one position allowance.
+    allocation = budget * _CAPITAL_FRACTION
+    by_asset = sum((value for asset, value in used.committed_by_base if asset == base), _ZERO)
+    if base and by_asset >= allocation:
+        raise MarketError(f"Исчерпан лимит на актив {base} с учётом остатков и резервов.")
+    if used.committed_for_event >= allocation:
+        raise MarketError("Исчерпан лимит на одно событие с учётом покупок и резервов.")
     available = min(
         free_quote - reserved_quote,
         (budget - used.committed_usdt) * quote_per_usdt,
-        budget * _CAPITAL_FRACTION * quote_per_usdt,
+        (allocation - max(by_asset, used.committed_for_event)) * quote_per_usdt,
     )
     remaining = daily_limit - used.open_risk_usdt - used.pending_risk_usdt - used.realized_losses_usdt
     risk = min(budget * _RISK_FRACTION, remaining) * quote_per_usdt

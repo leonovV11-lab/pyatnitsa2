@@ -57,7 +57,7 @@ _HELP = "/start — начать или продолжить настройку.
 SessionPhase = Literal["venue", "balance", "budget", "duration", "holdings", "confirm", "active", "ended"]
 SessionEvent = Literal["started", "stopped"]
 Holdings = tuple[tuple[str, Decimal | None], ...]
-_SESSION_COLUMNS = "id, phase, budget, started_at, ends_at, venue, duration_seconds, starting_holdings, available_usdt"
+_SESSION_COLUMNS = "id, phase, budget, started_at, ends_at, venue, duration_seconds, starting_holdings, available_usdt, end_reason"
 
 
 @dataclass(frozen=True)
@@ -72,6 +72,38 @@ class Session:
     starting_holdings: Holdings | None = None
     holdings_answered: bool = False
     available_usdt: Decimal | None = None
+    end_reason: str | None = None
+
+
+def session_scan_phase(session: Session | None) -> str:
+    """Expose the search prerequisite without logging venue, route or account data."""
+    if session is None:
+        return "no_session"
+    if session.phase == "ended":
+        return session.end_reason if session.end_reason in ("expired", "stopped") else "ended"
+    if session.venue is None:
+        return "no_venue"
+    return session.phase
+
+
+def search_status(session: Session | None) -> str:
+    phase = session_scan_phase(session)
+    if phase == "active" and session is not None and session.started_at is not None:
+        local = datetime.fromtimestamp(session.started_at, _MOSCOW_TIME)
+        return f"Старт {local:%d.%m %H:%M} МСК. Поиск разрешён."
+    reason = {
+        "no_session": "сессии пока нет",
+        "no_venue": "биржа не выбрана",
+        "balance": "жду баланс",
+        "budget": "жду бюджет",
+        "duration": "жду срок работы",
+        "holdings": "жду ответ о стартовых активах",
+        "confirm": "жду подтверждения кнопкой «Начать»",
+        "expired": "срок сессии истёк",
+        "stopped": "сессия остановлена",
+        "ended": "сессия завершена",
+    }.get(phase, "проверь настройку сессии")
+    return f"Поиск выключен — {reason}."
 
 
 @dataclass(frozen=True)
@@ -113,7 +145,7 @@ def _draft_phase(session: Session) -> SessionPhase:
 
 
 def _restore(row, as_of: float) -> Session:
-    session_id, phase, budget, started_at, ends_at, venue, duration_seconds, stored_holdings, available = row
+    session_id, phase, budget, started_at, ends_at, venue, duration_seconds, stored_holdings, available, end_reason = row
     data = json.loads(stored_holdings) if stored_holdings is not None else None
     holdings = (
         tuple((asset, Decimal(amount) if amount is not None else None) for asset, amount in data)
@@ -121,9 +153,9 @@ def _restore(row, as_of: float) -> Session:
     )
     session = Session(session_id, phase, Decimal(budget) if budget is not None else None,
                       started_at, ends_at, venue, duration_seconds, holdings, stored_holdings is not None,
-                      Decimal(available) if available is not None else None)
+                      Decimal(available) if available is not None else None, end_reason)
     if phase == "active" and ends_at <= as_of:
-        return replace(session, phase="ended")
+        return replace(session, phase="ended", end_reason="expired")
     if phase in {"balance", "duration"}:
         return replace(session, phase=_draft_phase(session))
     return session
@@ -211,6 +243,8 @@ def _time_limit(text: str, as_of: float) -> tuple[int | None, float | None] | No
 def _describe(session: Session | None) -> str:
     if session is None:
         return "Сессии пока нет. Чтобы начать, отправь /start."
+    if session.phase == "active" and session.venue is None:
+        return "В старой сессии нет биржи. Заверши её через /stop и отправь /start."
     if session.phase == "venue":
         return _VENUE_PROMPT
     if session.phase == "balance":
@@ -262,7 +296,7 @@ class SessionJournal:
                     id INTEGER PRIMARY KEY, route TEXT NOT NULL,
                     phase TEXT NOT NULL CHECK (phase IN ('balance', 'duration', 'active', 'ended')),
                     budget TEXT, started_at REAL, ends_at REAL,
-                    venue TEXT, duration_seconds INTEGER, starting_holdings TEXT, available_usdt TEXT
+                    venue TEXT, duration_seconds INTEGER, starting_holdings TEXT, available_usdt TEXT, end_reason TEXT
                 );
                 CREATE INDEX IF NOT EXISTS live_sessions_route_id ON live_sessions(route, id DESC);
                 CREATE INDEX IF NOT EXISTS live_sessions_due ON live_sessions(route, ends_at)
@@ -288,6 +322,8 @@ class SessionJournal:
                 db.execute("ALTER TABLE live_sessions ADD COLUMN starting_holdings TEXT")
             if "available_usdt" not in columns:
                 db.execute("ALTER TABLE live_sessions ADD COLUMN available_usdt TEXT")
+            if "end_reason" not in columns:
+                db.execute("ALTER TABLE live_sessions ADD COLUMN end_reason TEXT")
 
     def enable_venue(self, venue: str) -> None:
         if venue not in self.venues:
@@ -347,7 +383,7 @@ class SessionJournal:
             if row is None:
                 return None
             session = _restore(row, as_of)
-            db.execute("UPDATE live_sessions SET phase='ended' WHERE id=?", (session.id,))
+            db.execute("UPDATE live_sessions SET phase='ended', end_reason='expired' WHERE id=?", (session.id,))
             if enqueue is not None:
                 enqueue(db, session)
             return session
@@ -424,8 +460,8 @@ class SessionJournal:
         if command == "/stop":
             if session is None or session.phase == "ended":
                 return SessionReply(_describe(session), session)
-            db.execute("UPDATE live_sessions SET phase='ended', ends_at=? WHERE id=?", (as_of, session.id))
-            session = replace(session, phase="ended", ends_at=as_of)
+            db.execute("UPDATE live_sessions SET phase='ended', end_reason='stopped', ends_at=? WHERE id=?", (as_of, session.id))
+            session = replace(session, phase="ended", ends_at=as_of, end_reason="stopped")
             return SessionReply(_describe(session), session, "stopped")
         if command.startswith("/") or session is None or session.phase in {"active", "ended"}:
             return None

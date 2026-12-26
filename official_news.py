@@ -63,6 +63,10 @@ class _SourceTransport:
     primary_status: str = "unchecked"
     last_verified_at: float | None = None
     last_verified_transport: str | None = None
+    last_attempted_at: float | None = None
+    latest_published_at: float | None = None
+    consecutive_failures: int = 0
+    retry_at: float | None = None
 
 
 _source_transports: WeakKeyDictionary[aiohttp.ClientSession, dict[str, _SourceTransport]] = WeakKeyDictionary()
@@ -89,6 +93,10 @@ SOURCES = (
                "www.eia.gov", "/todayinenergy/",
                article_pattern=re.compile(r"/todayinenergy/detail\.php\?id=[1-9][0-9]*"),
                feed_encoding="iso-8859-1"),
+    # Separate publisher listed by https://www.energy.gov/listings/energy-news .
+    # DOE releases are not EIA data and never change EIA availability.
+    NewsSource("doe", "U.S. Department of Energy", "https://www.energy.gov/rss/energygov/2193718",
+               "www.energy.gov", "/articles/"),
     NewsSource("unpress", "United Nations Meetings Coverage", "https://press.un.org/en/rss.xml",
                "press.un.org", "/en/", article_pattern=re.compile(r"/en/[0-9]{4}/[a-z0-9_-]+\.doc\.htm")),
     NewsSource("eucommission", "European Commission Press Corner", "https://ec.europa.eu/commission/presscorner/api/rss",
@@ -311,6 +319,12 @@ def source_transport_status(session: aiohttp.ClientSession | None, *, as_of: flo
             "primary_status": state.primary_status,
             "last_verified_transport": state.last_verified_transport,
             "last_verified_at": state.last_verified_at,
+            "last_attempted_at": state.last_attempted_at,
+            "consecutive_failures": state.consecutive_failures,
+            "retry_at": state.retry_at,
+            "latest_published_at": state.latest_published_at,
+            "publication_age_seconds": as_of - state.latest_published_at
+            if state.latest_published_at is not None and as_of >= state.latest_published_at else None,
             "verification_age_seconds": as_of - state.last_verified_at
             if state.last_verified_at is not None and as_of >= state.last_verified_at else None,
         }
@@ -321,10 +335,18 @@ def source_transport_status(session: aiohttp.ClientSession | None, *, as_of: flo
 async def fetch_official_news(
     session: aiohttp.ClientSession, *, sources: tuple[NewsSource, ...] = SOURCES,
 ) -> tuple[list[NewsItem], dict[str, str]]:
-    batches = await asyncio.gather(*(_fetch_verified_source(session, source) for source in sources))
+    transports = _source_transports.setdefault(session, {})
+    now = time.time()
+
+    async def read(source: NewsSource):
+        state = transports.get(source.slug)
+        if state and state.retry_at is not None and now < state.retry_at:
+            return [], f"{state.primary_status}_cooldown"
+        return await _fetch_verified_source(session, source)
+
+    batches = await asyncio.gather(*(read(source) for source in sources))
     items: dict[str, NewsItem] = {}
     health: dict[str, str] = {}
-    transports = _source_transports.setdefault(session, {})
     for source, (batch, status) in zip(sources, batches, strict=True):
         for item in batch:
             if item.id not in items or items[item.id].published_at < item.published_at:
@@ -332,9 +354,18 @@ async def fetch_official_news(
         if health.get(source.slug) == "ok" and status != "ok":
             continue
         health[source.slug] = status
+        if status.endswith("_cooldown"):
+            continue
         state = transports.setdefault(source.slug, _SourceTransport())
         state.transport = batch[0].transport if batch else None
         state.primary_status = batch[0].primary_status if batch else status
+        state.last_attempted_at = now
+        state.consecutive_failures = 0 if status == "ok" else state.consecutive_failures + 1
+        state.retry_at = None
+        if source.slug in {"doe", "eia"} and status in {"http_403", "http_429"}:
+            state.retry_at = now + min(3600, 300 * 2 ** min(4, state.consecutive_failures - 1))
+        if batch:
+            state.latest_published_at = max(item.published_at for item in batch)
         if batch and (verified := batch[0].verified_at) is not None and (
             state.last_verified_at is None or verified >= state.last_verified_at
         ):

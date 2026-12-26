@@ -20,11 +20,14 @@ from live_session import (
     Session,
     SessionJournal,
     normalize_venue,
+    search_status,
+    session_scan_phase,
     venue_name,
 )
 from live_session_pnl import FillHistoryUnavailable, SessionPnl
 from live_venue_readers import ReadPermissionRequired, WalletSnapshot
 from market import SUPPORTED_EXCHANGES, MarketError
+from news_journal import emit
 
 LoadVenue = Callable[[str], Awaitable[str | None]]
 
@@ -63,6 +66,7 @@ class SessionAssistant:
         self, journal: SessionJournal, route: str, fills: Mapping[str, FillReader] | FillReader | None,
         count_sent: Callable[[str, int], int], *, position_report: Callable[[Session], str] | None = None,
         read_venues: Collection[str] = (),
+        delivery_counts: Callable[[str, int], dict[str, int]] | None = None,
         window_report: WindowReport | None = None,
         load_venue: LoadVenue | None = None,
         wallet_readers: Mapping[str, WalletReader] | None = None,
@@ -73,6 +77,7 @@ class SessionAssistant:
             fills if isinstance(fills, Mapping) else ({"okx": fills} if fills is not None else {})
         )
         self.count_sent = count_sent
+        self.delivery_counts = delivery_counts
         self.position_report = position_report
         self.window_report = window_report
         self.wallet_readers = wallet_readers or {}
@@ -138,6 +143,17 @@ class SessionAssistant:
         if chosen in self.journal.venues and (chosen != draft.venue or draft.phase == "balance"):
             return chosen
         return None
+
+    def _deliveries(self, session: Session) -> str:
+        if self.delivery_counts is None:
+            return f"Telegram принял {self.count_sent(self.route, session.id)} карточек."
+        count = self.delivery_counts(self.route, session.id)
+        return (
+            f"Карточки · создано {count['created']}, Telegram принял {count['sent']}, "
+            f"в очереди {count['pending']}, истекло до отправки {count['expired']}, "
+            f"не подтверждено {count['unconfirmed']}, отклонено {count.get('rejected', 0)}, "
+            f"пропущено по другим причинам {count.get('skipped', 0)}."
+        )
 
     async def handle(
         self, update_id: int, text: str, *, as_of: float, expected_session_id: int | None = None,
@@ -218,22 +234,31 @@ class SessionAssistant:
         )
         if reply is None:
             return None
+        before, after = session_scan_phase(draft), session_scan_phase(reply.session)
+        if before != after:
+            emit({"type": "session_transition", "before": before, "after": after})
         body = reply.text
         if reply.wallet_checked:
             body = f"{wallet_text}\n{body}"
         elif manual_import and wallet is None:
             body += "\nТекущие остатки доступны по /balance."
         if (
-            command in {"/start", "/status"} and reply.session is not None
+            command == "/start" and reply.session is not None
             and reply.session.phase not in {"active", "ended"}
         ):
             body += "\nПоиск сигналов начнётся после подтверждения кнопкой «Начать»."
+        if command == "/status":
+            body = f"{search_status(reply.session)}\n{body}"
+            if after == "active" and reply.session is not None:
+                body += "\n" + self._deliveries(reply.session)
+                if reply.session.venue in self.read_venues:
+                    body += "\nRead настроен. Доступ и допустимый объём проверю по кнопке «Проверить вход сейчас»."
         if reply.event == "started":
             body = f"🟢 {body}\nКак появится подходящая ситуация, пришлю карточку с графиком."
         elif reply.event == "stopped" and reply.session is not None and reply.session.started_at is not None:
             body = await self.report(reply.session, as_of=as_of)
         elif command == "/help":
-            body += "\n/pnl — отчёт по сделкам. /pnl 12 — отчёт по сессии №12."
+            body += "\n/pnl — исполнения за сессию, включая сделки вне карточек. /pnl 12 — сессия №12."
             body += "\n/12h — первые 12 часов сессии. /12h 12 — за сессию №12."
             body += "\n/balance — остатки на торговом счёте. /balance OKX — выбор биржи."
         if self.load_venue is not None and reply.session is not None and reply.session.phase == "venue":
@@ -255,6 +280,7 @@ class SessionAssistant:
         session = self.journal.claim_finished(self.route, as_of=as_of)
         if session is None:
             return None
+        emit({"type": "session_transition", "before": "active", "after": "expired"})
         # Preserve the keyboard of a newer session if one has already been started.
         current = self.journal.get(self.route, as_of=as_of)
         return AssistantReply(await self.report(session, as_of=as_of), self._keyboard(current))
@@ -263,12 +289,11 @@ class SessionAssistant:
         if session is None or session.started_at is None or session.ends_at is None or session.budget is None:
             return "Запусти сессию через /start. Отчёт появится после её начала."
         status = "Сессия завершена" if session.phase == "ended" else "Сессия активна"
-        sent = self.count_sent(self.route, session.id)
         venue = session.venue
         if venue is None:
             return "Площадка этой сессии неизвестна. Запусти новую сессию через /start."
         label = venue_name(venue)
-        header = f"📊 {status} · {label} · №{session.id}\nБюджет {session.budget:f} USDT · Получено сигналов {sent}."
+        header = f"📊 {status} · {label} · №{session.id}\nБюджет {session.budget:f} USDT.\n{self._deliveries(session)}"
         if self.position_report is not None and (positions := self.position_report(session)):
             header += f"\n{positions}"
         reader = self.fills.get(venue)
@@ -283,7 +308,10 @@ class SessionAssistant:
         except FillHistoryUnavailable:
             return f"{header}\nИстория {label} сейчас недоступна. Повтори /pnl позже."
 
-        lines = [header, f"Спотовые исполнения {label} за время сессии."]
+        lines = [
+            header, f"Спотовые исполнения {label} за время сессии, включая сделки вне карточек.",
+            "Изменение цены открытых позиций в этот PnL не входит. По карточкам за день МСК — /day.",
+        ]
         if result.closed_fills:
             percent = result.realized / session.budget * Decimal(100)
             label = "PnL сопоставленных сделок" if result.excluded else "Реализованный PnL с комиссиями"

@@ -13,6 +13,7 @@ from test_live_telegram import CHAT_ID, chat
 from test_news_live import release, technical_plan
 
 from live_delivery import TelegramPublisher
+from live_expectancy import ExecutionExpectancy
 from live_session import WALLET_IMPORT_BUTTON, SessionJournal
 from live_session_assistant import SessionAssistant
 from live_session_pnl import OkxFills, SessionPnl
@@ -25,6 +26,36 @@ ROUTE = "owner"
 
 
 class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
+    async def test_v3_status_differentiates_inactive_active_and_stopped_with_queue(self):
+        with TemporaryDirectory() as root:
+            live = LiveJournal(Path(root) / "live.sqlite3")
+            sessions = SessionJournal(live.connect)
+            counts = Mock(return_value={"created": 4, "sent": 1, "pending": 1, "expired": 1, "unconfirmed": 1})
+            assistant = SessionAssistant(sessions, ROUTE, None, live.telegram.count_session_sent, delivery_counts=counts)
+            missing = await assistant.handle(1, "/status", as_of=STAMP)
+            self.assertIn("Поиск выключен", missing.text)
+            for i, step in enumerate(("/start", "OKX, 100 USDT, 1ч", "Нет активов"), 2):
+                await assistant.handle(i, step, as_of=STAMP)
+            waiting = await assistant.handle(5, "/status", as_of=STAMP)
+            self.assertIn("Начать", waiting.text)
+            self.assertIn("Поиск выключен", waiting.text)
+            counts.assert_not_called()
+            self.assertIsNone(sessions.active(ROUTE, as_of=STAMP))
+            with patch("live_session_assistant.emit") as logs:
+                await assistant.handle(6, "Начать", as_of=STAMP)
+                active = await assistant.handle(7, "/status", as_of=STAMP+5)
+            self.assertIn("Старт", active.text)
+            self.assertIn("создано 4", active.text)
+            self.assertIn("Telegram принял 1", active.text)
+            self.assertIn("истекло до отправки 1", active.text)
+            self.assertIn("не подтверждено 1", active.text)
+            counts.assert_called_once_with(ROUTE, 1)
+            logs.assert_called_once_with({"type": "session_transition", "before": "confirm", "after": "active"})
+            await assistant.handle(8, "/stop", as_of=STAMP+8)
+            stopped = await assistant.handle(9, "/status", as_of=STAMP+9)
+            self.assertIn("остановлена", stopped.text)
+            self.assertIn("/start", stopped.text)
+
     async def test_reads_and_imports_wallet_automatically_after_venue_selection(self):
         with TemporaryDirectory() as root:
             journal = LiveJournal(Path(root) / "live.sqlite3")
@@ -312,7 +343,14 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(journal.telegram.count_session_sent(ROUTE, 1), 0)
             affordable = replace(expensive, min_notional=Decimal(5))
             with patch.object(monitor.market, "instrument_rules", new=AsyncMock(return_value=affordable)):
-                await monitor.publish_technical_setups(batch)
+                count, message = await monitor.publish_technical_setups(batch)
+                self.assertEqual(count, 0)
+                self.assertIn("наблюдение", message)
+                bot.send_photo.assert_not_awaited()
+                with patch.object(monitor, "technical_history", return_value={
+                    ("BTC/USDT", "fed", "fixture"): ExecutionExpectancy(50, 50, 26, 0.8, 0.2, "supported"),
+                }):
+                    await monitor.publish_technical_setups(batch)
             bot.send_photo.assert_awaited_once()
             assert bot.send_photo.await_args is not None
             self.assertTrue(bot.send_photo.await_args.kwargs["photo"].input_file_content.startswith(b"\x89PNG"))
@@ -332,6 +370,8 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue({"/week", "/day", "/12h"} <= {
                 button.text for row in stopped.keyboard.keyboard for button in row
             })
+            self.assertIn("включая сделки вне карточек", stopped.text)
+            self.assertIn("открытых позиций в этот PnL не входит", stopped.text)
             self.assertIn("+3.5000 USDT (+4.67%", stopped.text)
             self.assertIn("непроданных покупок 7.0000 USDT", stopped.text)
             fills.report.assert_awaited_once_with(start=STAMP, end=STAMP + 1)
