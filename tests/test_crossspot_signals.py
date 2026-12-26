@@ -120,6 +120,7 @@ class MinuteTests(unittest.TestCase):
             now,
         )
         self.assertEqual((s.days, s.count), (2, 4))
+        assert s.mean is not None and s.p_win is not None
         self.assertAlmostEqual(s.mean, 0.008)
         self.assertAlmostEqual(s.p_win, 0.5)
         self.assertFalse(s.accepted)
