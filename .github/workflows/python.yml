@@ -49,6 +49,8 @@ jobs:
       - run: ruff check research_breadth_model.py research_breadth_search.py research_breadth_study.py
       - run: ruff check research_forecast_data.py research_forecast_model.py research_forecast_parallel.py research_forecast_quality.py research_forecast_book.py research_forecast_study.py
       - run: ruff check research_calibrated_audit.py research_calibrated_data.py research_calibrated_forecast.py research_calibrated_metrics.py research_calibrated_model.py research_calibrated_replay.py research_calibrated_study.py
+      - run: ruff check pressure_policy.py live_pressure_watch.py live_weekly_equity.py research_headline_controls.py research_handler_replay.py
+      - run: ruff check research_pressure_*.py
       - run: pyright
       - run: python -m compileall -q .
       - run: python -m unittest discover -s tests -v
