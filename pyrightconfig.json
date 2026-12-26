@@ -169,6 +169,10 @@
     "research_crossspot_verify.py",
     "research_crossspot_rebuild.py",
     "research_crossspot_selection.py",
+    "research_radar_book.py",
+    "research_radar_data.py",
+    "research_radar_events.py",
+    "research_radar_study.py",
     "research_review_value.py",
     "news_live.py"
   ],
