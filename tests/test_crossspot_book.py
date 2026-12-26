@@ -27,6 +27,13 @@ def play(items, *, gate=True):
 
 
 class PortfolioTests(unittest.TestCase):
+    def test_last_31_minutes_exclude_fills_even_if_issued_earlier(self):
+        end = START + WEEK
+        a = ticket("BTCUSDT", stamp=end - 33 * 60)
+        b = ticket("ETHUSDT", stamp=end - 32 * 60)
+        self.assertEqual(play([a, b]).states, ["bought", "boundary"])
+        self.assertEqual(play([a, b], gate=False).states, ["bought", "boundary"])
+
     def test_single_cash_balance_never_counts_rejections_as_profit(self):
         decisions = [ticket("BTCUSDT", edge=-0.001)]
         primary = play(decisions)

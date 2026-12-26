@@ -304,7 +304,7 @@ def study(root: Path, out: Path, workers: int = 2):
         "multi_idea_minutes": sum(n > 1 for n in hits.values()),
         "max_ideas": max(hits.values(), default=0),
         "admitted": sum(
-            c.forecast.accepted and c.idea.stamp + 31 * 60 < END for c in items
+            c.forecast.accepted and c.idea.stamp + 60 < END - 31 * 60 for c in items
         ),
         "admitted_groups": sum(m["accepted"] for m in models),
     }

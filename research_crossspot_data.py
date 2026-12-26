@@ -60,12 +60,12 @@ RECORD = re.compile(
 )
 
 
-def _name(symbol: str, month: str) -> str:
+def _name(symbol: str, month: str, *, december: bool = False) -> str:
     if (
         not symbol.isalnum()
         or not symbol.endswith("USDT")
         or len(symbol) <= 4
-        or month not in MONTHS
+        or month not in (("2024-12",) if december else MONTHS)
     ):
         raise ValueError("Invalid spot pair or month")
     return f"{symbol}-1m-{month}.zip"
@@ -280,8 +280,8 @@ class Download:
         self.lock = threading.Lock()
         self.used = sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
 
-    def one(self, symbol: str, month: str) -> str:
-        name = _name(symbol, month)
+    def one(self, symbol: str, month: str, *, december: bool = False) -> str:
+        name = _name(symbol, month, december=december)
         path = self.root / name
         manifest = self.root / (name + ".CHECKSUM")
         if path.exists() and manifest.exists():
@@ -314,7 +314,8 @@ class Download:
         return "available"
 
 
-def download(root: Path, workers: int = 6):
+def download(root: Path, workers: int = 6, *, december: bool = False):
+    months = ("2024-12",) if december else MONTHS
     root.mkdir(parents=True, exist_ok=True)
     if (root / "index.json").exists() or any(root.glob("page-*.xml")):
         names, _ = _verified_index(root)
@@ -325,7 +326,13 @@ def download(root: Path, workers: int = 6):
     status = {}
     started = time.monotonic()
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        tasks = {pool.submit(job.one, s, m): _name(s, m) for s in names for m in MONTHS}
+        tasks = {
+            pool.submit(job.one, s, m, december=december): _name(
+                s, m, december=december
+            )
+            for s in names
+            for m in months
+        }
         for future in as_completed(tasks):
             try:
                 value = future.result()

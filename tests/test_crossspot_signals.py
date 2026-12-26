@@ -75,6 +75,8 @@ class MinuteTests(unittest.TestCase):
         self.assertEqual(len(p.marks), 30)
         self.assertEqual(p.status, "time")
         self.assertEqual(path(row(), x, tick(48)).status, "boundary")
+        self.assertEqual(path(row(), x, tick(49)).status, "boundary")
+        self.assertEqual(path(row(), x, tick(50)).status, "time")
         x[18, 0] = 102.0
         self.assertEqual(path(row(), x, tick(69)).status, "outside")
         x[18, 6] = 0

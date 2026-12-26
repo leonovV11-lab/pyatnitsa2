@@ -290,7 +290,8 @@ def portfolio(
             decisions.get(t, ()), key=lambda j: priority(data[j].idea, data[j].forecast)
         ):
             c = data[i]
-            if t + 31 * 60 >= end:
+            # The 31-minute restriction applies to the fill, one minute after a decision.
+            if t + 60 >= end - 31 * 60:
                 states[i] = "boundary"
             elif gate and not c.forecast.accepted:
                 states[i] = (

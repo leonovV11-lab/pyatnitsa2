@@ -168,7 +168,8 @@ def path(signal: Idea, x: np.ndarray, end: int) -> Realised:
     last = (end - EPOCH) // 60
     if i <= 0 or last > len(x) or signal.stamp % 60 or end % 60:
         raise ValueError("unaligned path")
-    if i + 30 >= last:
+    # i is the fill minute, not the decision minute.
+    if i >= last - 31:
         return Realised("boundary")
     start = signal.stamp + 60
 
