@@ -159,6 +159,8 @@
     "research_pressure_fetch.py",
     "research_pressure_transfer.py",
     "research_pressure_verify.py",
+    "research_pressure_attribution.py",
+    "research_review_value.py",
     "news_live.py"
   ],
   "typeCheckingMode": "basic",

@@ -42,6 +42,7 @@ from live_position_report import (
     session_window_report,
     weekly_target_report,
 )
+from live_pressure_watch import watch_digest
 from live_session import Session, SessionJournal, moscow_week_start
 from live_session_pnl import FillHistoryUnavailable
 from live_trade_notices import TradeNotices
@@ -366,6 +367,12 @@ class PositionOperations:
         if not words:
             return None
         command = words[0].casefold()
+        if command == "/watch":
+            now = time.time()
+            session = self.sessions.active(self.route, as_of=now)
+            if session is None or not session.venue or session.started_at is None:
+                return PositionReply("Для наблюдений начни сессию через /start.")
+            return PositionReply(watch_digest(self.ledger.connect, session.venue, session.id, session.started_at, now))
         if command == "/positions":
             opened = self.ledger.open_positions(self.route)
             text = "\n".join(self._live_position_line(position) for position in opened)

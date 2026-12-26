@@ -61,7 +61,13 @@ from live_session_pnl import FillHistoryUnavailable
 from live_slots import SlotJournal
 from live_telegram import MARKET_CHART_SOURCE, MOSCOW_TIME, parse_chat_id, verify_chat
 from live_venue_readers import OkxVenueReader, configured_readers
-from market import DEFAULT_QUOTE_MAX_AGE, SUPPORTED_EXCHANGES, Market, MarketError
+from market import (
+    DEFAULT_QUOTE_MAX_AGE,
+    SUPPORTED_EXCHANGES,
+    Market,
+    MarketError,
+    Quote,
+)
 from market_evidence import MarketSampler, QuoteEvidenceJournal, load_fresh_quotes
 from market_sweep import EntryWatch, MarketSweep, SweepResult
 from news_agent_team import ROLE_GROUPS, analyze_team
@@ -1102,6 +1108,8 @@ class LiveMonitor:
                 observations.append({
                     "event_id": event["id"], "revision": event["revision"], "source": event["source"],
                     "known_at": event["known_at"], "symbol": symbol, "decision": decision,
+                    "session_id": session.id if session is not None else None,
+                    "time_quality": book.time_quality if isinstance(book, Quote) else None,
                     "snapshot_5m_close": draft["setup"].get("snapshot_5m_close"),
                     "strategy": draft["setup"].get("strategy", BASELINE), "plan": entry_plan,
                     "quote": None if book is None else {

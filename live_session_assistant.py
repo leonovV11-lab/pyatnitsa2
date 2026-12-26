@@ -250,14 +250,16 @@ class SessionAssistant:
         if command == "/status":
             body = f"{search_status(reply.session)}\n{body}"
             if after == "active" and reply.session is not None:
-                body += "\n" + self._deliveries(reply.session)
+                body += "\n" + self._deliveries(reply.session) + "\n/watch — отбор, отказы и наблюдения."
                 if reply.session.venue in self.read_venues:
                     body += "\nRead настроен. Доступ и допустимый объём проверю по кнопке «Проверить вход сейчас»."
         if reply.event == "started":
-            body = f"🟢 {body}\nКак появится подходящая ситуация, пришлю карточку с графиком."
+            body = (f"🟢 {body}\nПроверяю рынок. Пришлю карточку с графиком только при положительной истории "
+                    "сопоставимых исполнений. Если истории нет, смотри отбор через /watch.")
         elif reply.event == "stopped" and reply.session is not None and reply.session.started_at is not None:
             body = await self.report(reply.session, as_of=as_of)
         elif command == "/help":
+            body += "\n/watch — наблюдения, причины отказов и оценка последующих цен."
             body += "\n/pnl — исполнения за сессию, включая сделки вне карточек. /pnl 12 — сессия №12."
             body += "\n/12h — первые 12 часов сессии. /12h 12 — за сессию №12."
             body += "\n/balance — остатки на торговом счёте. /balance OKX — выбор биржи."
@@ -268,9 +270,9 @@ class SessionAssistant:
             and reply.session.phase in {"confirm", "active"} and reply.session.venue not in self.read_venues
         ):
             if reply.session.venue in SUPPORTED_EXCHANGES:
-                body += "\nСигналы и графики доступны. Для расчёта объёма и фактического PnL подключи Read биржи."
+                body += "\nНаблюдения доступны в /watch. Для сверки исполнений и расчёта объёма нужен Read биржи."
             else:
-                body += "\nЭта биржа подключена для публичных сигналов и графиков. Сверка сделок пока недоступна."
+                body += "\nНа этой бирже доступны публичные наблюдения в /watch. Сверка сделок пока недоступна."
         return AssistantReply(
             body, self._keyboard(reply.session, venues=reply.venue_options, edit=reply.edit_options),
             wake=reply.event is not None,
