@@ -267,12 +267,20 @@ class SessionAssistantTests(unittest.IsolatedAsyncioTestCase):
             load_venue.assert_not_awaited()
             self.assertIsNone(restarted.active(ROUTE, as_of=STAMP))
 
-            started = await assistant.handle(5, "Начать", as_of=STAMP)
+            # Reverification takes two seconds. The session cannot be visible
+            # at the time the command was received or while the venue is loading.
+            clock = SimpleNamespace(monotonic=Mock(side_effect=(100.0, 102.0)))
+            with patch("live_session_assistant.time", clock):
+                started = await assistant.handle(5, "Начать", as_of=STAMP)
             assert started is not None
             self.assertTrue(started.wake)
             load_venue.assert_awaited_once_with("kraken")
-            live = restarted.active(ROUTE, as_of=STAMP)
+            self.assertIsNone(restarted.active(ROUTE, as_of=STAMP))
+            self.assertIsNone(restarted.active(ROUTE, as_of=STAMP + 1))
+            live = restarted.active(ROUTE, as_of=STAMP + 2)
             assert live is not None
+            self.assertEqual(live.started_at, STAMP + 2)
+            self.assertEqual(live.ends_at, STAMP + 2 + 3600)
             self.assertEqual(live.venue, "kraken")
 
     async def test_owner_onboards_gets_a_real_chart_and_stops_pending_signals(self):
