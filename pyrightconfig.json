@@ -160,6 +160,11 @@
     "research_pressure_transfer.py",
     "research_pressure_verify.py",
     "research_pressure_attribution.py",
+    "research_pressure_capacity.py",
+    "research_crossspot_data.py",
+    "research_crossspot_book.py",
+    "research_crossspot_signals.py",
+    "research_crossspot_study.py",
     "research_review_value.py",
     "news_live.py"
   ],
