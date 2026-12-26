@@ -50,6 +50,10 @@ _BOOK_FALLBACK_LIMIT = 8
 _BATCH_LIMIT = 64
 
 
+class BatchQuotesUnavailable(MarketError):
+    """This connector has no native market-wide spot quote endpoint."""
+
+
 def _library() -> Any:
     try:
         return import_module("ccxt.async_support")
@@ -179,6 +183,7 @@ class CcxtMarket(Market):
                 native_ids = set()
                 for symbol, row in rows.items():
                     if (not isinstance(row, Mapping) or row.get("spot") is not True
+                            or row.get("type") not in (None, "spot")
                             or row.get("active") is not True or row.get("contract") is True
                             or row.get("settle") is not None):
                         continue
@@ -316,6 +321,50 @@ class CcxtMarket(Market):
 
     async def catalog_quotes(self, symbols):
         return await self.quotes(symbols, batch_only=True)
+
+    async def radar_quotes(self) -> dict[str, Quote]:
+        """One public all-spot snapshot. Never emulate batches with individual calls."""
+        if self._supports("fetchBidsAsks"):
+            fetch = self._client.fetch_bids_asks
+        elif self._supports("fetchTickers"):
+            fetch = self._client.fetch_tickers
+        else:
+            raise BatchQuotesUnavailable("No native all-spot bid/ask or ticker endpoint")
+        catalog = await self._spot_markets()
+        # Bybit shares instrument IDs between spot and derivatives. Its native
+        # fetchTickers takes a market type even when symbols are omitted.
+        kwargs = {"params": {"type": "spot"}} if self.exchange == "bybit" else {}
+        raw, started = await self._read(fetch, **kwargs)
+        rows = _mapping(raw)
+        if len(rows) > _MAX_CATALOG_ROWS:
+            raise MarketError("Too many public tickers")
+        return await asyncio.to_thread(self._radar_rows, rows, catalog, started)
+
+    def _radar_rows(self, rows: Mapping, catalog: Mapping, started: float) -> dict[str, Quote]:
+        quotes = {}
+        seen = set()
+        for symbol, row in rows.items():
+            if not isinstance(symbol, str) or symbol not in catalog:
+                continue
+            if symbol in seen:
+                quotes.pop(symbol, None)
+                continue
+            seen.add(symbol)
+            if (not isinstance(row, Mapping) or row.get("exchange", self.exchange) != self.exchange
+                    or row.get("type") not in (None, "spot") or row.get("contract") is True
+                    or row.get("spot") is False or row.get("settle") is not None):
+                continue
+            if self.exchange == "bybit":
+                info = row.get("info", {})
+                native_id = catalog[symbol][0].native_id
+                if (not isinstance(info, Mapping) or info.get("category") not in (None, "spot")
+                        or info.get("openInterestValue") is not None or info.get("symbol", native_id) != native_id):
+                    continue
+            try:
+                quotes[symbol] = self._ticker_quote(symbol, row, started)
+            except MarketError:
+                continue
+        return quotes
 
     async def quotes(self, symbols, *, require_catalog=False, batch_only=False):
         """One native batch for a market sweep. Selected instruments may also use depth."""

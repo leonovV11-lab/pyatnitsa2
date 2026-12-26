@@ -29,6 +29,7 @@ from telegram.error import (
     TelegramError,
 )
 
+from live_market_radar import MarketRadar
 from live_position_ops import PositionOperations
 from live_session import Session, moscow_week_start
 from live_session_assistant import SessionAssistant
@@ -241,6 +242,28 @@ async def _send_confirmed(bot: Bot, chat_id: int, text: str, *, keyboard=None,
     except (OSError, TelegramError):
         return "unconfirmed", 1
     return _message_result(message, chat_id).status, 1
+
+
+async def run_radar_notices(bot: Bot, chat_id: int, radar: MarketRadar, current, update: asyncio.Event) -> None:
+    """Optional owner-only readout. No trading keyboard, slots, retries or PnL."""
+    while True:
+        await update.wait()
+        update.clear()
+        try:
+            active = current()
+            if active is None:
+                continue
+            text = radar.notice(active[0], active[1].exchange)
+            if text is None:
+                continue
+            result, seconds = await _send_confirmed(bot, chat_id, text)
+            if result == "rate_limited":
+                radar.defer(seconds)
+            elif result == "rejected":
+                radar.follow(active[0], active[1].exchange, False)
+            _log("radar_" + result)
+        except Exception:  # noqa: BLE001 - optional bulletins must not stop owner commands or the scanner
+            _log("radar_unavailable")
 
 
 def _obsolete_target(identity: str, *, as_of: float) -> bool:
@@ -458,6 +481,7 @@ async def run_replies(
                                 if positions is not None:
                                     body += "\n" + positions.status()
                             if positions is not None and command == "/help":
+                                body += "\n/radar — обзор цен. /radar_on и /radar_off — уведомления об изменениях."
                                 body += "\n/positions — открытые позиции. /stats OKX — результат по площадке."
                                 body += ("\n/week OKX — чистый итог с понедельника по МСК и прогресс "
                                          f"к недельной цели +{WEEKLY_CONTINUATION_PERCENT}%.")

@@ -37,7 +37,7 @@ _SESSION_KEYS = {
     "duration": (("30м", "1ч", "2ч"), (CUSTOM_TIME_BUTTON, "/stop")),
     "holdings": ((HOLDINGS_NONE_BUTTON, HOLDINGS_SKIP_BUTTON), ("/stop",)),
     "confirm": ((START_BUTTON, EDIT_BUTTON), ("/stop",)),
-    "active": (("/status", "/pnl", "/week"), ("/day", "/12h", "/stop")),
+    "active": (("/status", "/pnl", "/week"), ("/day", "/12h", "/stop"), ("/radar", "/watch")),
     "ended": (("/start", "/pnl", "/week"), ("/day", "/12h")),
 }
 
@@ -250,12 +250,12 @@ class SessionAssistant:
         if command == "/status":
             body = f"{search_status(reply.session)}\n{body}"
             if after == "active" and reply.session is not None:
-                body += "\n" + self._deliveries(reply.session) + "\n/watch — отбор, отказы и наблюдения."
+                body += "\n" + self._deliveries(reply.session) + "\n/watch — отбор, отказы и наблюдения. /radar — обзор котировок."
                 if reply.session.venue in self.read_venues:
                     body += "\nRead настроен. Доступ и допустимый объём проверю по кнопке «Проверить вход сейчас»."
         if reply.event == "started":
             body = (f"🟢 {body}\nПроверяю рынок. Пришлю карточку с графиком только при положительной истории "
-                    "сопоставимых исполнений. Если истории нет, смотри отбор через /watch.")
+                    "сопоставимых исполнений. /radar — текущий обзор котировок. /watch — причины отбора.")
         elif reply.event == "stopped" and reply.session is not None and reply.session.started_at is not None:
             body = await self.report(reply.session, as_of=as_of)
         elif command == "/help":

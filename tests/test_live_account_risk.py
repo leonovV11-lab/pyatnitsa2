@@ -16,6 +16,60 @@ from market import MarketError
 
 
 class AccountRiskTests(unittest.TestCase):
+    def test_common_decline_and_stops_use_independent_daily_limits_in_native_quote(self):
+        # After realised losses, 1 USDT remains. At 5% that permits 20 USDT
+        # in total. The separate stop budget leaves 0.4 USDT.
+        used = RiskUsage(Decimal(15), Decimal("0.4"), Decimal("0.2"), Decimal("0.5"))
+        available, risk = envelope(Decimal(100), Decimal(400), Decimal(0), Decimal(2),
+                                   Decimal("1.5"), used, base="ETH")
+        self.assertEqual((available, risk), (Decimal(10), Decimal("0.8")))
+        total, loss, _ = common_shock(used, "ETH", available / 2)
+        self.assertEqual((total, loss), (Decimal(20), Decimal(1)))
+
+    def test_common_decline_blocks_new_risk_even_if_stop_cost_is_small(self):
+        for already_committed in ("30", "31"):
+            with self.subTest(commitment=already_committed), self.assertRaisesRegex(MarketError, "5%"):
+                envelope(Decimal(100), Decimal(100), Decimal(0), Decimal(1), Decimal("1.5"),
+                         RiskUsage(committed_usdt=Decimal(already_committed), open_risk_usdt=Decimal("0.01")))
+
+    def test_stop_limit_still_applies_to_a_small_portfolio(self):
+        with self.assertRaisesRegex(MarketError, "дневной"):
+            envelope(Decimal(100), Decimal(100), Decimal(0), Decimal(1), Decimal("1.5"),
+                     RiskUsage(Decimal(10), Decimal(1), Decimal("0.25"), Decimal("0.25")))
+
+    def test_wallet_residuals_and_non_usdt_buy_funding_are_each_counted_once(self):
+        # 10 USDT of linked BTC and a pending 2-USDT purchase funded with 4 EUR.
+        prior = RiskUsage(committed_usdt=Decimal(12), committed_by_base=(("BTC", Decimal(10)), ("ETH", Decimal(2))),
+                          committed_by_quote=(("EUR", Decimal(4)),))
+        usage = prior.with_trading_wallet(
+            base="ADA", quote="EUR",
+            holdings={"USDT": Decimal(100), "BTC": Decimal("0.1"), "ETH": Decimal("0.3"),
+                      "EUR": Decimal(20), "SOL": Decimal(5)},
+            linked={"BTC": Decimal("0.1")},
+            ask_usdt={"BTC": Decimal(100), "ETH": Decimal(20), "EUR": Decimal("0.5")},
+        )
+        self.assertEqual(usage.committed_usdt, Decimal(26))
+        self.assertEqual(usage.wallet.funding_usdt, Decimal(8))
+        self.assertEqual((usage.wallet.assets, usage.wallet.unpriced), (4, 1))
+        self.assertIn("Общий риск счёта неизвестен", usage.wallet.describe())
+        self.assertNotIn("SOL", usage.wallet.describe())
+        available, _ = envelope(Decimal(100), Decimal(20), Decimal(4), Decimal(2), Decimal("1.5"), usage,
+                                base="ADA")
+        self.assertEqual(available, Decimal(16))
+        total, loss, largest = common_shock(usage, "ADA", available / 2)
+        self.assertEqual((total, loss), (Decimal(26), Decimal("1.3")))
+        self.assertEqual(largest, [("BTC", Decimal(10)), ("ADA", Decimal(8)), ("ETH", Decimal(8))])
+
+    def test_unknown_and_invalid_prices_are_not_counted_as_zero_cost_assets(self):
+        used = RiskUsage().with_trading_wallet(
+            base="BTC", quote="USDT", holdings={"SOL": Decimal(1), "XRP": Decimal(3), "ADA": Decimal(2)},
+            linked={}, ask_usdt={"XRP": Decimal("NaN"), "ADA": Decimal(0)},
+        )
+        self.assertEqual((used.wallet.assets, used.wallet.unpriced), (3, 3))
+        self.assertIn("0/3", used.wallet.describe())
+        self.assertIn("Общий риск счёта неизвестен", used.wallet.describe())
+        self.assertFalse(used.committed_by_base)
+
     def test_realized_losses_and_carryover_consume_risk_without_borrowing_from_new_budget(self):
         result = envelope(
             Decimal(100), Decimal(60), Decimal(4), Decimal(1), Decimal(10),

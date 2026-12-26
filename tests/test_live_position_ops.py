@@ -19,7 +19,7 @@ from live_execution_ledger import (
     PositionError,
     VerifiedAccount,
 )
-from live_position_ops import PositionOperations, _fixed, _modeled_size
+from live_position_ops import PositionOperations, _fixed, _modeled_size, _wallet_asks
 from live_session import SessionJournal
 from live_session_pnl import FillHistoryUnavailable
 from live_telegram import DeliveryResult
@@ -129,7 +129,7 @@ class BuyDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 assert reply is not None
                 self.assertIsNotNone(reply.plan_ref)
                 self.assertIn("Объём рассчитан", reply.text)
-                self.assertIn("0.099 BTC", reply.text)
+                self.assertIn("Объём сценария 0.099 BTC", reply.text)
                 self.assertIn("остаток BTC", reply.text)
                 with closing(ledger.connect()) as db:
                     stamp, sized, reason = db.execute("SELECT checked_at,sized,reason FROM position_entry_checks").fetchone()
@@ -142,6 +142,50 @@ class BuyDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("BTC", db.execute("SELECT reason FROM position_entry_checks").fetchone()[0])
             reader.wallet.assert_awaited_with(include_funding=False)
             reader.balance.assert_not_awaited()
+
+    async def test_checked_size_uses_only_fresh_same_venue_wallet_prices_with_no_extra_requests(self):
+        now = 1_800_000_000
+        with TemporaryDirectory() as folder, patch("live_position_ops.time.time", return_value=now + 5):
+            live, sessions, active, ledger, reader, _ = self.make_case(folder, now)
+            card = self.send_card(live, active, now)
+            market = Market(None, "okx")
+            ops = PositionOperations(ledger, sessions, "owner", {"okx": market}, {"okx": reader},
+                                     live.setup_current)
+            event = {"id": "example", "revision": "v1", "known_at": now - 60}
+            for asset, venue, stamp in (("ETH", "okx", now + 4), ("SOL", "okx", now - 10),
+                                        ("ADA", "binance", now + 4), ("XRP", "okx", now + 6)):
+                book = Quote(f"{asset}/USDT", venue, 9.99, 10, 10, 10, stamp)
+                live.market_evidence.record(event, "market_chart", book, as_of=stamp)
+            rules = InstrumentRules("okx", "BTC/USDT", "BTC-USDT", "BTC", "USDT", Decimal("0.01"),
+                                    Decimal("0.001"), Decimal("0.001"), None)
+            depth = OrderBook("BTC/USDT", "okx", ((Decimal("99.99"), Decimal(3)),),
+                              ((Decimal(100), Decimal(3)),), now + 4, now + 4)
+            reader.fee_rate = AsyncMock(return_value=Decimal("0.001"))
+            reader.wallet = AsyncMock(return_value=WalletSnapshot(
+                Decimal(100), (("USDT", Decimal(100)), ("ETH", Decimal(2)), ("SOL", Decimal(5)),
+                               ("ADA", Decimal(5)), ("XRP", Decimal(5))), (("USDT", Decimal(100)),),
+            ))
+            with (
+                patch.object(market, "instrument_rules", new=AsyncMock(return_value=rules)),
+                patch.object(market, "depth", new=AsyncMock(return_value=depth)) as fetch_depth,
+                patch.object(market, "quotes", new=AsyncMock()) as fetch_quotes,
+                patch.object(market, "quote", new=AsyncMock()) as fetch_quote,
+            ):
+                reply = await ops.callback(f"ps:r:{card['id']}", 9)
+            assert reply is not None
+            self.assertIsNotNone(reply.plan_ref)
+            self.assertIn("Объём сценария 0.099 BTC", reply.text)
+            self.assertTrue(reply.text.startswith("Условный объём по проверенной части"))
+            self.assertIn("по проверенной части", reply.text)
+            self.assertIn("1/4", reply.text)
+            self.assertIn("без оценки 3", reply.text)
+            self.assertIn("Общий риск счёта неизвестен", reply.text)
+            self.assertIn("1.5 USDT", reply.text)
+            self.assertNotIn("uid:", reply.text)
+            reader.wallet.assert_awaited_once_with(include_funding=False)
+            fetch_depth.assert_awaited_once_with("BTC/USDT")
+            fetch_quotes.assert_not_awaited()
+            fetch_quote.assert_not_awaited()
 
     async def test_unavailable_purchase_history_recovers_after_restart_and_grace(self):
         now = int(time.time()) - 8
@@ -255,7 +299,8 @@ class BuyDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             live, _, active, ledger, _, ops = self.make_case(folder, now)
             card = self.send_card(live, active, now)
             scope = AccountScope("owner", "okx", "uid:" + "a" * 64)
-            hold = {"signal": card["id"], "symbol": "BTC/USDT", "value_usdt": "17", "risk_usdt": "0.1"}
+            hold = {"signal": card["id"], "symbol": "BTC/USDT", "value_usdt": "17", "risk_usdt": "0.1",
+                    "quote": "USDT", "native_value": "17"}
             with closing(ledger.connect()) as db:
                 args = (db, scope, [], [], [hold], {"USDT": Decimal(1)}, time.time())
                 match = ops._risk_usage(*args, event_id=card["event_id"])
@@ -659,8 +704,8 @@ class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("доставлено 0 · привязано 0", ops.report(following))
 
     async def test_scan_follows_okx_binance_okx_across_confirmed_sessions(self):
-        now = time.time()
-        with TemporaryDirectory() as folder:
+        now = 1_800_000_000.0
+        with TemporaryDirectory() as folder, patch("news_live.time.time", return_value=now):
             journal = LiveJournal(Path(folder) / "live.sqlite3")
             sessions = SessionJournal(journal.connect)
             publisher = SimpleNamespace(route="owner")
@@ -741,6 +786,66 @@ class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
             _modeled_size(rules, book, plan, spendable=Decimal(4), risk=Decimal(10))
         self.assertEqual(_fixed(Decimal("0.01234567891")), "0.01234567891")
 
+    def test_local_wallet_marks_require_fresh_uncrossed_quotes_and_convert_known_currency(self):
+        now = 1_800_000_000.0
+        with TemporaryDirectory() as folder:
+            journal = LiveJournal(Path(folder) / "live.sqlite3")
+            rows = []
+            for asset, stamp, bid, ask in (("ETH", now - 1, 19, 20), ("SOL", now - 60, 18, 19),
+                                            ("LTC", now + 1, 17, 18), ("XRP", now, 9, 8)):
+                rows.append({"symbol": f"{asset}/EUR", "event_id": asset, "revision": "v1", "source": "market",
+                             "decision": "observe", "quote": {"observed_at": stamp, "bid": bid, "ask": ask,
+                                                               "bid_size": 2, "ask_size": 3}})
+            journal.market_evidence.record_entry_observations("okx", rows, as_of=now)
+            with closing(journal.connect()) as db:
+                rates = {"EUR": Decimal(2), "USDT": Decimal(1)}
+                assets = {"ETH", "EUR", "SOL", "XRP", "LTC"}
+                self.assertEqual(_wallet_asks(db, "okx", assets, rates, now),
+                                 {"ETH": Decimal(10), "EUR": Decimal("0.5")})
+                self.assertEqual(_wallet_asks(db, "binance", assets, rates, now), {"EUR": Decimal("0.5")})
+
+    def test_repeated_reservation_is_not_charged_twice_or_allowed_above_new_shock_room(self):
+        now = 1_800_000_000.0
+        with TemporaryDirectory() as folder, patch("live_position_ops.time.time", return_value=now):
+            journal = LiveJournal(Path(folder) / "live.sqlite3")
+            sessions = SessionJournal(journal.connect)
+            active = start_session(sessions, "OKX", 1, now)
+            scope = AccountScope("owner", "okx", "uid:" + "b" * 64)
+            ops = PositionOperations(ExecutionLedger(journal.connect), sessions, "owner", {}, {}, lambda *_: True)
+            rules = InstrumentRules("okx", "BTC/USDT", "BTC-USDT", "BTC", "USDT", Decimal("0.01"),
+                                    Decimal("0.001"), Decimal("0.001"), None)
+            book = OrderBook("BTC/USDT", "okx", ((Decimal("99.99"), Decimal(3)),),
+                             ((Decimal(100), Decimal(3)),), now, now)
+            card = {"id": "first", "expires_at": now + 30}
+            args = (card, active, scope, rules, book, technical_plan(now), Decimal(100),
+                    {"USDT": Decimal(1), "EUR": Decimal(2)}, now)
+            original = ops._reserve(*args, wallet_holdings={})
+            self.assertEqual(ops._reserve(*args, wallet_holdings={}), original)
+            with self.assertRaisesRegex(PositionError, "Прежний резерв"):
+                ops._reserve(*args, wallet_holdings={"EUR": Decimal(40)})
+            with closing(journal.connect()) as db:
+                rows = db.execute("SELECT value_usdt FROM signal_size_reservations").fetchall()
+                self.assertEqual([Decimal(row[0]) for row in rows], [original[0].notional_with_cost])
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM signal_checked_plans").fetchone()[0], 1)
+
+    def test_currency_move_cannot_shrink_the_outstanding_reservation_or_hide_a_larger_risk(self):
+        now = 1_800_000_000.0
+        with TemporaryDirectory() as folder:
+            journal = LiveJournal(Path(folder) / "live.sqlite3")
+            sessions = SessionJournal(journal.connect)
+            scope = AccountScope("owner", "okx", "uid:" + "a" * 64)
+            ops = PositionOperations(ExecutionLedger(journal.connect), sessions, "owner", {}, {}, lambda *_: True)
+            hold = {"signal": "prior", "symbol": "ETH/EUR", "value_usdt": "10", "risk_usdt": "0.2",
+                    "quote": "EUR", "native_value": "20"}
+            with closing(journal.connect()) as db:
+                for rate, expected in (("1", "20"), ("2", "10"), ("4", "10")):
+                    usage = ops._risk_usage(db, scope, [], [], [hold], {"EUR": Decimal(rate)}, now)
+                    cost = Decimal(expected)
+                    self.assertEqual(usage.committed_usdt, cost)
+                    self.assertEqual(usage.pending_risk_usdt, cost * Decimal("0.02"))
+                    self.assertEqual(usage.committed_by_base, (("ETH", cost),))
+                    self.assertEqual(usage.committed_by_quote, (("EUR", Decimal(20)),))
+
     def test_two_checks_do_not_reserve_the_same_available_money(self):
         now = time.time()
         with TemporaryDirectory() as folder:
@@ -786,7 +891,7 @@ class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
             # The user bought more manually than the displayed first sizing.
             _, original_version, _ = ops._reserve(first, active, scope, rules, book, plan, Decimal(100), rates, now)
             ops.risk.mark_shown("owner", "first", original_version, now)
-            fill = Fill("1", "11", "buy", Decimal("0.7"), Decimal(100), Decimal(0), "", now)
+            fill = Fill("1", "11", "buy", Decimal("0.7"), Decimal(100), Decimal(0), "", now - 2)
             ledger.bind("owner", "first", active.id, "okx", "BTC/USDT", scope.account, "buy", [fill], start=now - 5,
                         order_state=OrderState("11", "buy", Decimal(0), True, now, fill.quantity))
             with closing(ledger.connect()) as db, db:
@@ -795,9 +900,14 @@ class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
 
             with self.assertRaisesRegex(PositionError, "BTC"):
                 ops._reserve(held, active, scope, rules, book, plan, Decimal(100), rates, now)
-            # The oversized manual BTC purchase leaves only unrelated assets eligible.
+            # Even a different asset is blocked while a 5% move on BTC exceeds the remaining allowance.
             eth_rules = replace(rules, symbol="ETH/USDT", base="ETH", native_id="ETH-USDT")
             eth_book = replace(book, symbol=eth_rules.symbol)
+            with self.assertRaisesRegex(PositionError, "5%"):
+                ops._reserve(held, active, scope, eth_rules, eth_book, plan, Decimal(100), rates, now)
+            sale = Fill("3", "13", "sell", Decimal("0.64"), Decimal(100), Decimal(0), "", now - 1)
+            ledger.bind("owner", "first", active.id, "okx", "BTC/USDT", scope.account, "sell", [sale],
+                        start=now - 5, order_state=OrderState("13", "sell", Decimal(0), True, now, sale.quantity))
             reserved, version, _ = ops._reserve(held, active, scope, eth_rules, eth_book, plan, Decimal(100), rates, now)
             ops.risk.mark_shown("owner", "held", version, now)
             partial = Fill("2", "12", "buy", Decimal("0.05"), Decimal(100), Decimal(0), "", now)
@@ -819,10 +929,10 @@ class PositionOperationsTests(unittest.IsolatedAsyncioTestCase):
                 third, _, total = ops._reserve({**first, "id": "third"}, replacement, scope, sol_rules, sol_book, plan,
                                                 Decimal(500), rates, now + 1)
             eth_committed = Decimal(5) + remaining * reserved.price * (1 + reserved.fee_rate)
-            self.assertEqual(total.committed_usdt, Decimal(70) + eth_committed + 2)
-            self.assertEqual(total.committed_by_base, (("BTC", Decimal(70)), ("ETH", eth_committed)))
-            self.assertEqual(third.quantity, Decimal("0.08"))
-            self.assertLessEqual(total.committed_usdt + third.notional_with_cost, Decimal(100))
+            self.assertEqual(total.committed_usdt, Decimal(6) + eth_committed + 2)
+            self.assertEqual(total.committed_by_base, (("BTC", Decimal(6)), ("ETH", eth_committed)))
+            self.assertEqual(third.quantity, Decimal("0.02"))
+            self.assertLessEqual((total.committed_usdt + third.notional_with_cost) * Decimal("0.05"), Decimal("1.5"))
 
     async def test_partial_remainder_survives_expiry_and_sizing_waits_for_fresh_sync(self):
         now = time.time()

@@ -37,6 +37,7 @@ from live_market_check import (
     refresh_plan,
     refresh_technical_setup,
 )
+from live_market_radar import MarketRadar
 from live_portfolio import MAX_PORTFOLIO_AGE_SECONDS, read_portfolio
 from live_position_ops import PositionOperations, deployed_revision
 from live_position_report import verified_weekly_profit
@@ -46,6 +47,7 @@ from live_readiness import readiness_report
 from live_reply_worker import (
     PollHealth,
     check_reply_transport,
+    run_radar_notices,
     run_replies,
     run_trade_notices,
 )
@@ -657,6 +659,11 @@ class LiveMonitor:
                                or self.confirmed_continuation or self.minute_confirmed_continuation)
         self.sessions = sessions
         self.position_ops = position_ops
+        self.radar: MarketRadar | None = None
+        if all_pairs and sessions is not None and technical_fee_rate is not None:
+            self.radar = MarketRadar(float(technical_fee_rate))
+            if position_ops is not None:
+                position_ops.radar = self.radar
         self.load_venue = load_venue
         self.market_cursor = 0
         self.catalog_size = len(options.symbols)
@@ -715,6 +722,16 @@ class LiveMonitor:
         except MarketError:
             return False
 
+    def radar_session(self) -> tuple[int, Market] | None:
+        """Stop polling on session expiry, including during news or chart work."""
+        if self.sessions is None or self.publisher is None:
+            return None
+        session = self.sessions.active(self.publisher.route, as_of=time.time())
+        if session is None or not session.venue:
+            return None
+        venue = self.markets.get(session.venue)
+        return (session.id, venue) if venue is not None else None
+
     async def scan_symbols(self, priority_assets=()):
         self.sweep_result = None
         if not self.all_pairs and self.venue in SUPPORTED_EXCHANGES:
@@ -735,8 +752,17 @@ class LiveMonitor:
         technical = self.technical_fee_rate is not None and self.sessions is not None
         active = self.sweep.coverage.comparable if technical else set(symbols)
         related = (symbol for symbol in symbols if symbol.partition("/")[0] in priority_assets)
-        priorities = dict.fromkeys(symbol for symbol in (*CATALOG_REFERENCE_PAIRS, *related, *self.liquid_pairs)
-                                  if symbol in active)
+        view = None
+        if technical and self.radar is not None and self.sweep_session is not None:
+            view = self.radar.snapshot(self.sweep_session, self.venue, now=time.time())
+            emit({"type": "market_radar", "venue": self.venue, **view.metrics()})
+        # This prioritizes a new chart check only. A move that already happened
+        # never becomes an entry, nor can it bypass the execution history check.
+        movers = view.priority if view is not None else ()
+        priorities = dict.fromkeys(
+            symbol for symbol in (*CATALOG_REFERENCE_PAIRS, *movers[:3], *related, *movers[3:], *self.liquid_pairs)
+            if symbol in active
+        )
         priority = tuple(priorities)[:CATALOG_PRIORITY_LIMIT]
         # Release-linked priorities change independently of the catalog rotation.
         rotating = tuple(symbol for symbol in symbols if symbol in active and symbol not in CATALOG_REFERENCE_PAIRS)
@@ -744,7 +770,9 @@ class LiveMonitor:
         if not active or not technical:
             return regular
         try:
-            if self.venue in SUPPORTED_EXCHANGES:
+            if view is not None and view.quotes:
+                books = view.quotes
+            elif self.venue in SUPPORTED_EXCHANGES:
                 books = await self.market.quotes(symbols)
             elif (getattr(getattr(self.market, "capabilities", None), "batch_quotes", False) is True
                   and (catalog_quotes := getattr(self.market, "catalog_quotes", None)) is not None):
@@ -1530,6 +1558,17 @@ async def run_monitor(options, journal, publisher=None):
             wake = asyncio.Event()
             if assistant is not None and publisher is not None and technical_fee is not None:
                 session_journal, arena_route = assistant.journal, publisher.route
+                if monitor.radar is not None:
+                    radar_update = asyncio.Event()
+
+                    def notify_move() -> None:
+                        wake.set()
+                        radar_update.set()
+
+                    tasks.create_task(monitor.radar.run(monitor.radar_session, notify_move))
+                    tasks.create_task(run_radar_notices(
+                        publisher.bot, publisher.chat_id, monitor.radar, monitor.radar_session, radar_update,
+                    ))
 
                 def active_paper_session(session_id):
                     try:

@@ -146,6 +146,7 @@
     "live_venue_readers.py",
     "live_delivery.py",
     "pressure_policy.py",
+    "live_market_radar.py",
     "live_pressure_watch.py",
     "live_weekly_equity.py",
     "research_handler_replay.py",

@@ -561,6 +561,7 @@ class Market:
 
     def _parse_quotes(self, rows, instruments, started):
         quotes = {}
+        seen: set[str] = set()
         by_instrument = {instrument: symbol for symbol, instrument in instruments.items()}
         instrument_key = "instId" if self.exchange == "okx" else "symbol"
         for row in rows:
@@ -570,6 +571,11 @@ class Market:
             if not isinstance(instrument, str) or instrument not in by_instrument:
                 continue
             symbol = by_instrument[instrument]
+            if instrument in seen:
+                # Ambiguous snapshots must not silently keep the last row.
+                quotes.pop(symbol, None)
+                continue
+            seen.add(instrument)
             try:
                 quotes[symbol] = self._read_quote(row, symbol, started)
             except (OverflowError, TypeError, ValueError):

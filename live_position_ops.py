@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import os
 import re
 import time
@@ -20,6 +21,7 @@ from live_account_risk import (
     common_shock,
     envelope,
     moscow_day_start,
+    reservation_exposure,
 )
 from live_checked_plan import CheckedPlan, checked_plan, require_entry_confirmation
 from live_execution_ledger import (
@@ -32,6 +34,7 @@ from live_execution_ledger import (
     execution_sync_is_fresh,
 )
 from live_fx import FxConverter
+from live_market_radar import MarketRadar
 from live_position_report import (
     daily_target_report,
     has_unresolved_purchase,
@@ -70,6 +73,7 @@ class PositionReply:
     choices: tuple[tuple[str, str], ...] = ()
     reply_to: int | None = None
     plan_ref: tuple[str, str] | None = None
+    partial_coverage: bool = False
 
 
 def _decimal(value) -> Decimal:
@@ -91,6 +95,52 @@ def _quote_label(depth: OrderBook) -> str:
         return f"Стакан проверен, начало запроса {at} UTC. Биржевой метки нет."
     exchange = datetime.fromtimestamp(depth.source_at, UTC).strftime("%H:%M:%S")
     return f"Стакан проверен, метка биржи {exchange} UTC, отсчёт возраста с {at} UTC."
+
+
+def _wallet_asks(
+    db: Connection, venue: str, assets: set[str], conversion: Mapping[str, Decimal], now: float,
+) -> dict[str, Decimal]:
+    """Reuse only contemporaneous quotes from this venue. Never fetch an extra wallet price."""
+    conversion = {**conversion, "USDT": _ONE}
+    prices = {asset: _ONE / rate for asset, rate in conversion.items() if asset in assets}
+    missing = assets.difference(prices, {"USDT"})
+    if not missing:
+        return prices
+    latest: dict[str, float] = {}
+    queries = {
+        "market_quote_samples": """
+            SELECT symbol,observed_at,bid,ask,bid_size,ask_size FROM market_quote_samples
+            WHERE venue=? AND observed_at BETWEEN ? AND ?
+        """,
+        "market_entry_observations": """
+            SELECT symbol,json_extract(payload,'$.quote.observed_at'),
+                   json_extract(payload,'$.quote.bid'),json_extract(payload,'$.quote.ask'),
+                   json_extract(payload,'$.quote.bid_size'),json_extract(payload,'$.quote.ask_size')
+            FROM market_entry_observations
+            WHERE venue=? AND observed_at BETWEEN ? AND ? AND json_valid(payload)
+        """,
+    }
+    for table, sql in queries.items():
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            continue
+        for symbol, observed, bid, ask, bid_size, ask_size in db.execute(
+            sql, (venue, now - DEFAULT_QUOTE_MAX_AGE, now),
+        ):
+            if not isinstance(symbol, str) or symbol.count("/") != 1:
+                continue
+            asset, currency = symbol.split("/")
+            if (asset not in missing or currency not in conversion
+                    or not all(isinstance(value, (int, float)) and math.isfinite(value) and value > 0
+                               for value in (observed, bid, ask, bid_size, ask_size))
+                    or not 0 <= now - observed <= DEFAULT_QUOTE_MAX_AGE
+                    or bid > ask or observed < latest.get(asset, 0)):
+                continue
+            price = _decimal(ask) / conversion[currency]
+            if observed == latest.get(asset):
+                price = max(price, prices[asset])
+            latest[asset] = observed
+            prices[asset] = price
+    return prices
 
 
 def _modeled_size(
@@ -127,7 +177,11 @@ class PositionOperations:
         self.source_health: dict[str, str] = {}
         self.catalog_health: dict[str, str] = {}
         self.scan_summary: tuple[int, str] | None = None
+        self.radar: MarketRadar | None = None
         with closing(self.ledger.connect()) as db, db:
+            for table in ("market_quote_samples", "market_entry_observations"):
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                    db.execute(f"CREATE INDEX IF NOT EXISTS risk_{table}_time ON {table}(venue,observed_at)")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS position_entry_checks (
                     route TEXT NOT NULL, signal TEXT NOT NULL, checked_at REAL NOT NULL,
@@ -355,6 +409,8 @@ class PositionOperations:
             checked_at = time.time()
             stamp = datetime.fromtimestamp(checked_at, UTC).strftime("%H:%M:%S")
             label = "Объём рассчитан" if reply.plan_ref else "Объём не рассчитан"
+            if reply.partial_coverage:
+                label = "Условный объём по проверенной части"
             with closing(self.ledger.connect()) as db, db:
                 db.execute("INSERT OR REPLACE INTO position_entry_checks VALUES(?,?,?,?,?)",
                            (self.route, signal, checked_at, int(reply.plan_ref is not None),
@@ -367,6 +423,22 @@ class PositionOperations:
         if not words:
             return None
         command = words[0].casefold()
+        if command in ("/radar", "/radar_on", "/radar_off"):
+            now = time.time()
+            session = self.sessions.active(self.route, as_of=now)
+            if session is None or not session.venue:
+                return PositionReply("Для обзора рынка начни сессию через /start.")
+            if self.radar is None:
+                return PositionReply("Обзор всех котировок в этом режиме отключён. Доступна команда /watch.")
+            if command != "/radar":
+                enabled = command == "/radar_on"
+                self.radar.follow(session.id, session.venue, enabled)
+                if enabled:
+                    return PositionReply("При появлении новых движений пришлю обзор не чаще раза в минуту. "
+                                         "Это наблюдения за котировками. /radar_off — выключить до конца сессии.")
+                return PositionReply("Обзоры отключены. Проверка рынка и обычные карточки продолжаются.")
+            detail = self.radar.report(session.id, session.venue, now=now)
+            return PositionReply(f"{session.venue.upper()} · {detail}")
         if command == "/watch":
             now = time.time()
             session = self.sessions.active(self.route, as_of=now)
@@ -507,25 +579,29 @@ class PositionOperations:
         self.balance_checked[venue] = wallet_started
         conversion = dict(zip(ordered_currencies, rates, strict=True))
         model, version, usage = self._reserve(card, active, scope, rules, depth, plan, balance, conversion,
-                                               wallet_started, wallet_base=holdings.get(base, _ZERO))
+                                               wallet_started, wallet_holdings=holdings)
         total, shock_loss, largest = common_shock(usage, base, model.notional_with_cost / conversion[quote])
         breakdown = ", ".join(f"{asset} {_short(value)} ({value * 100 / active.budget:.1f}% бюджета)"
                               for asset, value in largest)
-        portfolio = (f"\nС новым входом учтено {_short(total)} USDT на этой бирже, включая резервы. "
+        portfolio = (f"\n{usage.wallet.describe()}\nС новым входом учтено {_short(total)} USDT на этой бирже, "
+                     "включая резервы и остатки ордеров покупки. "
                      f"При общем падении на 5% сценарная потеря около {_short(shock_loss)} USDT. "
                      f"Крупнейшие доли в USDT · {breakdown}.")
+        if usage.daily_left_usdt is not None:
+            stop_loss = usage.open_risk_usdt + usage.pending_risk_usdt + model.stressed_loss / conversion[quote]
+            portfolio += (f"\nПо стопам ≈{_short(stop_loss)} USDT. Из двух сценариев учитывается больший убыток. "
+                          f"После реализованных потерь дневной остаток лимита {_fixed(usage.daily_left_usdt)} USDT.")
         if usage.unlinked_base_cost:
             portfolio += (f"\nВ учтённую сумму входит остаток {base} вне привязанных сделок "
                           f"≈{_short(usage.unlinked_base_cost)} USDT по текущей цене покупки.")
-        if set(holdings).difference((base, "USDT")):
-            portfolio += "\nОстатки других активов вне привязанных сделок в этот сценарий не входят."
         text = (f"{symbol} · {venue.upper()}\nОбъём сценария {_fixed(model.quantity)} {rules.base}. "
                 f"Предел цены {_fixed(model.price)} {rules.quote}. Стакан даёт среднюю {_short(model.average_price)}. "
                 f"Потери по сценарию {_short(model.stressed_loss)} {rules.quote} · {fee_label}.\n"
                 f"Стоп {_fixed(model.stop)} · цели {_fixed(model.tp1)} и {_fixed(model.tp2)} {rules.quote}. "
                 f"К первой цели {_fixed(model.tp1_quantity)} {rules.base}, ко второй {_fixed(model.tp2_quantity)}. "
                 f"Доходность к риску после издержек {_short(model.stressed_ratio)}.")
-        return PositionReply(text + "\n" + _quote_label(depth) + ownership + portfolio, plan_ref=(card["id"], version))
+        return PositionReply(text + "\n" + _quote_label(depth) + ownership + portfolio,
+                             plan_ref=(card["id"], version), partial_coverage=bool(usage.wallet.unpriced))
 
     def confirm_shown(self, reply: PositionReply, *, as_of: float) -> None:
         if reply.plan_ref:
@@ -534,7 +610,7 @@ class PositionOperations:
     def _reserve(
         self, card: dict, session: Session, scope: AccountScope, rules: InstrumentRules, depth: OrderBook,
         plan: dict, balance: Decimal, conversion: dict[str, Decimal], wallet_started: float,
-        *, wallet_base: Decimal | None = None,
+        *, wallet_holdings: Mapping[str, Decimal] | None = None,
     ) -> tuple[CheckedPlan, str, RiskUsage]:
         budget = session.budget
         if budget is None or not budget.is_finite() or budget <= 0:
@@ -580,19 +656,24 @@ class PositionOperations:
             rate = conversion[rules.quote]
             first_budget = self.sessions.first_budget(db, self.route, scope.venue, start=moscow_day_start(now), end=now)
             allowance = self.risk.daily_limit(db, scope, now, first_budget or budget)
+            usage = replace(usage, daily_left_usdt=allowance - usage.realized_losses_usdt)
             try:
-                if wallet_base is not None:
+                if wallet_holdings is not None:
                     if not depth.asks:
                         raise MarketError("В стакане нет цены покупки.")
-                    linked = sum((position.quantity for position in positions
-                                  if (position.venue, position.account) == (scope.venue, scope.account)
-                                  and position.symbol.split("/")[0] == rules.base), _ZERO)
-                    usage = usage.with_wallet_base(rules.base, held=wallet_base, linked=linked,
-                                                   ask_usdt=depth.asks[0][0] / rate)
+                    linked: dict[str, Decimal] = defaultdict(Decimal)
+                    for position in positions:
+                        if position.quantity and (position.venue, position.account) == (scope.venue, scope.account):
+                            linked[position.symbol.split("/")[0]] += position.quantity
+                    prices = _wallet_asks(db, scope.venue, set(wallet_holdings) - {rules.base}, conversion, now)
+                    prices[rules.base] = depth.asks[0][0] / rate
+                    usage = usage.with_trading_wallet(base=rules.base, quote=rules.quote, holdings=wallet_holdings,
+                                                      linked=linked, ask_usdt=prices)
                 spendable, max_risk = envelope(min(budget, first_budget or budget), balance, reserved,
                                                 rate, allowance, usage, base=rules.base)
             except MarketError as error:
-                raise PositionError(str(error)) from None
+                coverage = " " + usage.wallet.describe() if usage.wallet.unpriced else ""
+                raise PositionError(str(error) + coverage) from None
             model = checked_plan(rules, depth, plan, spendable=spendable, risk=max_risk)
             existing = db.execute("""
                 SELECT value_usdt,risk_usdt,native_value FROM signal_size_reservations
@@ -600,7 +681,12 @@ class PositionOperations:
             """, (self.route, signal, scope.venue, scope.account)).fetchone()
             exposure = (model.notional_with_cost / rate, model.stressed_loss / rate, model.notional_with_cost)
             if existing is not None:
-                exposure = tuple(max(old, current) for old, current in zip(map(Decimal, existing), exposure, strict=True))
+                previous = reservation_exposure(Decimal(existing["value_usdt"]), Decimal(existing["risk_usdt"]),
+                                                Decimal(existing["native_value"]), rate)
+                exposure = tuple(max(old, current) for old, current in zip(previous, exposure, strict=True))
+                if (exposure[0] > spendable / rate or exposure[1] > max_risk / rate or exposure[2] > spendable):
+                    raise PositionError("Прежний резерв этой карточки превышает текущий лимит. "
+                                        "Дождись его окончания или отметь карточку пропущенной.")
             db.execute("""
                 INSERT OR REPLACE INTO signal_size_reservations
                 (route,signal,session,quote,value_usdt,risk_usdt,native_value,expires_at,venue,account)
@@ -616,14 +702,22 @@ class PositionOperations:
         )} if event_id else set()
         event_cost = _ZERO
         realized = open_risk = _ZERO
-        committed = sum((Decimal(hold["value_usdt"]) for hold in holds), _ZERO)
-        pending_risk = sum((Decimal(hold["risk_usdt"]) for hold in holds), _ZERO)
+        committed = pending_risk = _ZERO
         by_base: dict[str, Decimal] = defaultdict(Decimal)
+        by_quote: dict[str, Decimal] = defaultdict(Decimal)
         for hold in holds:
+            value, risk, native = reservation_exposure(
+                Decimal(hold["value_usdt"]), Decimal(hold["risk_usdt"]), Decimal(hold["native_value"]),
+                conversion.get(hold["quote"]),
+            )
+            committed += value
+            pending_risk += risk
+            if hold["quote"] != "USDT":
+                by_quote[hold["quote"]] += native
             if hold["symbol"]:
-                by_base[hold["symbol"].split("/")[0]] += Decimal(hold["value_usdt"])
+                by_base[hold["symbol"].split("/")[0]] += value
             if hold["signal"] in same_event:
-                event_cost += Decimal(hold["value_usdt"])
+                event_cost += value
         day = moscow_day_start(now)
         has_exposure = any(position.venue == scope.venue and position.account == scope.account
                            and position.quantity for position in positions)
@@ -681,11 +775,14 @@ class PositionOperations:
             exit_value = levels["stop"] * (_ONE - levels["fee_rate"])
             pending_risk += link.remaining * (cost - exit_value) / conversion[quote]
             exposure = link.remaining * cost / conversion[quote]
+            if quote != "USDT":
+                by_quote[quote] += link.remaining * cost
             committed += exposure
             by_base[base] += exposure
             if link.signal in same_event:
                 event_cost += exposure
-        return RiskUsage(committed, open_risk, pending_risk, realized, tuple(sorted(by_base.items())), event_cost)
+        return RiskUsage(committed, open_risk, pending_risk, realized, tuple(sorted(by_base.items())), event_cost,
+                         committed_by_quote=tuple(sorted(by_quote.items())))
 
     def _levels(self, signal: str, *, db: Connection) -> dict[str, Decimal] | None:
         if levels := self.risk.shown_levels(db, self.route, signal):

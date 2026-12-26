@@ -36,6 +36,7 @@ class CcxtMarketTests(unittest.IsolatedAsyncioTestCase):
         self.builder = Mock(return_value=self.client)
         lib = SimpleNamespace(exchanges=["kraken", "gate", "cryptocom"], TICK_SIZE=4, DECIMAL_PLACES=2,
                               BaseError=RuntimeError, kraken=self.builder)
+        self.library = lib
         self.enterContext(patch("live_ccxt_market._library", return_value=lib))
 
     @staticmethod
@@ -95,6 +96,62 @@ class CcxtMarketTests(unittest.IsolatedAsyncioTestCase):
         self.client.fetch_order_book.return_value["asks"] = [[98, 1]]
         with self.assertRaises(MarketError):
             await market.depth("BTC/USD")
+
+    async def test_radar_uses_one_unfiltered_native_call_and_no_per_pair_retry(self):
+        for i in range(1050):
+            symbol = f"A{i}/USD"
+            self.client.load_markets.return_value[symbol] = {
+                **_BTC, "symbol": symbol, "base": f"A{i}", "id": f"A{i}USD",
+            }
+            self.client.fetch_bids_asks.return_value[symbol] = {
+                "symbol": symbol, "ask": 11, "bid": 10, "bidVolume": 2, "askVolume": 1,
+            }
+        self.client.fetch_bids_asks.return_value["A1/USD"]["bidVolume"] = 0
+        self.client.fetch_bids_asks.return_value["A2/USD"]["symbol"] = "A3/USD"
+        self.client.fetch_bids_asks.return_value["A4/USD"]["timestamp"] = (time.time() - 6) * 1000
+        self.client.fetch_bids_asks.return_value["A5/USD"]["ask"] = 9
+        self.client.fetch_bids_asks.return_value["A6/USD"]["type"] = "swap"
+        self.client.fetch_bids_asks.return_value["A7/USD"]["exchange"] = "other"
+        self.client.fetch_bids_asks.return_value["A8/USD"]["askVolume"] = None
+        self.client.fetch_bids_asks.return_value["A9/USD"]["ask"] = float("inf")
+        self.client.has["fetchTickers"] = True
+        self.client.fetch_tickers = AsyncMock()
+        market = CcxtMarket("kraken")
+        books = await market.radar_quotes()
+        self.assertEqual(len(books), 1051 - 8)
+        self.assertIn("A1049/USD", books)
+        self.client.fetch_bids_asks.assert_awaited_once_with()
+        self.client.fetch_bids_asks.side_effect = RuntimeError("no feed")
+        with self.assertRaises(MarketError):
+            await market.radar_quotes()
+        self.client.fetch_tickers.assert_not_awaited()
+        self.client.fetch_order_book.assert_not_awaited()
+
+    async def test_radar_bybit_selects_spot_without_emulation_or_derivatives(self):
+        self.client.id = "bybit"
+        self.client.has.update(fetchBidsAsks="emulated", fetchTickers=True)
+        self.library.exchanges.append("bybit")
+        self.library.bybit = self.builder
+        self.client.load_markets.return_value["BTC/USD"]["id"] = "BTCUSD"
+        row = {**self.client.fetch_bids_asks.return_value["BTC/USD"], "info": {"symbol": "BTCUSD"}}
+        self.client.fetch_tickers = AsyncMock(return_value={"BTC/USD": row})
+        market = CcxtMarket("bybit")
+        self.assertIn("BTC/USD", await market.radar_quotes())
+        self.client.fetch_tickers.assert_awaited_once_with(params={"type": "spot"})
+        for info in ({"symbol": "ETHUSD"}, {"symbol": "BTCUSD", "openInterestValue": "0"},
+                     {"symbol": "BTCUSD", "category": "linear"}):
+            row["info"] = info
+            self.assertEqual(await market.radar_quotes(), {})
+        self.client.fetch_bids_asks.assert_not_awaited()
+        self.client.fetch_order_book.assert_not_awaited()
+
+    async def test_radar_rejects_emulated_endpoints_without_scanning_books(self):
+        self.client.has.update(fetchBidsAsks="emulated", fetchTickers="emulated")
+        market = CcxtMarket("kraken")
+        with self.assertRaisesRegex(MarketError, "native"):
+            await market.radar_quotes()
+        self.client.fetch_bids_asks.assert_not_awaited()
+        self.client.fetch_order_book.assert_not_awaited()
 
     async def test_unknown_rules_do_not_claim_an_executable_grid(self):
         self.client.precisionMode = 3
