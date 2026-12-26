@@ -1,0 +1,67 @@
+[
+  {
+    "issued_utc": 1750269600,
+    "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20250618a.htm",
+    "sha256": "b195c7dfcb457188be6716c4a1b7387bfe7dd1c6a57da986cd34ce7128396004"
+  },
+  {
+    "issued_utc": 1753898400,
+    "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20250730a.htm",
+    "sha256": "10d0f361022eee1db51db2219aab4e801fb7d8b2d8a27e7c8be58f84f70a001d"
+  },
+  {
+    "issued_utc": 1758132000,
+    "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20250917a.htm",
+    "sha256": "4619e6a67916267f384b27adb6b27f3692ac7377244b4bba37899d8771ce9e59"
+  },
+  {
+    "issued_utc": 1761760800,
+    "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20251029a.htm",
+    "sha256": "23c844da8bd9086b587e76d0425e0b54240062203da4eee6f5cb0392b8de9d56"
+  },
+  {
+    "issued_utc": 1765393200,
+    "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20251210a.htm",
+    "sha256": "92332fdb5256d144436827252d5515de43e48a658f7a6f21c05696617ba8f74e"
+  },
+  {
+    "issued_utc": 1769626800,
+    "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20260128a.htm",
+    "sha256": "69a13ccc143c9cc6d58818151dbf6e7a61ddba81459a31d3fe3012d38d5ec916"
+  },
+  {
+    "issued_utc": 1773856800,
+    "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20260318a.htm",
+    "sha256": "6c6b072639be51d0deb7f3fbec32959a3d300ce4fc039b1cbb813f74d8a612bc"
+  },
+  {
+    "issued_utc": 1777485600,
+    "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20260429a.htm",
+    "sha256": "b3cada09a22b7d6bd8fde6a7b51e8626972cf83b4416a5866634cf5ae3c3cc51"
+  },
+  {
+    "issued_utc": 1781719200,
+    "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20260617a.htm",
+    "sha256": "30793f5ba40ddb598edfa36bdb94c7a7ca09da1926f179d18ec9ce1ef19b798e"
+  },
+  {
+    "issued_utc": 1785348000,
+    "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20260729a.htm",
+    "sha256": "54235a7158eb57d70ec9f591264a4efad738d07bc6c3d753844f9e243e4e74a9"
+  },
+  {
+    "issued_utc": 1789581600,
+    "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20260916a.htm",
+    "sha256": "7f5d60e882d68943d68bb3cdcbc61d7677b235c12bfd4f7a056e16f0052dbd54"
+  },
+  {
+    "issued_utc": 1793210400,
+    "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261028a.htm",
+    "sha256": "9de8c302bb8c819622427c116825c3c08438574203f0a00c11c040bc3a85b122"
+  },
+  {
+    "issued_utc": 1796842800,
+    "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261209a.htm",
+    "sha256": "af3c102d7473d8c44dddedcc9881fa65a2302ffa9d01a134783ace9884212c0b"
+  }
+]
