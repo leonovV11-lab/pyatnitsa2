@@ -113,7 +113,7 @@ class LaunchTests(unittest.TestCase):
 
     def test_stop_on_space_constraint(self):
         with patch.object(launch.shutil, "disk_usage") as disk:
-            disk.return_value.free = 3399999999
+            disk.return_value.free = launch.RESERVE - 1
             with self.assertRaises(launch.AccessStopped):
                 self.fetch()
         self.assertEqual(self.calls, [])

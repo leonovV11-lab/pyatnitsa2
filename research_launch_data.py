@@ -37,7 +37,8 @@ MONTHS = tuple(
     for m in range(1, 13)
     if "2024-09" <= f"{y}-{m:02d}" <= "2026-11"
 )
-RESERVE = 3_400_000_000
+# Stop before public downloads can exhaust the scratch disk.
+RESERVE = 1_650_000_000
 BUCKET = "/data.binance.vision"
 CAT_LIMIT = 1_200_000
 HOST = "s3-ap-northeast-1.amazonaws.com"
