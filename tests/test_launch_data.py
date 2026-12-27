@@ -45,6 +45,34 @@ def listing(symbol, files):
 
 
 class LaunchTests(unittest.TestCase):
+    def test_broken_download_stops_next_worker_before_coordinator_polls(self):
+        # A single fast worker can drain the queue before as_completed runs.
+        from concurrent.futures import Future
+
+        class Immediate:
+            @staticmethod
+            def submit(action, name):
+                f = Future()
+                try:
+                    f.set_result(action(name))
+                except ValueError as exc:
+                    f.set_exception(exc)
+                return f
+
+        visited = []
+
+        def task(name):
+            visited.append(name)
+            if name == "bad":
+                raise ValueError("bad checksum")
+            return False, name
+
+        queue = launch._Fetch(self.root)
+        with self.assertRaisesRegex(ValueError, "bad checksum"):
+            queue.run(Immediate(), "archive", ["bad", "other", "third"], task)
+        self.assertEqual(visited, ["bad"])
+        self.assertTrue(queue.client.stop.is_set())
+
     def setUp(self):
         # Synthetic files are tiny. Simulate free space even on a busy CI disk.
         disk = self.enterContext(patch.object(launch.shutil, "disk_usage"))

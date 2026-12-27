@@ -246,13 +246,30 @@ class _Fetch:
         return cached, sha
 
     def run(self, pool, stage, names, worker):
-        tasks = {pool.submit(worker, s): s for s in names}
+        # Signal failures in the worker. A fast executor may start the next
+        # queued item before the coordinator observes the failed Future.
+        failed = threading.Event()
+        skipped = object()
+
+        def guarded(s):
+            if failed.is_set():
+                return skipped
+            try:
+                return worker(s)
+            except BaseException:
+                failed.set()
+                raise
+
+        tasks = {pool.submit(guarded, s): s for s in names}
         done = {}
         reused = 0
         try:
             for i, f in enumerate(as_completed(tasks), 1):
                 s = tasks[f]
-                cached, result = f.result()
+                value = f.result()
+                if value is skipped:
+                    continue
+                cached, result = value
                 done[s] = result
                 reused += int(cached)
                 if i % 25 == 0 or i == len(tasks):
@@ -377,8 +394,8 @@ def catalog(root: Path, month: str) -> tuple[str, ...]:
 
 
 def _calendar(month):
-    # December 2026 is decoded only from the separate daily data source.
-    if month != "2026-12":
+    # Isolated earlier and daily captures do not extend the main inventory.
+    if month not in ("2024-06", "2024-07", "2024-08", "2026-12"):
         _months(month, month)
     first = datetime.fromisoformat(month + "-01").replace(tzinfo=UTC)
     return int(first.timestamp()), calendar.monthrange(first.year, first.month)[1] * 288
