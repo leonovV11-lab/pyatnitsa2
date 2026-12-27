@@ -377,7 +377,9 @@ def catalog(root: Path, month: str) -> tuple[str, ...]:
 
 
 def _calendar(month):
-    _months(month, month)
+    # December 2026 is decoded only from the separate daily data source.
+    if month != "2026-12":
+        _months(month, month)
     first = datetime.fromisoformat(month + "-01").replace(tzinfo=UTC)
     return int(first.timestamp()), calendar.monthrange(first.year, first.month)[1] * 288
 

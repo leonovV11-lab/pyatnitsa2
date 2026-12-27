@@ -326,6 +326,15 @@ class LaunchTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "asset"):
                 launch.read_month(self.root, "BTCUSDT", month)
 
+    def test_decode_days_in_december_without_enabling_a_monthly_fetch(self):
+        raw = candle("2026-12", 12, 1_000_000).encode()
+        indices, _ = launch._parse(raw, "2026-12")
+        self.assertEqual(indices.tolist(), [12])
+        with self.assertRaises(ValueError):
+            launch._name("BTCUSDT", "2026-12")
+        with self.assertRaises(ValueError):
+            launch._parse(raw, "2027-01")
+
     def test_one_terminal_millisecond_precision_close(self):
         regular = candle("2025-02", 0, 1_000_000)
         terminal = candle("2025-02", 1, 1_000_000, close_offset=-999)

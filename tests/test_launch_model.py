@@ -48,6 +48,13 @@ class TrainingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.transform(row(), mock_heads(row()), {0: row()}, 1)
 
+    def test_additional_weeks_keep_the_full_embargo(self):
+        self.assertEqual(list(m.training(100)), list(range(73, 99)))
+        self.assertEqual(list(m.training(102)), list(range(75, 101)))
+        self.assertEqual(list(m.validation(102)), [97, 98, 99, 100])
+        self.assertRaises(ValueError, m.training, 103)
+        self.assertRaises(ValueError, m.validation, 103)
+
     def test_training_weights_and_clipping(self):
         a = row(2, 1)
         b = row(10, 1)

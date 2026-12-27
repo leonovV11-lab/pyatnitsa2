@@ -45,13 +45,13 @@ SETTINGS = {
 
 
 def training(w: int) -> range:
-    if not -5 <= w < 100:
+    if not -5 <= w < 103:
         raise ValueError("insufficient history or week outside the protocol")
     return range(max(-16, w - 27), w - 1)
 
 
 def validation(w: int) -> range:
-    if not 0 <= w < 100:
+    if not 0 <= w < 103:
         raise ValueError("no prior out-of-sample corrections for this week")
     return range(w - 5, w - 1)
 
