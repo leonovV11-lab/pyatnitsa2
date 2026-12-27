@@ -256,22 +256,22 @@ def stack(block, shape):
     return np.column_stack(list(block.values()))
 
 
-def universe(panel):
+def universe(panel, first=FIRST, stop=STOP):
     times = np.arange(
-        int(start(FIRST).timestamp()),
-        int(start(STOP).timestamp()),
+        int(start(first).timestamp()),
+        int(start(stop).timestamp()),
         STEP * 300,
         dtype=np.int64,
     )
-    syms = tuple(load_week(panel, FIRST)["names"].tolist())
+    syms = tuple(load_week(panel, first)["names"].tolist())
     pieces = []
     refs = np.full((len(times), len(syms)), np.nan)
     background = {}
-    for w in range(FIRST, STOP):
+    for w in range(first, stop):
         rows = load_week(panel, w)
         if syms != tuple(rows["names"]):
             raise ValueError("spot table changed")
-        origin = PER * (w - FIRST)
+        origin = PER * (w - first)
         for part in groups(rows["tick"]):
             k = origin + int(rows["tick"][part.start]) // STEP
             ids = rows["asset"][part]

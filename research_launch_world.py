@@ -169,7 +169,9 @@ def record(rows, pred, w, mode):
 
 def verify(panel, recorded, account, totals, first, stop):
     events = ((w, rows, mark_data(panel, w), orders) for w, rows, orders in recorded)
-    check = audit(events, first, stop, account.name)
+    check = audit(
+        events, first, stop, account.name, phase=account.phase, days=account.days
+    )
     np.testing.assert_allclose(check["curve"], account.curve, rtol=0, atol=1e-8)
     for k in (
         "trades",

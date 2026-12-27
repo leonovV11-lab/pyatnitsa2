@@ -25,6 +25,45 @@ def panel(events):
 
 
 class PortfolioTest(unittest.TestCase):
+    def test_partial_period_is_never_counted_as_a_completed_week(self):
+        from research_launch_check_book import audit
+
+        a = b.Account("full", 103, 104, days=6)
+        rows, prices = panel(
+            [(0, 0, 1, 5, 100.0, 180.0), (6 * 288 - 48, 1, 1, 10, 100.0, 120.0)]
+        )
+        orders = {0: [0], 6 * 288 - 48: [1]}
+        a.advance(103, rows, prices, orders)
+        check = audit([(103, rows, prices, orders)], 103, 104, "full", days=6)
+        np.testing.assert_allclose(a.curve, check["curve"], atol=1e-9)
+        self.assertEqual(len(a.curve), 1729)
+        self.assertEqual(len(a.trades), 1)
+        self.assertGreater(a.totals()["return"], 0.05)
+        for k in ("weeks", "target_weeks", "fixed_target_weeks", "profitable_weeks"):
+            self.assertEqual(a.totals()[k], 0)
+        self.assertFalse(a.weeks[0]["reached"])
+        self.assertFalse(check["weekly"][0]["reached"])
+        for first, stop, days in [(0, 2, 6), (0, 1, 0), (0, 1, 8)]:
+            with self.assertRaises(ValueError):
+                b.Account("full", first, stop, days=days)
+            with self.assertRaises(ValueError):
+                audit([], first, stop, "full", days=days)
+
+    def test_decision_offset_preserved_in_independent_replay(self):
+        from research_launch_check_book import audit
+
+        a = b.Account("full", 0, 1, phase=6)
+        rows, prices = panel([(6, 0, 1, 10, 100.0, 102.0)])
+        orders = {6: [0]}
+        a.advance(0, rows, prices, orders)
+        self.assertEqual(a.orders[0]["entry"], "2024-12-30T00:35+03:00")
+        check = audit([(0, rows, prices, orders)], 0, 1, "full", phase=6)
+        np.testing.assert_allclose(a.curve, check["curve"], atol=1e-10)
+        with self.assertRaises(ValueError):
+            b.Account("full", 0, 1, phase=-1)
+        with self.assertRaises(ValueError):
+            audit([], 0, 1, "full", phase=5)
+
     def test_no_substitute_for_missed_first_place(self):
         a = b.Account("full", 0, 1)
         rows, prices = panel(

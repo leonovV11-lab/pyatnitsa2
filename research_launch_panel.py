@@ -205,9 +205,11 @@ class Archive:
             self.loaded = m
         return self.buf
 
-    def window(self, w):
+    def window(self, w, *, extra=0):
+        if extra not in (0, 6):
+            raise ValueError("expected immediate or 30-minute confirmation")
         left = int(start(w - 1).timestamp()) // 300
-        last = left + LENGTH
+        last = left + LENGTH + extra
         months = sorted(
             {
                 datetime.fromtimestamp(k * 300, UTC).strftime("%Y-%m")
@@ -217,11 +219,11 @@ class Archive:
         symbols = sorted(set().union(*(self._inventory(m)[0] for m in months)))
         positions = {s: i for i, s in enumerate(symbols)}
         ids = np.array([self.names.index(s) for s in symbols], dtype=np.int32)
-        out = np.full((LENGTH, len(symbols), 9), np.nan)
+        out = np.full((LENGTH + extra, len(symbols), 9), np.nan)
         for m in months:
             first, n = raw._calendar(m)
             offset = first // 300 - left
-            a, b = max(0, -offset), min(n, LENGTH - offset)
+            a, b = max(0, -offset), min(n, LENGTH + extra - offset)
             data = self._month(m)
             if data is None:
                 raise ValueError("Missing monthly panel")

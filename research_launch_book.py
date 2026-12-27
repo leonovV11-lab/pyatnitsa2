@@ -59,12 +59,19 @@ class Position:
 
 
 class Account:
-    def __init__(self, name: str, first: int, stop: int):
-        if name not in POLICIES or first >= stop:
+    def __init__(
+        self, name: str, first: int, stop: int, *, phase: int = 0, days: int = 7
+    ):
+        if phase not in (0, 6) or name not in POLICIES or first >= stop:
             raise ValueError("invalid policy or dates")
+        if days not in (6, 7) or (days != 7 and stop != first + 1):
+            raise ValueError("partial periods are standalone")
+        self.days = days
+        self.stop = stop
+        self.phase = phase
         self.name = name
         self.first = first
-        self.end = stop * WEEK
+        self.end = stop * WEEK - (7 - days) * 288
         self.next_week = first
         self.lag = 3 if name == "stress" else 1
         self.fee, self.impact, self.buy, self.sell = rates(self.lag)
@@ -193,15 +200,15 @@ class Account:
         high = before
         dd = 0.0
         slots = 0
-        for t in range(WEEK):
+        for t in range(self.days * 288):
             now = w * WEEK + t
-            if t % STEP == 0 and now + WINDOW < self.end:
+            if t % STEP == self.phase and now + WINDOW < self.end:
                 pending = self.reserve(
                     now, schedule.get(t, ()), rows["asset"], rows["turnover"]
                 )
             for key in [key for key, pos in self.held.items() if pos.exit_at == now]:
                 self._sale(key, now)
-            if pending and t % STEP == self.lag:
+            if pending and t % STEP == self.phase + self.lag:
                 for i, cap in pending:
                     self._buy(now, i, cap, rows)
                 pending = []
@@ -222,7 +229,7 @@ class Account:
             self.exposure += (nav - self.cash) / nav
             high = max(high, nav)
             dd = min(dd, nav / high - 1)
-        if pending or ((w + 1) * WEEK == self.end and self.held):
+        if pending or (w + 1 == self.stop and self.held):
             raise ArithmeticError("unresolved capital")
         end = self.curve[-1]
         self.next_week += 1
@@ -245,14 +252,18 @@ class Account:
             "return": end / before - 1,
             "fixed_return": (end - before) / STARTING_CASH,
             "drawdown": dd,
-            "reached": end >= 1.05 * before,
-            "fixed_reached": end - before >= 50.0,
+            "reached": self.days == 7 and end >= 1.05 * before,
+            "fixed_reached": self.days == 7 and end - before >= 50.0,
         }
         self.weeks.append(week)
         return week
 
     def totals(self):
-        if self.next_week * WEEK != self.end or self.held:
+        if (
+            self.next_week != self.stop
+            or self.held
+            or len(self.curve) != 1 + self.end - self.first * WEEK
+        ):
             raise ValueError("incomplete account")
         curve = np.array(self.curve)
         returns = np.array([w["return"] for w in self.weeks])
@@ -268,17 +279,19 @@ class Account:
             raise ArithmeticError("cash or week mismatch")
         return {
             **costs,
-            "weeks": len(self.weeks),
+            "weeks": len(self.weeks) if self.days == 7 else 0,
             "final": self.cash,
             "return": self.cash / STARTING_CASH - 1,
             "signals": len(self.orders),
             "trades": len(self.trades),
             "winning_trades": sum(t["pnl"] > 0 for t in self.trades),
-            "profitable_weeks": int((returns > 0).sum()),
+            "profitable_weeks": int((returns > 0).sum()) if self.days == 7 else 0,
             "target_weeks": sum(t["reached"] for t in self.weeks),
             "fixed_target_weeks": sum(t["fixed_reached"] for t in self.weeks),
-            "empty_weeks": sum(t["purchases"] == 0 for t in self.weeks),
-            "flat_weeks": int((returns == 0).sum()),
+            "empty_weeks": sum(t["purchases"] == 0 for t in self.weeks)
+            if self.days == 7
+            else 0,
+            "flat_weeks": int((returns == 0).sum()) if self.days == 7 else 0,
             "best": float(returns.max()),
             "worst": float(returns.min()),
             "median": float(np.median(returns)),

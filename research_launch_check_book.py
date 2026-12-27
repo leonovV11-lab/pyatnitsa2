@@ -134,10 +134,10 @@ class _Replay:
         history += self.cash
         self.exposure += float(np.sum(1 - self.cash / history))
 
-    def week(self, start, rows, prices, schedule):
-        stop = start + _WEEK
+    def week(self, start, rows, prices, schedule, phase=0):
+        stop = min(start + _WEEK, len(self.curve) - 1)
         columns = {int(k): col for col, k in enumerate(prices["ids"])}
-        for tick in range(start, stop, 4 * 12):
+        for tick in range(start + phase, stop, 4 * 12):
             if tick + 25 * 12 < len(self.curve) - 1:
                 heappush(self.events, (tick, _RESERVE, 0, 0, 0.0))
         old_signals, old_trades, carried = self.signals, self.trades, len(self.lots)
@@ -180,22 +180,26 @@ class _Replay:
             "mark_change": gain - realized,
             "return": gain / opening,
             "fixed_return": gain / 1000.0,
-            "reached": ending >= opening * 1.05,
-            "fixed_reached": gain >= 50.0,
+            "reached": stop - start == _WEEK and ending >= opening * 1.05,
+            "fixed_reached": stop - start == _WEEK and gain >= 50.0,
             "drawdown": float(np.min(values / np.maximum.accumulate(values) - 1)),
         }
 
 
-def audit(weeks, first: int, stop: int, name: str) -> dict:
+def audit(
+    weeks, first: int, stop: int, name: str, *, phase: int = 0, days: int = 7
+) -> dict:
     """Check the supplied ranking in one pass, with time relative to the first week."""
-    if first >= stop or name not in _POLICIES:
+    if first >= stop or name not in _POLICIES or phase not in (0, 6):
         raise ValueError("Invalid policy or empty range")
-    replay = _Replay((stop - first) * _WEEK, name == "stress")
+    if days != 7 and (days != 6 or stop - first != 1):
+        raise ValueError("Unsupported fractional week")
+    replay = _Replay((stop - first) * 24 * 12 * days, name == "stress")
     weekly = []
     for w, rows, prices, schedule in weeks:
         if w != first + len(weekly) or w >= stop:
             raise ValueError("Unexpected week")
-        weekly.append(replay.week(len(weekly) * _WEEK, rows, prices, schedule))
+        weekly.append(replay.week(len(weekly) * _WEEK, rows, prices, schedule, phase))
         del rows, prices, schedule
     if first + len(weekly) != stop or replay.lots or replay.events:
         raise ValueError("Incomplete account history")

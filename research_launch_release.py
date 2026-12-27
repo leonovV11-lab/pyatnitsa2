@@ -27,10 +27,48 @@ from research_launch_study import table
 
 OFR = "01e483568d1bf681ecd69c61b9c0dd42aa42e793c2a445c4a5a656c309b29a88"
 FUNDS = {
-    "bitcoin": ["IBIT", "FBTC", "BITB", "TBIT", "BTCO", "EZBC", "BRRR", "HODL", "BTCW", "MSBT", "GBTC", "BTC"],
-    "ethereum": ["ETHA", "ETHB", "FETH", "ETHW", "TETH", "ETHV", "QETH", "EZET", "MSSE", "ETHE", "ETH"],
+    "bitcoin": [
+        "IBIT",
+        "FBTC",
+        "BITB",
+        "TBIT",
+        "BTCO",
+        "EZBC",
+        "BRRR",
+        "HODL",
+        "BTCW",
+        "MSBT",
+        "GBTC",
+        "BTC",
+    ],
+    "ethereum": [
+        "ETHA",
+        "ETHB",
+        "FETH",
+        "ETHW",
+        "TETH",
+        "ETHV",
+        "QETH",
+        "EZET",
+        "MSSE",
+        "ETHE",
+        "ETH",
+    ],
 }
-MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+MONTHS = [
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+]
 PINS = {
     "BTC": "acaba73b6ef8a2d1984ee2d479dca624479debd1479c6663e974982a605dd687",
     "ETH": "58f3771bb71bba8d1802a6ef4ef64d3519f405a2a92fba76986b1feaa412ae35",
