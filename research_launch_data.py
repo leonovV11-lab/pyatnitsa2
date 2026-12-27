@@ -382,15 +382,54 @@ def _calendar(month):
     return int(first.timestamp()), calendar.monthrange(first.year, first.month)[1] * 288
 
 
+# The last record in this CSV stopped 74.476438 s into the 5m slot.
+# Its exact contents were checked independently against both 1m records.
+# Preserve the original archive, never use this partial candle as a full bar.
+INCOMPLETE_NOVEMBER = "655b0bdf144cd3d42099321c395ac1fa3d7cfe91db1ce3c29496fd162f2dcd44"
+
+
 def _parse(
-    raw: bytes, month: str, *, terminal: list[int] | None = None
+    raw: bytes,
+    month: str,
+    *,
+    terminal: list[int] | None = None,
+    duplicates: list[int] | None = None,
+    partial: list[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     first, bars = _calendar(month)
     # The spot archive moved from milliseconds to microseconds in January 2025.
     digits = 13 if month <= "2024-12" else 16
     if raw.find(b",") != digits:
         raise ValueError(f"expected {digits}-digit timestamps in {month}")
+    if month == "2026-11" and _digest(raw) == INCOMPLETE_NOVEMBER:
+        lines = raw.splitlines()
+        last = lines[-1].split(b",")
+        if len(lines) != 614 or (last[0], last[6]) != (
+            b"1793675100000000",
+            b"1793675174476438",
+        ):
+            raise ValueError("unexpected partial candle")
+        if partial is not None:
+            partial.append(613)
+        raw = b"\n".join(lines[:-1]) + b"\n"
     extra, n = RECORDS[digits].subn(b"", raw)
+    # A full archive can contain a repeated block (e.g. SCRTUSDT Feb 2026).
+    # Drop exact binary repeats only if this restores a complete clock. Keep
+    # first-seen order, then enforce strict timestamps and measures below.
+    if not extra and bars < n <= 2 * bars:
+        ordered: dict[bytes, int] = {}
+        repeated = []
+        for line in raw.splitlines():
+            if line in ordered:
+                repeated.append(ordered[line])
+            else:
+                ordered[line] = len(ordered)
+        if len(ordered) != bars:
+            raise ValueError("conflicting duplicates or incomplete calendar")
+        if duplicates is not None:
+            duplicates.extend(sorted(repeated))
+        raw = b"\n".join(ordered) + b"\n"
+        n = len(ordered)
     if extra or not 0 < n <= bars:
         raise ValueError("malformed or oversized 5-minute table")
     scale = 1000 if digits == 13 else 1_000_000
@@ -456,14 +495,24 @@ def _parse(
     return elapsed // stride, values
 
 
-def _decode(root, symbol, month, digest, *, terminal=None):
+def _decode(
+    root, symbol, month, digest, *, terminal=None, duplicates=None, partial=None
+):
     name = _name(symbol, month)
     folder = _safe(root / month)
     manifest = spot._read(folder / (name + ".CHECKSUM"), 512)
     if digest is not None and spot._digest(name, manifest) != digest:
         raise ValueError(f"checksum differs from download: {name}")
     raw = checked_csv(name, spot._read(folder / name, spot.MAX_ZIP), manifest)
-    return _parse(raw, month, terminal=terminal)
+    skipped = []
+    observed = _parse(
+        raw, month, terminal=terminal, duplicates=duplicates, partial=skipped
+    )
+    if skipped and symbol != "VELODROMEUSDT":
+        raise ValueError("wrong asset for incomplete bar")
+    if partial is not None:
+        partial.extend(skipped)
+    return observed
 
 
 def read_month(root: Path, symbol: str, month: str) -> tuple[np.ndarray, np.ndarray]:
@@ -495,7 +544,17 @@ def _verify_month(root, month, inventory, catalog_sha):
             if not re.fullmatch("[0-9a-f]{64}", sha):
                 raise ValueError("invalid download hash")
             terminal = []
-            indices, x = _decode(root, symbol, month, sha, terminal=terminal)
+            duplicates = []
+            partial = []
+            indices, x = _decode(
+                root,
+                symbol,
+                month,
+                sha,
+                terminal=terminal,
+                duplicates=duplicates,
+                partial=partial,
+            )
         except ERRORS as exc:
             files[symbol] = {"error": str(exc), "name": name}
             invalid += 1
@@ -512,6 +571,8 @@ def _verify_month(root, month, inventory, catalog_sha):
             "rows": len(indices),
             "zero_volume_rows": int(idle.sum()),
             "terminal_ms_close": terminal,
+            **({"duplicates": duplicates} if duplicates else {}),
+            **({"excluded_partial": partial} if partial else {}),
             "gaps": np.column_stack((left[missing], right[missing])).tolist(),
         }
         manifest.update(f"{sha}  {name}\n".encode())

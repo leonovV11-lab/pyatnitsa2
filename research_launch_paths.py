@@ -73,25 +73,31 @@ def _tradeable(b):
     )
 
 
-def paths(x: np.ndarray, ref: np.ndarray, *, lag: int = 1) -> dict[str, np.ndarray]:
+def paths(
+    x: np.ndarray, ref: np.ndarray, *, lag: int = 1, long_hold: bool = False
+) -> dict[str, np.ndarray]:
     """Evaluate every hypothetical entry separately, preserving rejections.
 
     Once an entry is reserved, lack of a traded opening is a missed attempt.
     A missing price after a purchase forces a timed liquidation attempt with
     a bounded wait. Absence of all six possible openings costs the full stake.
     """
-    _validate(x, ref, WINDOW)
+    hold = 3 * HOLD if long_hold else HOLD
+    loss, threshold, retrace = (
+        (0.97, 1.06, 0.975) if long_hold else (0.975, 1.03, 0.9875)
+    )
+    _validate(x, ref, hold + 12)
     _, _, buy, sell = rates(lag)
     opened = x[lag, :, 0]
     active = _tradeable(x[lag])
     filled = active & (np.abs(opened / ref - 1) <= 0.005 + EPS)
     price = np.where(filled, opened, ref)
-    close = x[lag : lag + HOLD, :, 3]
+    close = x[lag : lag + hold, :, 3]
     lost = ~np.isfinite(close) | (close <= 0)
     best = np.maximum.accumulate(np.where(lost, 0.0, close), axis=0)
-    stop = close <= (0.975 + EPS) * price
-    trail = (best >= price * (1.03 - EPS)) & (close <= (0.9875 + EPS) * best)
-    event = np.minimum(HOLD - 1, _first(lost | stop | trail))
+    stop = close <= (loss + EPS) * price
+    trail = (best >= price * (threshold - EPS)) & (close <= (retrace + EPS) * best)
+    event = np.minimum(hold - 1, _first(lost | stop | trail))
     column = np.arange(len(ref))
     which = np.select(
         [lost[event, column], stop[event, column], trail[event, column]],

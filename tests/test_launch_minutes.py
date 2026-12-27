@@ -12,6 +12,21 @@ from zipfile import ZipFile
 import research_launch_data as launch
 import research_launch_minutes as audit
 
+PARTIAL_5M = (
+    "1793675100000000,0.02595000,0.02608000,0.02595000,0.02602000,12974.70000000,"
+    "1793675174476438,338.07564900,9,11529.50000000,300.55036500,0"
+)
+PARTIAL_1M = [
+    (
+        "1793675100000000,0.02595000,0.02608000,0.02595000,0.02608000,12655.50000000,"
+        "1793675159999999,329.77006500,8,11529.50000000,300.55036500,0"
+    ),
+    (
+        "1793675160000000,0.02602000,0.02602000,0.02602000,0.02602000,319.20000000,"
+        "1793675174476438,8.30558400,1,0.00000000,0.00000000,0"
+    ),
+]
+
 
 def archive(name, rows, member=None):
     buf = BytesIO()
@@ -59,7 +74,7 @@ class LaunchMinutesTests(unittest.TestCase):
         self.assertLessEqual(len(data), limit)
         return data
 
-    def install(self, month="2025-02", series=None):
+    def install(self, month="2025-02", series=None, duplicates=None, tail=None):
         folder = self.raw / month
         folder.mkdir(parents=True)
         pins = {}
@@ -67,14 +82,23 @@ class LaunchMinutesTests(unittest.TestCase):
             series or {"BTCUSDT": [(0, False)], "ETHUSDT": [(0, False)]}
         ).items():
             name = f"{symbol}-5m-{month}.zip"
-            files = archive(name, [candle(month, k * 5, 5, short) for k, short in bars])
+            rows = [candle(month, k * 5, 5, short) for k, short in bars]
+            if symbol == "VELODROMEUSDT" and tail:
+                rows.append(tail)
+                pin = hashlib.sha256(("\n".join(rows) + "\n").encode()).hexdigest()
+                self.enterContext(patch.object(launch, "INCOMPLETE_NOVEMBER", pin))
+            repeated = (duplicates or {}).get(symbol, [])
+            if repeated:
+                after = max(repeated) + 1
+                rows[after:after] = [rows[k] for k in repeated]
+            files = archive(name, rows)
             self.inventory.setdefault(symbol, ("", {}))[1].update(
                 {k: len(v) for k, v in files.items()}
             )
             pins[symbol] = hashlib.sha256(files[name]).hexdigest()
             for key, data in files.items():
                 (folder / key).write_bytes(data)
-            for day in {k // 288 for k, _ in bars}:
+            for day in {k // 288 for k, _ in bars if not repeated or k in repeated}:
                 self.minutes(
                     symbol,
                     f"{month}-{day + 1:02}",
@@ -144,6 +168,8 @@ class LaunchMinutesTests(unittest.TestCase):
         self.assertEqual(report["missing_both"], 4 * 288 - 5)
         self.assertEqual(report["terminal_rows"], 3)
         self.assertEqual(report["terminal_matched"], 3)
+        self.assertNotIn("duplicate", fetched)
+        self.assertNotIn("partial", fetched)
         self.assertEqual(len(self.requests), 8)
         self.requests.clear()
         self.assertEqual(fetched, self.run_cli(fetch=False))
@@ -161,6 +187,183 @@ class LaunchMinutesTests(unittest.TestCase):
         self.run_cli("2026-11")
         self.assertEqual(len(self.requests), 8)
         self.assertEqual(self.run_cli("2024-09", fetch=False), result)
+
+    def install_repeated_block(self, marks):
+        return self.install(
+            "2026-02",
+            {
+                "BTCUSDT": [(0, False)],
+                "ETHUSDT": [(0, False)],
+                "SCRTUSDT": [(i, False) for i in range(28 * 288)],
+            },
+            {"SCRTUSDT": marks},
+        )
+
+    def test_repeated_block_adds_one_day_and_counts_each_unique_bar_once(self):
+        marks = list(range(2880, 2894))
+        self.install_repeated_block(marks)
+        result = self.run_cli("2026-02")
+        report = json.loads(result)
+        self.assertEqual(report["archives_5m"], 3)
+        self.assertEqual(report["control_archives"], 2)
+        self.assertEqual(report["bars_compared"], 288 + 2)
+        self.assertEqual(report["duplicate_rows"], 14)
+        self.assertEqual(report["duplicate_matched"], 14)
+        day = report["days"][-1]
+        self.assertEqual(day["date"], "2026-02-11")
+        self.assertEqual(day["duplicates"], marks)
+        self.assertEqual(day["duplicate_matched"], 14)
+        self.assertEqual(day["bars_matched"], 288)
+        self.assertEqual(result, self.run_cli("2026-02", fetch=False))
+
+    def test_repeated_block_across_days_and_changed_minute(self):
+        self.install_repeated_block([287, 288, 288])
+        rows = [candle("2026-02", j) for j in range(1440, 2880)]
+        rows[0] = rows[0].replace(",1,3,1,2,4,", ",1,4,1,2,4,")
+        self.minutes("SCRTUSDT", "2026-02-02", rows)
+        report = json.loads(self.run_cli("2026-02", code=1))
+        self.assertEqual(report["archives_1m"], 4)
+        self.assertEqual(report["duplicate_rows"], 3)
+        self.assertEqual(report["duplicate_matched"], 1)
+        self.assertEqual(report["bars_compared"], 2 * 288 + 2)
+        self.assertEqual(report["mismatch_bars"], 1)
+        self.assertEqual(report["days"][-1]["mismatches"][0]["bar"], 288)
+
+    def test_conflicting_nonidentical_or_reordered_5m_rows_rejected(self):
+        lines = [candle("2026-02", j * 5, 5).encode() for j in range(28 * 288)]
+        for modified in (
+            lines + [lines[0].replace(b",1,3,", b",1,4,")],
+            lines + [lines[0].replace(b",1,3,", b",1.0,3,")],
+            [lines[1], lines[0], *lines[2:], lines[0]],
+            [*lines[:-1], lines[0]],
+            [*lines, lines[1]],
+        ):
+            with self.assertRaises(ValueError):
+                audit._calendar_lines(modified, "2026-02", [0])
+
+    def test_unconfirmed_or_malformed_duplicate_marks_rejected_offline(self):
+        verify = self.install_repeated_block([287, 288])
+        doc = json.loads(verify.read_bytes())
+        for marks in ([287], [True], [288, 287], [-1], [28 * 288], "287"):
+            doc["files"]["SCRTUSDT"]["duplicates"] = marks
+            verify.write_text(json.dumps(doc))
+            self.run_cli("2026-02", code=1)
+        self.assertFalse(self.requests)
+
+    def install_partial(self, tail=PARTIAL_5M):
+        verify = self.install(
+            "2026-11",
+            {
+                "BTCUSDT": [(0, False)],
+                "ETHUSDT": [(0, False)],
+                "VELODROMEUSDT": [(k, False) for k in range(613)],
+            },
+            tail=tail,
+        )
+        rows = [candle("2026-11", k) for k in range(2880, 3065)] + PARTIAL_1M
+        self.minutes("VELODROMEUSDT", "2026-11-03", rows)
+        return verify, rows
+
+    def test_excluded_partial_checked_separately_after_all_complete_bars(self):
+        self.install_partial()
+        output = self.run_cli("2026-11")
+        report = json.loads(output)
+        self.assertEqual(report["archives_1m"], 3)
+        self.assertEqual(report["control_archives"], 2)
+        self.assertEqual(report["partial_rows"], 1)
+        self.assertEqual(report["partial_matched"], 1)
+        self.assertEqual(report["bars_matched"], 39)
+        day = report["days"][-1]
+        self.assertEqual(day["date"], "2026-11-03")
+        self.assertEqual(day["excluded_partial"], [613])
+        self.assertEqual(day["partial_matched"], 1)
+        self.assertEqual(day["minute_rows"], 187)
+        self.assertEqual(day["bars_compared"], 37)
+        self.assertEqual(day["bars_matched"], 37)
+        self.assertEqual(day["missing_both"], 250)
+        self.assertEqual(output, self.run_cli("2026-11", fetch=False))
+
+    def test_partial_price_volume_and_trade_errors_do_not_affect_full_bars(self):
+        self.install_partial(
+            PARTIAL_5M.replace("0.02608000", "0.02609000")
+            .replace("12974.70000000", "12974.70000001")
+            .replace("338.07564900,9,", "338.07564901,10,")
+        )
+        report = json.loads(self.run_cli("2026-11", code=1))
+        self.assertEqual(report["partial_matched"], 0)
+        self.assertEqual(report["bars_matched"], 39)
+        self.assertEqual(
+            report["days"][-1]["mismatches"],
+            [
+                {
+                    "bar": 613,
+                    "fields": ["high", "volume", "quote_volume", "trades"],
+                    "minutes": 2,
+                }
+            ],
+        )
+
+    def test_partial_minute_pair_requires_exact_times_and_contents(self):
+        _, rows = self.install_partial()
+        for modified in (
+            rows[:-1],
+            rows[1:],
+            rows + [candle("2026-11", 3067)],
+            [*rows[:-1], candle("2026-11", 3066)],
+            [*rows[:-1], rows[-1].replace("74476438", "74476437")],
+            [*rows[:-2], rows[-2].replace("59999999", "59999000"), rows[-1]],
+            [
+                *rows[:-2],
+                rows[-2].replace(",8,", ",7,"),
+                rows[-1].replace(",1,", ",2,"),
+            ],
+        ):
+            self.minutes("VELODROMEUSDT", "2026-11-03", modified)
+            self.run_cli("2026-11", code=1)
+        bad_first = rows[0].replace(",1,3,", ",1,4,")
+        self.minutes("VELODROMEUSDT", "2026-11-03", [bad_first, *rows[1:]])
+        report = json.loads(self.run_cli("2026-11", code=1))
+        self.assertEqual(report["partial_matched"], 1)
+        self.assertEqual(report["bars_matched"], 38)
+        self.assertEqual(report["days"][-1]["mismatches"][0]["bar"], 576)
+
+    def test_partial_marks_are_mandatory_and_pinned_before_fetch(self):
+        verify, _ = self.install_partial()
+        for marks in (None, [], [612], [613.0], [613, 613], [True], "613"):
+            doc = json.loads(verify.read_bytes())
+            info = doc["files"]["VELODROMEUSDT"]
+            if marks is None:
+                del info["excluded_partial"]
+            else:
+                info["excluded_partial"] = marks
+            verify.write_text(json.dumps(doc))
+            self.run_cli("2026-11", code=1)
+        doc["files"]["VELODROMEUSDT"]["excluded_partial"] = [613]
+        doc["files"]["BTCUSDT"]["excluded_partial"] = [613]
+        verify.write_text(json.dumps(doc))
+        self.run_cli("2026-11", code=1)
+        self.assertFalse(self.requests)
+
+    def test_partial_clock_exception_is_scoped_to_one_day_and_symbol(self):
+        rows = [candle("2026-11", k * 5, 5).encode() for k in range(576, 613)]
+        rows.append(PARTIAL_5M.encode())
+        for symbol, date, lines in (
+            (None, "2026-11-03", rows),
+            ("BTCUSDT", "2026-11-03", rows),
+            ("VELODROMEUSDT", "2026-11-04", rows),
+            (
+                "VELODROMEUSDT",
+                "2026-11-03",
+                [*rows[:-1], candle("2026-11", 3065, 5).encode()],
+            ),
+            (
+                "VELODROMEUSDT",
+                "2026-11-03",
+                [*rows[:-1], candle("2026-11", 3070, 5).encode()],
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                audit._table(lines, date, 5, [], partial_symbol=symbol)
 
     def test_short_5m_may_correspond_to_normal_precision_last_minute(self):
         self.install(

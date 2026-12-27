@@ -5,8 +5,8 @@ python research_launch_minutes.py RAW CACHE --start 2024-09 --end 2025-12 [--fet
 Both months inclusive. CACHE is a dedicated flat directory reusable across ranges.
 Only --fetch permits public S3 requests. Stdout is a single deterministic JSON
 report. Indices refer to 5m slots from the UTC month boundary, starting at zero.
-The sample covers every reported terminal candle's UTC date, plus two other
-archives per month (BTC if eligible, then lowest SHA256(symbol + month)).
+The sample covers all UTC dates with terminal, repeated or excluded partial rows,
+plus two archives per month (BTC if eligible, then lowest SHA256(symbol + month)).
 Control dates are the observed dates nearest the 15th, earlier on ties.
 """
 
@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
@@ -32,6 +33,11 @@ CACHE_NAME = re.compile(
     r"[^\W_]+USDT-1m-[0-9]{4}-[0-9]{2}-[0-9]{2}\.zip(?:\.CHECKSUM)?"
 )
 Row = tuple[int, ...]
+PARTIAL_DAY = ("VELODROMEUSDT", "2026-11-03")
+PARTIAL_SLOT = 613
+# Pin the two 1m records joined by LF. Even offsetting edits to their trade
+# counts could otherwise produce an identical 5m aggregate.
+PARTIAL_MINUTES = "bf336f7a97b632244776125e04577b09c06d92d6ae676932a51c4ad49e2e195d"
 
 
 @dataclass
@@ -41,6 +47,8 @@ class Day:
     sha256: str
     bars: dict[int, Row]
     terminal: list[int]
+    duplicates: list[int]
+    partial: list[int]
 
 
 def _root(path: Path) -> Path:
@@ -101,7 +109,14 @@ def _row(parts: list[bytes]) -> Row:
     return op, hi, lo, close, qty, paid, trades, buy, taker
 
 
-def _table(lines: list[bytes], date: str, width: int, terminal: list[int]):
+def _table(
+    lines: list[bytes],
+    date: str,
+    width: int,
+    terminal: list[int],
+    *,
+    partial_symbol: str | None = None,
+):
     """Parse independently of the pandas 5m decoder, keeping exact units."""
     month, day = date[:7], int(date[-2:]) - 1
     digits = 13 if month < "2025-01" else 16
@@ -113,6 +128,12 @@ def _table(lines: list[bytes], date: str, width: int, terminal: list[int]):
     last = -1
     if not 0 < len(lines) <= 1440 // width:
         raise ValueError(f"invalid {width}m day size")
+    if partial_symbol is not None and (
+        (partial_symbol, date) != PARTIAL_DAY
+        or terminal
+        or len(lines) != {5: 38, 1: 187}[width]
+    ):
+        raise ValueError(f"unexpected partial {width}m day")
     for line in lines:
         if len(line) > 512 or not launch.RECORDS[digits].fullmatch(line):
             raise ValueError(f"malformed {width}m row")
@@ -121,7 +142,11 @@ def _table(lines: list[bytes], date: str, width: int, terminal: list[int]):
         slot, remainder = divmod(opened - start, span)
         if not last < slot < 1440 // width or remainder:
             raise ValueError(f"invalid {width}m day, clock or order")
-        if closed != opened + span - 1:
+        if partial_symbol is not None and slot == len(lines) - 1:
+            expected = 1793675100000000 if width == 5 else 1793675160000000
+            if opened != expected or closed != 1793675174476438:
+                raise ValueError(f"unexpected partial {width}m time")
+        elif closed != opened + span - 1:
             bar = 288 * day + slot * width // 5
             if (
                 digits != 16
@@ -133,6 +158,8 @@ def _table(lines: list[bytes], date: str, width: int, terminal: list[int]):
             short.append(bar)
         seen[slot] = _row(fields)
         last = slot
+    if partial_symbol is not None and last != len(lines) - 1:
+        raise ValueError(f"incomplete partial {width}m day")
     if any((bar % 288 + 1) * 5 // width in seen for bar in short):
         raise ValueError("short close without a gap")
     return seen, short
@@ -163,15 +190,25 @@ def _selection(root, month, inventory, catalog_digest):
     for symbol in names:
         info = files[symbol]
         marks = [] if legacy else info["terminal_ms_close"]
+        duplicates = info.get("duplicates", [])
+        partial = info.get("excluded_partial", [])
+        expected_partial = symbol == PARTIAL_DAY[0] and month == PARTIAL_DAY[1][:7]
         if (
             info["name"] != launch._name(symbol, month)
             or info["sha256"] != pins[symbol]
-            or not isinstance(marks, list)
-            or any(type(k) is not int or not 0 <= k < count for k in marks)
+            or any(
+                not isinstance(slots, list)
+                or len(slots) > count
+                or any(type(k) is not int or not 0 <= k < count for k in slots)
+                for slots in (marks, duplicates, partial)
+            )
             or sorted(set(marks)) != marks
+            or sorted(duplicates) != duplicates
+            or ("excluded_partial" in info) != expected_partial
+            or (expected_partial and (partial != [PARTIAL_SLOT] or marks or duplicates))
         ):
             raise ValueError(f"invalid verification entry {symbol} {month}")
-        if marks:
+        if marks or duplicates or partial:
             selected[symbol] = marks
     controls = sorted(
         set(names) - selected.keys(),
@@ -182,6 +219,32 @@ def _selection(root, month, inventory, catalog_digest):
     selected.update({s: [] for s in controls})
     for symbol, marks in sorted(selected.items()):
         yield symbol, marks, files[symbol]
+
+
+def _calendar_lines(
+    lines: list[bytes], month: str, duplicates: list[int]
+) -> list[bytes]:
+    """Independently verify each repeated CSV row against its UTC calendar slot."""
+    first, count = launch._calendar(month)
+    if not 0 < len(duplicates) <= count or len(lines) != count + len(duplicates):
+        raise ValueError("repeats require a full 5m month")
+    scale = 1000 if month < "2025-01" else 1_000_000
+    ordered: list[bytes] = []
+    repeated = []
+    for line in lines:
+        opened = int(line.partition(b",")[0])
+        slot, offset = divmod(opened - first * scale, 300 * scale)
+        if offset or not 0 <= slot < count or slot > len(ordered):
+            raise ValueError("incomplete or unordered 5m calendar")
+        if slot == len(ordered):
+            ordered.append(line)
+        elif line != ordered[slot]:
+            raise ValueError(f"conflicting repeated 5m bar {slot}")
+        else:
+            repeated.append(slot)
+    if len(ordered) != count or sorted(repeated) != duplicates:
+        raise ValueError("changed duplicate 5m slots")
+    return ordered
 
 
 def _plan(root: Path, months) -> list[Day]:
@@ -198,10 +261,19 @@ def _plan(root: Path, months) -> list[Day]:
                 name, spot._read(path / name, spot.MAX_ZIP), checksum
             )
             found = []
-            indices, _ = launch._parse(raw, month, terminal=found)
-            if len(indices) != info["rows"] or found != marks:
+            duplicates = []
+            partial = []
+            indices, _ = launch._parse(
+                raw, month, terminal=found, duplicates=duplicates, partial=partial
+            )
+            if (
+                len(indices) != info["rows"]
+                or found != marks
+                or duplicates != info.get("duplicates", [])
+                or partial != info.get("excluded_partial", [])
+            ):
                 raise ValueError(f"changed 5m archive {name}")
-            dates = {k // 288 for k in marks}
+            dates = {k // 288 for k in marks + duplicates + partial}
             if not dates:
                 dates.add(
                     min(set((indices // 288).tolist()), key=lambda k: (abs(k - 14), k))
@@ -209,14 +281,29 @@ def _plan(root: Path, months) -> list[Day]:
             if len(plan) + len(dates) > MAX_DAYS:
                 raise ValueError("too many requested dates")
             lines = raw.splitlines()
+            if duplicates:
+                lines = _calendar_lines(lines, month, duplicates)
             for d in sorted(dates):
                 date = f"{month}-{d + 1:02}"
                 terminal = [k for k in marks if k // 288 == d]
+                repeated = [k for k in duplicates if k // 288 == d]
+                excluded = [k for k in partial if k // 288 == d]
                 lo, hi = indices.searchsorted([d * 288, (d + 1) * 288])
-                bars, short = _table(lines[lo:hi], date, 5, terminal)
+                # The decoder omits the final partial bar from its index.
+                bars, short = _table(
+                    lines[lo : hi + len(excluded)],
+                    date,
+                    5,
+                    terminal,
+                    partial_symbol=symbol if excluded else None,
+                )
                 if short != terminal:
                     raise ValueError(f"inconsistent terminal rows in {name}")
-                plan.append(Day(symbol, date, info["sha256"], bars, terminal))
+                plan.append(
+                    Day(
+                        symbol, date, info["sha256"], bars, terminal, repeated, excluded
+                    )
+                )
     return plan
 
 
@@ -240,7 +327,16 @@ def _minutes(day: Day, cache: Path, job, used: int):
         raw = spot.checked_csv(name, read("", DAY_ZIP), checksum)
         if len(raw) > DAY_CSV:
             raise ValueError("oversized 1m CSV")
-        minutes, short = _table(raw.splitlines(), day.date, 1, day.terminal)
+        lines = raw.splitlines()
+        minutes, short = _table(
+            lines,
+            day.date,
+            1,
+            day.terminal,
+            partial_symbol=day.symbol if day.partial else None,
+        )
+        if day.partial and launch._digest(b"\n".join(lines[-2:])) != PARTIAL_MINUTES:
+            raise ValueError("changed 1m records in partial candle")
     except launch.AccessStopped:
         raise
     except launch.ERRORS as exc:
@@ -268,28 +364,35 @@ def _fold(rows: list[Row]) -> Row:
 
 def _compare(day: Day, minutes: dict[int, Row], short: list[int], digest: str):
     mismatches = []
-    compared = matched = absent = terminal_matched = 0
+    repeats = Counter(day.duplicates)
+    compared = matched = absent = terminal_matched = duplicate_matched = 0
+    partial_matched = 0
     for slot in range(288):
         bar = (int(day.date[-2:]) - 1) * 288 + slot
         five = day.bars.get(slot)
+        partial = bar in day.partial
         rows = [minutes[k] for k in range(5 * slot, 5 * slot + 5) if k in minutes]
         if five is None and not rows:
             absent += 1
             continue
-        if five is None or len(rows) != 5:
+        if five is None or len(rows) != (2 if partial else 5):
             fields = ["missing_5m"] if five is None else ["missing_1m"]
         else:
-            compared += 1
+            compared += int(not partial)
             values = _fold(rows)
             fields = [
                 k for k, a, b in zip(spot.FIELDS, five, values, strict=True) if a != b
             ]
             if not fields:
+                if partial:
+                    partial_matched += 1
+                    continue
                 matched += 1
                 terminal_matched += int(bar in day.terminal)
+                duplicate_matched += repeats[bar]
                 continue
         mismatches.append({"bar": bar, "fields": fields, "minutes": len(rows)})
-    return {
+    result = {
         "symbol": day.symbol,
         "date": day.date,
         "sha256_5m": day.sha256,
@@ -305,6 +408,19 @@ def _compare(day: Day, minutes: dict[int, Row], short: list[int], digest: str):
         "mismatch_bars": len(mismatches),
         "mismatches": mismatches,
     }
+    if day.duplicates:
+        result.update(
+            duplicates=day.duplicates,
+            duplicate_rows=len(day.duplicates),
+            duplicate_matched=duplicate_matched,
+        )
+    if day.partial:
+        result.update(
+            excluded_partial=day.partial,
+            partial_rows=len(day.partial),
+            partial_matched=partial_matched,
+        )
+    return result
 
 
 def reconcile(raw: Path, cache: Path, start: str, end: str, *, fetch: bool = False):
@@ -333,9 +449,15 @@ def reconcile(raw: Path, cache: Path, start: str, end: str, *, fetch: bool = Fal
         "mismatch_bars",
     )
     totals = {key: sum(row[key] for row in days) for key in keys}
+    for kind in ("duplicate", "partial"):
+        if any(f"{kind}_rows" in row for row in days):
+            for key in (f"{kind}_rows", f"{kind}_matched"):
+                totals[key] = sum(row.get(key, 0) for row in days)
     return {
         "ok": totals["mismatch_bars"] == 0
-        and totals["terminal_rows"] == totals["terminal_matched"],
+        and totals["terminal_rows"] == totals["terminal_matched"]
+        and totals.get("duplicate_rows") == totals.get("duplicate_matched")
+        and totals.get("partial_rows") == totals.get("partial_matched"),
         "start": start,
         "end": end,
         "archives_5m": len({(day.symbol, day.date[:7]) for day in plan}),

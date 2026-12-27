@@ -46,6 +46,9 @@ def listing(symbol, files):
 
 class LaunchTests(unittest.TestCase):
     def setUp(self):
+        # Synthetic files are tiny. Simulate free space even on a busy CI disk.
+        disk = self.enterContext(patch.object(launch.shutil, "disk_usage"))
+        disk.return_value.free = launch.RESERVE + 12_000_000
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(redirect_stdout(StringIO()))
         self.enterContext(redirect_stderr(StringIO()))
@@ -302,6 +305,27 @@ class LaunchTests(unittest.TestCase):
                 launch.read_month(self.root, "BTCUSDT", "2024-09")
         self.assertEqual(self.calls, [])
 
+    def test_only_pinned_incomplete_last_row_is_quarantined(self):
+        month = "2026-11"
+        good = [candle(month, i, 1_000_000) for i in range(613)]
+        tail = candle(month, 613, 1_000_000, close_offset=74_476_438 - 299_999_999)
+        body = ("\n".join([*good, tail]) + "\n").encode()
+        with self.assertRaisesRegex(ValueError, "clock"):
+            launch._parse(body, month)
+        with patch.object(
+            launch, "INCOMPLETE_NOVEMBER", hashlib.sha256(body).hexdigest()
+        ):
+            skipped = []
+            idx, x = launch._parse(body, month, partial=skipped)
+            self.assertEqual(skipped, [613])
+            np.testing.assert_array_equal(idx, np.arange(613))
+            self.assertEqual(x.shape, (613, 9))
+            with self.assertRaisesRegex(ValueError, "clock"):
+                launch._parse(body.replace(b"74476438", b"74476437"), month)
+            self.store(month, [*good, tail])
+            with self.assertRaisesRegex(ValueError, "asset"):
+                launch.read_month(self.root, "BTCUSDT", month)
+
     def test_one_terminal_millisecond_precision_close(self):
         regular = candle("2025-02", 0, 1_000_000)
         terminal = candle("2025-02", 1, 1_000_000, close_offset=-999)
@@ -320,6 +344,22 @@ class LaunchTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "clock"):
                 launch._parse(invalid, "2025-02")
+
+    def test_repeated_block_equals_source_exactly_or_fails(self):
+        month = "2026-02"
+        rows = [candle(month, i, 1_000_000) for i in range(28 * 288)]
+        doubled = rows[:2894] + rows[2880:2894] + rows[2894:]
+        dup = []
+        idx, _ = launch._parse(
+            ("\n".join(doubled) + "\n").encode(), month, duplicates=dup
+        )
+        np.testing.assert_array_equal(idx, np.arange(28 * 288))
+        self.assertEqual(dup, list(range(2880, 2894)))
+        doubled[2896] = doubled[2896].replace(",2,4,", ",3,4,", 1)
+        with self.assertRaises(ValueError):
+            launch._parse("\n".join(doubled).encode(), month, duplicates=[])
+        with self.assertRaises(ValueError):
+            launch._parse("\n".join(rows[:2] + rows[:1]).encode(), month, duplicates=[])
 
     def test_entire_microsecond_month(self):
         rows = [candle("2025-01", i, 1000000) for i in range(31 * 288)]

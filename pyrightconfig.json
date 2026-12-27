@@ -177,6 +177,8 @@
     "research_radar_ranking.py",
     "research_radar_verify.py",
     "research_review_value.py",
+    "research_launch_rotation.py",
+    "research_launch_check_rotation.py",
     "research_launch_verify.py",
     "research_launch_minutes.py",
     "research_launch_book.py",
