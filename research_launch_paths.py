@@ -14,8 +14,17 @@ HOLD = 288
 WINDOW = 300
 BUY = 1.0015 * 1.002
 SELL = 0.9985 * 0.998
-INACTIVE, OUTSIDE, STOP, TRAIL, LIMIT, GAP, LOST = range(7)
-REASONS = ("inactive", "outside", "stop", "trailing", "time", "gap", "writeoff")
+INACTIVE, OUTSIDE, STOP, TRAIL, LIMIT, GAP, LOST, PROTECT = range(8)
+REASONS = (
+    "inactive",
+    "outside",
+    "stop",
+    "trailing",
+    "time",
+    "gap",
+    "writeoff",
+    "protect",
+)
 
 
 def rates(lag: int) -> tuple[float, float, float, float]:
@@ -74,7 +83,12 @@ def _tradeable(b):
 
 
 def paths(
-    x: np.ndarray, ref: np.ndarray, *, lag: int = 1, long_hold: bool = False
+    x: np.ndarray,
+    ref: np.ndarray,
+    *,
+    lag: int = 1,
+    long_hold: bool = False,
+    protect: bool = False,
 ) -> dict[str, np.ndarray]:
     """Evaluate every hypothetical entry separately, preserving rejections.
 
@@ -97,11 +111,23 @@ def paths(
     best = np.maximum.accumulate(np.where(lost, 0.0, close), axis=0)
     stop = close <= (loss + EPS) * price
     trail = (best >= price * (threshold - EPS)) & (close <= (retrace + EPS) * best)
-    event = np.minimum(hold - 1, _first(lost | stop | trail))
+    # Only closed prices may arm the new exit. The next executable opening
+    # can be strictly worse than cost recovery, even on a qualified trade.
+    recovery = np.zeros_like(lost)
+    if protect:
+        recovery = (best >= price * (1.015 - EPS)) & (
+            close <= price * (buy / sell + EPS)
+        )
+    event = np.minimum(hold - 1, _first(lost | stop | trail | recovery))
     column = np.arange(len(ref))
     which = np.select(
-        [lost[event, column], stop[event, column], trail[event, column]],
-        [GAP, STOP, TRAIL],
+        [
+            lost[event, column],
+            stop[event, column],
+            trail[event, column],
+            recovery[event, column],
+        ],
+        [GAP, STOP, TRAIL, PROTECT],
         default=LIMIT,
     )
     due = lag + event + 1 + lag
