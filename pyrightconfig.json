@@ -177,6 +177,13 @@
     "research_radar_ranking.py",
     "research_radar_verify.py",
     "research_review_value.py",
+    "research_launch_data.py",
+    "research_launch_features.py",
+    "research_launch_check_features.py",
+    "research_launch_paths.py",
+    "research_launch_check_paths.py",
+    "research_launch_panel.py",
+    "research_launch_model.py",
     "news_live.py"
   ],
   "typeCheckingMode": "basic",
