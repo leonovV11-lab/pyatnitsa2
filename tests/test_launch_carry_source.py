@@ -55,6 +55,30 @@ class SourceTests(unittest.TestCase):
             self.assertRaises(ValueError, replace, item, period=k)
         self.assertRaises(ValueError, replace, item, symbol="../TESTUSDT")
 
+    def test_short_and_shifted_legacy_intervals_are_never_snapped_to_grid(self):
+        from research_launch_carry_source import complete
+
+        t = 1514764800000
+
+        def line(begin, delta):
+            return f"{begin},20,23,20,21,10,{begin + delta},211,2,5,105,0\n".encode()
+
+        good = line(t, 299999)
+        short = line(t + 300000, 7810)
+        shifted = line(t + 650009, 299999)
+        final = line(t + 1200000, 299999)
+        raw = good + short + shifted + final
+        pin = [sha256(raw).hexdigest(), 2]
+        selected, dropped = complete(raw, "2018-01", pin)
+        self.assertEqual(selected, good + final)
+        self.assertEqual(dropped, [[t + 300000, t + 307810], [t + 650009, t + 950008]])
+        self.assertRaises(ValueError, complete, raw[:-1], "2018-01", pin)
+        self.assertRaises(ValueError, complete, raw, "2018-01", [pin[0], 1])
+        for other in (short + good, good + good, good + line(t + 20, 1002)):
+            self.assertRaises(
+                ValueError, complete, other, "2018-01", [sha256(other).hexdigest(), 1]
+            )
+
     def test_approved_terminal_precision_preserves_gap(self):
         import research_launch_data as parser
 

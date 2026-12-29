@@ -196,6 +196,7 @@
     "research_launch_carry_market.py",
     "research_launch_carry_quality.py",
     "research_launch_carry_rank.py",
+    "research_launch_carry_robust.py",
     "research_launch_carry_source.py",
     "research_launch_carry_study.py",
     "research_launch_day_book.py",

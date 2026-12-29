@@ -14,6 +14,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path
 from urllib.parse import quote
 
@@ -125,10 +126,57 @@ def unpack(items, packet):
         yield c, b
 
 
+HALT_SHA = "022ce8107bae7d4b725c149525d8342bf4b7dfdcbaa3a09d6c9ea37b353acfc7"
+
+
+@cache
+def halts():
+    path = Path(__file__).with_name("launch_carry_halts.json")
+    b = spot._read(_file(path), 200000).replace(b"\r\n", b"\n")
+    if raw._digest(b) != HALT_SHA:
+        raise ValueError("changed halt inventory")
+    return json.loads(b, object_pairs_hook=spot._object)
+
+
+def complete(data: bytes, period: str, pin):
+    """Keep only whole, aligned rows from an explicitly reviewed archive.
+
+    Never assume a shifted observation was available on a grid boundary.
+    Neither early nor late reassignment of a shifted row is permitted.
+    """
+    if period not in MONTHS or raw._digest(data) != pin[0]:
+        raise ValueError("changed historical interval")
+    base, n = grid(period)
+    extra, seen = raw.RECORDS[13].subn(b"", data)
+    if extra or not 0 < seen <= n:
+        raise ValueError("unexpected legacy record format")
+    kept = []
+    omitted = []
+    last = base * 1000 - 1
+    for row in data.splitlines(keepends=True):
+        fields = row.split(b",", 7)
+        begin = int(fields[0])
+        end = int(fields[6])
+        if not last < begin <= end < (base + n * 300) * 1000:
+            raise ValueError("unordered, overlapping or foreign interval")
+        if begin % 300000 or end - begin != 299999:
+            omitted.append([begin, end])
+        else:
+            kept.append(row)
+        last = end
+    if not kept or len(omitted) != pin[1] or seen != len(kept) + len(omitted):
+        raise ValueError("legacy gap count mismatch")
+    return b"".join(kept), omitted
+
+
 # UTC end-of-day precision .999000 before a halt, also confirmed by
 # 1,440 minute candles. The next day's first observed bar starts at
 # 14:30 UTC. No OHLCV value or source timestamp is rewritten.
 GAPS = {
+    (
+        "CYPHBUSDT",
+        "2026-12-10",
+    ): "a9eb956599f64b814c05a7ebfa84171c0123efac1c06a0263872ee018b35ad4b",
     (
         "SNXXBUSDT",
         "2026-12-07",
@@ -142,6 +190,11 @@ def extract(item: Archive, check: bytes, body: bytes):
     data = spot.checked_csv(item.name, body, check)
     dup: list[int] = []
     trimmed: list[int] = []
+    omitted = []
+    if item.period in MONTHS:
+        irregular = halts().get(item.name)
+        if irregular:
+            data, omitted = complete(data, item.period, irregular)
     pin = GAPS.get((item.symbol, item.period))
     if pin and raw._digest(data) != pin:
         raise ValueError("changed terminal-day data")
@@ -164,6 +217,7 @@ def extract(item: Archive, check: bytes, body: bytes):
             "missing": grid(item.period)[1] - len(slots),
             "duplicates": dup,
             "terminal": trimmed,
+            "omitted": omitted,
         },
     )
 
