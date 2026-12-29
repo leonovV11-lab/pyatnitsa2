@@ -1,0 +1,208 @@
+"""Pinned pre-test OKX SPOT universe, strict public 5m historical packets.
+
+No instruments are inferred from today's survivors. Metadata in the manifest
+is a deterministic projection of the 12 December public instrument response.
+The packet is length-prefixed JSON responses under bounded gzip. No pickle.
+"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import math
+import re
+import zlib
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from research_crossspot_data import _object, _read
+from research_launch_day_source import origin
+from research_launch_holdout_data import _file
+
+START = origin("2026-12-15")
+STOP = origin("2026-12-29")
+WARM = START - 697 * 12
+TICK_MS = 300_000
+# Quotes, cash substitutes and the BRL instrument are excluded by name.
+FIAT = frozenset(
+    ["BRL1", "AUDM", "PYUSD", "RLUSD", "USAT", "USDC", "USD1", "USDS", "USDG"]
+)
+PIN = "8d5a11493d4377d4a814839edde8ea61476fd214e18a0d0b63120ddcd1206836"
+RAW_PIN = "31374c9c3cc262df28d935d27efd2a72d5482b15396258ef21cb47e5f843c65c"
+MAX_PAGES = 52
+MAX_BODY = 125_000
+MAX_PACKED = 1_100_000
+
+
+@dataclass(frozen=True)
+class Instrument:
+    coin: str
+    listed: int
+    expiration: int
+    lot: str
+    minimum: str
+    tick: str
+    category: str
+
+    @property
+    def symbol(self):
+        return self.coin + "-USDT"
+
+    @property
+    def first(self):
+        return max(WARM, self.listed // TICK_MS)
+
+
+def sha(b: bytes):
+    return hashlib.sha256(b).hexdigest()
+
+
+def instruments():
+    path = Path(__file__).with_name("launch_okx_instruments.json")
+    data = _read(_file(path), 60_000).replace(b"\r\n", b"\n")
+    if sha(data) != PIN:
+        raise ValueError("unexpected OKX instruments")
+    out = {}
+    for coin, (listed, exp, lot, minimum, tick, category) in json.loads(
+        data, object_pairs_hook=_object
+    ).items():
+        if (
+            not re.fullmatch(r"[A-Z0-9]{1,20}", coin)
+            or category not in ("1", "3", "4")
+            or not (0 < int(listed) < START * TICK_MS)
+            or not all(
+                math.isfinite(float(s)) and float(s) > 0 for s in (lot, minimum, tick)
+            )
+        ):
+            raise ValueError("unexpected OKX symbol")
+        out[coin] = Instrument(
+            coin, int(listed), int(exp or 0), lot, minimum, tick, category
+        )
+    if len(out) != 497:
+        raise ValueError("incomplete snapshot")
+    return out
+
+
+def active():
+    return {
+        k: i
+        for k, i in instruments().items()
+        if i.category == "1"
+        and k not in FIAT
+        and (not i.expiration or i.expiration > START * TICK_MS)
+    }
+
+
+def parse(body: bytes, before: int):
+    """Rows newest first. volCcy and volCcyQuote both quote USDT on SPOT."""
+    if not 0 < len(body) <= MAX_BODY:
+        raise ValueError("oversized or empty exchange response")
+    doc = json.loads(body, object_pairs_hook=_object)
+    if (
+        not isinstance(doc, dict)
+        or doc.get("code") != "0"
+        or not isinstance(doc.get("data"), list)
+    ):
+        raise ValueError("unsuccessful public response")
+    data = doc["data"]
+    if not 0 < len(data) <= 300 or any(
+        not isinstance(r, list)
+        or len(r) != 9
+        or r[-1] != "1"
+        or not all(type(v) is str and 0 < len(v) <= 48 for v in r)
+        or not r[0].isdigit()
+        or len(r[0]) != 13
+        for r in data
+    ):
+        raise ValueError("malformed or unfinished 5m candles")
+    ts = np.array([int(r[0]) for r in data], dtype=np.int64)
+    ids = ts // TICK_MS
+    if np.any(ts % TICK_MS) or ids[0] >= before or np.any(np.diff(ids) >= 0):
+        raise ValueError("misaligned, unordered or out-of-bounds candles")
+    x = np.array([r[1:8] for r in data], dtype=float)
+    o, h, l, c, v, q, q2 = x.T
+    if (
+        not np.isfinite(x).all()
+        or np.any(l <= 0)
+        or np.any(l > np.minimum(o, c))
+        or np.any(h < np.maximum(o, c))
+        or np.any(v < 0)
+        or np.any(q < 0)
+        or not np.array_equal(q, q2)
+        or np.any((v == 0) != (q == 0))
+    ):
+        raise ValueError("invalid price or spot volume")
+    # Only quote value and base amount are supplied. Never infer buy flow
+    # or a transaction count from aggregate candles.
+    bars = np.full((len(x), 9), np.nan)
+    bars[:, :6] = x[:, :6]
+    bars[:, 6] = v > 0
+    return ids, bars
+
+
+def prepare(i: Instrument, pages: list[bytes]):
+    if not 0 < len(pages) <= MAX_PAGES or any(
+        not 0 < len(p) <= MAX_BODY for p in pages
+    ):
+        raise ValueError("invalid page size or count")
+    raw = (i.symbol + "\n").encode() + b"".join(
+        len(p).to_bytes(4, "big") + p for p in pages
+    )
+    return gzip.compress(raw, compresslevel=5, mtime=0)
+
+
+def decode(i: Instrument, packet: bytes):
+    if not 0 < len(packet) <= MAX_PACKED:
+        raise ValueError("invalid packet length")
+    obj = zlib.decompressobj(31)
+    raw = obj.decompress(packet, MAX_PAGES * (MAX_BODY + 4) + 64)
+    header = (i.symbol + "\n").encode()
+    if (
+        not obj.eof
+        or obj.unused_data
+        or obj.unconsumed_tail
+        or not raw.startswith(header)
+    ):
+        raise ValueError("unexpected or truncated packet")
+    p = len(header)
+    pages = []
+    before = STOP
+    series = []
+    while p < len(raw):
+        if before <= i.first or len(pages) >= MAX_PAGES:
+            raise ValueError("excess packet history")
+        n = int.from_bytes(raw[p : p + 4], "big")
+        p += 4
+        if n > MAX_BODY or p + n > len(raw):
+            raise ValueError("invalid frame")
+        body = raw[p : p + n]
+        ids, bars = parse(body, before)
+        pages.append([before, sha(body), len(ids)])
+        before = int(ids[-1])
+        mask = ids >= i.first
+        series.append((ids[mask], bars[mask]))
+        p += n
+    if before > i.first or not series:
+        raise ValueError("insufficient history")
+    slots = np.concatenate([r[0] for r in series])[::-1] - WARM
+    quotes = np.concatenate([r[1] for r in series])[::-1]
+    if not len(slots) or np.any(np.diff(slots) <= 0) or slots[-1] >= STOP - WARM:
+        raise ValueError("invalid clock")
+    return (
+        slots,
+        quotes,
+        {
+            "symbol": i.symbol,
+            "first": i.first,
+            "stop": STOP,
+            "rows": len(slots),
+            "missing": STOP - i.first - len(slots),
+            "inactive": int((quotes[:, 6] == 0).sum()),
+            "sha256": sha(packet),
+            "body": sha(raw),
+            "pages": pages,
+        },
+    )
