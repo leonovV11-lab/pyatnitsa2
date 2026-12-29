@@ -396,6 +396,15 @@ def catalog(root: Path, month: str) -> tuple[str, ...]:
 def _calendar(month):
     # Isolated earlier and daily captures do not extend the main inventory.
     if month not in (
+        "2022-07",
+        "2022-08",
+        "2022-09",
+        "2022-10",
+        "2022-11",
+        "2022-12",
+        "2023-01",
+        "2023-02",
+        "2023-03",
         "2023-11",
         "2023-12",
         "2024-01",

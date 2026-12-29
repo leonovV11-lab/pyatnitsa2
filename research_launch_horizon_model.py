@@ -22,6 +22,8 @@ ARMS = {"spot": "tape", "world": "all"}
 
 
 def window(w):
+    if -113 <= w < -93:
+        return range(max(-129, w - 27), w - 1)
     if -43 <= w < -31:
         from research_launch_transfer import history as transfer_window
 

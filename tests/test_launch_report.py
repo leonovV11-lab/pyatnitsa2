@@ -56,6 +56,23 @@ class IndependentReport(unittest.TestCase):
         with self.assertRaises(ValueError):
             ledger(o, [], 1000.0)
 
+    def test_selection_report_has_its_own_dates(self):
+        from research_launch_report import groups
+
+        expected = [
+            ("H", "selection16/result_-105"),
+            ("B", "selection16/result_52"),
+            ("C", "selection16/result_100"),
+        ]
+        self.assertEqual(
+            [
+                (period, folder)
+                for version, period, folder, _ in groups()
+                if version == "V16"
+            ],
+            expected,
+        )
+
     def test_inactive_portfolio_preserved(self):
         d = sequences(np.full(2017, 1000.0), 1)
         self.assertEqual(d["flat_weeks"], 1)

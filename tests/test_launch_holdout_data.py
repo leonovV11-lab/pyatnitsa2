@@ -1,4 +1,4 @@
-"""Fully synthetic G fixtures, including HTTPS retries and interrupted writes."""
+"""Synthetic G and H archives, including HTTPS retries and interrupted writes."""
 
 from __future__ import annotations
 
@@ -6,8 +6,10 @@ import hashlib
 import http.client
 import json
 import unittest
+from calendar import monthrange
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr
+from datetime import UTC, datetime
 from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -24,13 +26,14 @@ SYMBOL = "BTCUSDT"
 NAME = f"{SYMBOL}-5m-{MONTH}.zip"
 
 
-def pair(symbol=SYMBOL, *, member=None, duplicate=False):
-    name = f"{symbol}-5m-{MONTH}.zip"
+def pair(symbol=SYMBOL, *, member=None, duplicate=False, month=MONTH):
+    name = f"{symbol}-5m-{month}.zip"
+    first = int(datetime.fromisoformat(month + "-01T00:00+00:00").timestamp()) * 1000
     buf = BytesIO()
     with ZipFile(buf, "w") as z:
         lines = []
         for slot in (0, 0 if duplicate else 8351):
-            at = 1706745600000 + slot * 300000
+            at = first + slot * 300000
             lines.append(f"{at},1,3,1,2,4,{at + 299999},8,2,2,4,0\n")
         z.writestr(member or name[:-3] + "csv", "".join(lines))
     body = buf.getvalue()
@@ -101,6 +104,98 @@ class HoldoutTests(unittest.TestCase):
         ]
         return reply
 
+    def test_h_calendar_allows_decoding_only_for_the_nine_months(self):
+        expected = tuple(f"2022-{i:02}" for i in range(7, 13)) + (
+            "2023-01",
+            "2023-02",
+            "2023-03",
+        )
+        self.assertEqual(hold.H_MONTHS, expected)
+        for m in expected:
+            year, month = map(int, m.split("-"))
+            first = int(datetime(year, month, 1, tzinfo=UTC).timestamp())
+            count = monthrange(year, month)[1] * 288
+            self.assertEqual(raw._calendar(m), (first, count))
+            at = (first + (count - 1) * 300) * 1000
+            final = f"{at},1,3,1,2,4,{at + 299999},8,2,2,4,0\n".encode()
+            np.testing.assert_array_equal(raw._parse(final, m)[0], [count - 1])
+            with self.assertRaises(ValueError):
+                raw._months(m, m)
+        for wrong in ("2022-06", "2022-7", "2023-04"):
+            with self.assertRaises(ValueError):
+                raw._calendar(wrong)
+
+    def test_h_series_is_isolated_and_default_g_remains_byte_identical(self):
+        g = hold.collect(self.root)
+        old = {
+            p.relative_to(self.dest): p.read_bytes()
+            for p in self.dest.rglob("*")
+            if p.is_file()
+        }
+        month = "2022-07"
+        extra = pair(month=month)
+        name = f"{SYMBOL}-5m-{month}.zip"
+        self.objects.update(extra)
+        self.set_inventory()
+        self.calls.clear()
+        with patch.multiple(
+            hold,
+            H_MONTHS=(month,),
+            H_ARCHIVES=1,
+            H_SOURCE_BYTES=sum(map(len, extra.values())),
+            H_ZIP_BYTES=len(extra[name]),
+        ):
+            plan = hold.plan(self.root, series="H")
+            self.assertEqual(plan["zip_bytes"], len(extra[name]))
+            self.assertEqual(plan["source_bytes"], sum(map(len, extra.values())))
+            self.assertFalse((self.root / "holdout16").exists())
+            h = hold.collect(self.root, series="H")
+            self.assertEqual(self.calls, [name + ".CHECKSUM", name])
+            self.assertEqual(h["attempts"], 2)
+            self.assertTrue((self.root / "holdout16" / "raw" / month / name).is_file())
+            self.assertEqual(
+                hold.verify(self.root, series="H")["source_sha256"], h["source_sha256"]
+            )
+            self.assertEqual(
+                hold.verify(self.root)["source_sha256"], g["source_sha256"]
+            )
+            current = hold.Archive(
+                self.root, series="H", source_sha256=h["source_sha256"]
+            )
+            self.assertEqual(
+                hold.names(self.root, series="H"), hold.Archive(self.root).names
+            )
+            self.assertEqual(next(current.items(month))[0], SYMBOL)
+            self.assertEqual(
+                next(hold.items(self.root, month, SYMBOL, series="H"))[0], SYMBOL
+            )
+            with self.assertRaises(ValueError):
+                list(current.items(MONTH))
+            with self.assertRaises(ValueError):
+                list(hold.Archive(self.root).items(month))
+            with self.assertRaises(ValueError):
+                hold.Archive(self.root, series="H", source_sha256=g["source_sha256"])
+            with (
+                patch.object(hold, "H_ZIP_BYTES", len(extra[name]) + 1),
+                self.assertRaises(ValueError),
+            ):
+                hold.plan(self.root, series="H")
+        self.assertEqual(
+            old,
+            {
+                p.relative_to(self.dest): p.read_bytes()
+                for p in self.dest.rglob("*")
+                if p.is_file()
+            },
+        )
+
+    def test_unknown_series_rejected_before_creating_a_directory(self):
+        for series in ("h", "../holdout13", "A", ""):
+            with self.subTest(series=series), self.assertRaises(ValueError):
+                hold.collect(self.root, series=series)
+        self.request.assert_not_called()
+        self.assertFalse(any(self.root.iterdir()))
+
     def test_plan_local_only_sorted_names_and_exact_inventory(self):
         plan = hold.plan(self.root)
         self.assertEqual(plan["archives"], 1)
@@ -151,6 +246,49 @@ class HoldoutTests(unittest.TestCase):
                 self.assertRaises(ValueError),
             ):
                 hold._complete(SYMBOL, MONTH, rows)
+
+    def test_march_exclusion_is_clock_specific_and_bound_to_the_entire_capture(self):
+        opened = int(datetime(2023, 3, 24, 12, 35, tzinfo=UTC).timestamp()) * 1000
+        resume = int(datetime(2023, 3, 24, 14, tzinfo=UTC).timestamp()) * 1000
+
+        def line(at, span=300000):
+            return f"{at},1,1,1,1,0,{at + span - 1},0,0,0,0,0\n".encode()
+
+        before = line(opened - 300000)
+        after = line(resume)
+        partial = before + line(opened, 279954) + after
+        full, log = hold._complete(SYMBOL, "2023-03", partial)
+        self.assertEqual(full, before + after)
+        self.assertEqual(log[0]["slot"], 6775)
+        self.assertEqual(log[0]["following_open_ms"], resume)
+        self.assertEqual(log[0]["duration_ms"], 279954)
+        observed = {
+            SYMBOL: {"csv_sha256": raw._digest(partial), "excluded_partial": log}
+        }
+        payload = {
+            SYMBOL: [raw._digest(partial), 6775, opened, opened + 279953, resume]
+        }
+        pin = hashlib.sha256(
+            json.dumps(payload, separators=(",", ":")).encode()
+        ).hexdigest()
+        with self.assertRaises(ValueError):
+            hold._check_march("2023-03", observed)
+        with patch.object(hold, "_MARCH_CLOCK_SHA", pin):
+            hold._check_march("2023-03", observed)
+            log[0]["close_ms"] += 1
+            with self.assertRaises(ValueError):
+                hold._check_march("2023-03", observed)
+            with self.assertRaises(ValueError):
+                hold._check_march("2023-03", {})
+        regular = before + line(opened) + after
+        self.assertEqual(hold._complete(SYMBOL, "2023-03", regular), (regular, []))
+        for bad in (
+            before + line(opened, 279954) + line(resume + 300000),
+            line(opened - 600000) + line(opened, 279954) + after,
+            line(opened - 300000, 279954) + after,
+        ):
+            with self.assertRaises(ValueError):
+                raw._parse(hold._complete(SYMBOL, "2023-03", bad)[0], "2023-03")
 
     def test_four_workers_share_one_gate_and_one_cumulative_counter(self):
         job = hold._Job(self.root)

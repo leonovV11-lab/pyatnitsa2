@@ -172,7 +172,16 @@ def attribution(x, attrs):
 
 
 def candidate_paths(root, version, first, stop):
-    if version == 15:
+    if version == 16 and first == -105:
+        from research_launch_selection_history import source
+
+        folder = root / "selection16" / "archive"
+        pins = json.loads((folder / "manifest.json").read_bytes())
+        for w in range(first, stop):
+            x, d, _ = source(folder, w, pins[weekfile(w)], "dense")
+            yield w, x, d, folder
+        return
+    if version in (15, 16):
         from research_launch_clock import read, where
 
         folder = root / "clock15" / "panel"
@@ -213,10 +222,18 @@ def candidate_paths(root, version, first, stop):
 def evaluate(root: Path, version, first, stop):
     base = (
         root
-        / {12: "horizon12", 13: "capacity13", 14: "payoff14", 15: "clock15"}[version]
+        / {
+            12: "horizon12",
+            13: "capacity13",
+            14: "payoff14",
+            15: "clock15",
+            16: "selection16",
+        }[version]
     )
     out = base / f"result_{first}"
-    name = {12: "week", 13: "capacity", 14: "payoff", 15: "frequent"}[version]
+    name = {12: "week", 13: "capacity", 14: "payoff", 15: "frequent", 16: "regime"}[
+        version
+    ]
     trades, weekly = partition(out, name)
     by_week = defaultdict(list)
     for t in trades:
@@ -248,7 +265,13 @@ def evaluate(root: Path, version, first, stop):
             now = attributes(values)
             forecast.extend(now)
             ranked.append(attribution(x, values))
-            prices = verified_marks(marks, w)
+            if version == 16 and first == -105:
+                from research_launch_selection_history import price_marks
+
+                pin = json.loads((marks / "manifest.json").read_bytes())[weekfile(w)]
+                prices = price_marks(marks, w, pin)
+            else:
+                prices = verified_marks(marks, w)
             idx = np.searchsorted(prices["ids"], x["asset"])
             np.testing.assert_array_equal(prices["ids"][idx], x["asset"])
             # Full week, including pre-entry marks, deliberately overstates buying power.
@@ -349,18 +372,24 @@ def calibration(records):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--version", type=int, choices=(12, 13, 14, 15), required=True)
+    parser.add_argument(
+        "--version", type=int, choices=(12, 13, 14, 15, 16), required=True
+    )
     parser.add_argument(
         "--series", choices=("standard", "transfer", "both"), default="both"
     )
     args = parser.parse_args()
     cases = [(0, 52), (52, 100), (100, 103)]
+    if args.version == 16:
+        cases = cases[1:]
     if args.version == 12:
         cases.append((103, 104))
     if args.series == "transfer":
         cases = []
     if args.version in (14, 15) and args.series != "standard":
         cases.append((-43, -31))
+    if args.version == 16 and args.series != "standard":
+        cases.append((-105, -93))
     if not cases:
         parser.error("no transfer for this version")
     for first, stop in cases:
