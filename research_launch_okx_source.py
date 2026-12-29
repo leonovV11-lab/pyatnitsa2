@@ -171,9 +171,13 @@ def parse(body: bytes, before: int):
     return ids, bars
 
 
-# One incomplete warm-up candle on 2026-11-19. Keep the response verbatim.
+# Two incomplete warm-up bars on 2026-11-19. Keep the responses verbatim.
 # All other non-final bars remain a hard error. No substitute quote is used.
 QUARANTINE = {
+    ("SUI-USDT", 5983872): (
+        "55686799c795ff5f4908b919e40842737a848d11e3f8acae499fe3747566514b",
+        1795102500000,
+    ),
     ("FLOW-USDT", 5983872): (
         "1709bbbd3a777c50cca04159358a576bdbe4f7405c2a90bf6a8d96f09b646f71",
         1795102500000,

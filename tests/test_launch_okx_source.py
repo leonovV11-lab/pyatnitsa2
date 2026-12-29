@@ -54,6 +54,27 @@ class SourceTest(unittest.TestCase):
             p[("FLOW-USDT", STOP)] = (s.sha(data), (STOP - 1) * TICK_MS)
             self.assertRaises(ValueError, decode, i, prepare(i, [data]))
 
+    def test_unfinished_bars_are_scoped_to_specific_symbols_and_pinned_pages(self):
+        import research_launch_okx_source as s
+
+        for symbol, digest in (
+            (
+                "FLOW",
+                "1709bbbd3a777c50cca04159358a576bdbe4f7405c2a90bf6a8d96f09b646f71",
+            ),
+            ("SUI", "55686799c795ff5f4908b919e40842737a848d11e3f8acae499fe3747566514b"),
+        ):
+            i = active()[symbol]
+            self.assertEqual(
+                s.QUARANTINE.get((i.symbol, 5983872)), (digest, 1795102500000)
+            )
+            self.assertRaises(
+                ValueError, s.page, i, response([candle(5983871)]), 5983872
+            )
+            ids, _, excluded = s.page(i, response([candle(5983871)]), 5983873)
+            self.assertEqual(list(ids), [5983871])
+            self.assertFalse(excluded)
+
     def test_snapshot_known_before_first_decision(self):
         listing = instruments()
         self.assertEqual(len(listing), 497)
