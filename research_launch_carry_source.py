@@ -125,15 +125,36 @@ def unpack(items, packet):
         yield c, b
 
 
+# UTC end-of-day precision .999000 before a halt, also confirmed by
+# 1,440 minute candles. The next day's first observed bar starts at
+# 14:30 UTC. No OHLCV value or source timestamp is rewritten.
+GAPS = {
+    (
+        "SNXXBUSDT",
+        "2026-12-07",
+    ): "2e0ca9d33561eae0a04629ae3ed810a300ae970ed6d047cf3a0073b23d7e220b",
+}
+
+
 def extract(item: Archive, check: bytes, body: bytes):
     if (len(check), len(body)) != (item.checksum, item.packed):
         raise ValueError("size differs from inventory")
     data = spot.checked_csv(item.name, body, check)
     dup: list[int] = []
     trimmed: list[int] = []
+    pin = GAPS.get((item.symbol, item.period))
+    if pin and raw._digest(data) != pin:
+        raise ValueError("changed terminal-day data")
     slots, values = raw._parse_grid(
-        data, item.period[:7], grid(item.period), duplicates=dup, terminal=trimmed
+        data,
+        item.period[:7],
+        grid(item.period),
+        duplicates=dup,
+        terminal=trimmed,
+        gap_after_end=bool(pin),
     )
+    if pin and trimmed != [287]:
+        raise ValueError("unexpected terminal record")
     return (
         slots,
         values,

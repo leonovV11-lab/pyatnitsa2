@@ -55,6 +55,28 @@ class SourceTests(unittest.TestCase):
             self.assertRaises(ValueError, replace, item, period=k)
         self.assertRaises(ValueError, replace, item, symbol="../TESTUSDT")
 
+    def test_approved_terminal_precision_preserves_gap(self):
+        import research_launch_data as parser
+
+        t = 1796687700000000
+        body = f"{t},20,23,20,21,10,{t + 299999000},211,2,5,105,0\n".encode()
+        g = (1796601600, 288)
+        self.assertRaises(ValueError, parser._parse_grid, body, "2026-12", g)
+        terminal = []
+        slots, _ = parser._parse_grid(
+            body, "2026-12", g, terminal=terminal, gap_after_end=True
+        )
+        self.assertEqual(terminal, [287])
+        self.assertEqual(slots.tolist(), [287])
+        self.assertRaises(
+            ValueError,
+            parser._parse_grid,
+            body.replace(b"999000,", b"998999,"),
+            "2026-12",
+            g,
+            gap_after_end=True,
+        )
+
     def test_explicit_offline_and_no_overwrite(self):
         item, data = packet()
         with TemporaryDirectory() as tmp:

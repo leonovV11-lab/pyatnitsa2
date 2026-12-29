@@ -460,6 +460,7 @@ def _parse_grid(
     month: str,
     grid: tuple[int, int],
     *,
+    gap_after_end: bool = False,
     terminal: list[int] | None = None,
     duplicates: list[int] | None = None,
     partial: list[int] | None = None,
@@ -519,6 +520,9 @@ def _parse_grid(
     # segment end. Preserve the candle, waiting until the later grid boundary.
     span = closed - opened
     gap = np.diff(elapsed, append=bars * stride) > stride
+    if gap_after_end:
+        # A verified gap can also begin at the next UTC archive boundary.
+        gap[-1] = True
     short = (digits == 16) & gap & (span == stride - 1000)
     if terminal is not None:
         terminal.extend((elapsed[short] // stride).tolist())
