@@ -338,6 +338,9 @@ class Book:
         )
         self.stale = self.longest = self.peak_open = 0
 
+    def _expired(self, p: Holding, end: int):
+        return end - p.seen >= DAY
+
     def step(self, r: Ranking, hour: np.ndarray, *, last: bool = False):
         if (
             self.closed
@@ -369,7 +372,7 @@ class Book:
                 )
                 if first <= offset < first + EXIT_BARS:
                     self._sell_bar(i, p, row, end)
-                stale = end - p.seen >= DAY
+                stale = self._expired(p, end)
                 terminal = last and offset == HOURS - 1
                 if stale and p.remain:
                     self.longest = max(self.longest, end - p.seen)
