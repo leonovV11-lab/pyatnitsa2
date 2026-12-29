@@ -155,6 +155,12 @@ def load_file(item: Item, folder: Path | None, network: Network | None):
     return get(".CHECKSUM", item.checksum), get("", item.packed)
 
 
+def calendar(month: str):
+    if not any(month in item.months for item in SERIES.values()):
+        raise ValueError("outside the daily study calendar")
+    return raw._utc_grid(month)
+
+
 def decode(item: Item, c: bytes, b: bytes):
     if (len(c), len(b)) != (item.checksum, item.packed):
         raise ValueError("unexpected archive sizes")
@@ -164,8 +170,13 @@ def decode(item: Item, c: bytes, b: bytes):
     repeated: list[int] = []
     terminal: list[int] = []
     partial: list[int] = []
-    slots, values = raw._parse(
-        complete, item.month, duplicates=repeated, terminal=terminal, partial=partial
+    slots, values = raw._parse_grid(
+        complete,
+        item.month,
+        calendar(item.month),
+        duplicates=repeated,
+        terminal=terminal,
+        partial=partial,
     )
     if partial and item.symbol != "VELODROMEUSDT":
         raise ValueError("unexpected shortened November bar")
@@ -196,7 +207,7 @@ def month(
         or any(t.month != m for t in items)
     ):
         raise ValueError("invalid universe, month or concurrency")
-    first, n = raw._calendar(m)
+    first, n = calendar(m)
     grid = np.full((n, len(items), 9), np.nan, dtype=np.float64)
 
     def one(pair):

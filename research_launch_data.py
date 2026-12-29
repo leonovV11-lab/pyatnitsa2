@@ -409,13 +409,6 @@ def _calendar(month):
         "2023-01",
         "2023-02",
         "2023-03",
-        "2023-04",
-        "2023-05",
-        "2023-06",
-        "2023-07",
-        "2023-08",
-        "2023-09",
-        "2023-10",
         "2023-11",
         "2023-12",
         "2024-01",
@@ -429,6 +422,11 @@ def _calendar(month):
         "2026-12",
     ):
         _months(month, month)
+    return _utc_grid(month)
+
+
+def _utc_grid(month: str):
+    """Compute bar origins after the study-specific calendar has admitted the month."""
     first = datetime.fromisoformat(month + "-01").replace(tzinfo=UTC)
     return int(first.timestamp()), calendar.monthrange(first.year, first.month)[1] * 288
 
@@ -447,7 +445,26 @@ def _parse(
     duplicates: list[int] | None = None,
     partial: list[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    first, bars = _calendar(month)
+    return _parse_grid(
+        raw,
+        month,
+        _calendar(month),
+        terminal=terminal,
+        duplicates=duplicates,
+        partial=partial,
+    )
+
+
+def _parse_grid(
+    raw: bytes,
+    month: str,
+    grid: tuple[int, int],
+    *,
+    terminal: list[int] | None = None,
+    duplicates: list[int] | None = None,
+    partial: list[int] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    first, bars = grid
     # The spot archive moved from milliseconds to microseconds in January 2025.
     digits = 13 if month <= "2024-12" else 16
     if raw.find(b",") != digits:

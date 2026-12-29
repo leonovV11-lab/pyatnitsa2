@@ -16,6 +16,7 @@ from research_launch_day_source import (
     SERIES,
     Item,
     blocks,
+    calendar,
     decode,
     index,
     load_file,
@@ -52,6 +53,14 @@ class DailySource(unittest.TestCase):
         with self.assertRaises(ValueError):
             index("unknown")
         self.assertRaises(ValueError, raw._months, "2023-04", "2023-05")
+
+    def test_separate_calendars(self):
+        for month in ("2023-04", "2023-10"):
+            self.assertRaises(ValueError, raw._calendar, month)
+            self.assertEqual(calendar(month), raw._utc_grid(month))
+        self.assertRaises(ValueError, calendar, "2023-11")
+        self.assertRaises(ValueError, calendar, "2024-09")
+        self.assertEqual(raw._calendar("2023-03"), calendar("2023-03"))
 
     def test_checks_before_numerical_ingest(self):
         item, c, b = quoted(1680307200000)
