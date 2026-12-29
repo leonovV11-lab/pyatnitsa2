@@ -126,7 +126,7 @@ def unpack(items, packet):
         yield c, b
 
 
-HALT_SHA = "022ce8107bae7d4b725c149525d8342bf4b7dfdcbaa3a09d6c9ea37b353acfc7"
+HALT_SHA = "7a7a4c0ef2e107842a9c7af140447214556fb6990a69b9c0026c995b553aafb4"
 
 
 @cache

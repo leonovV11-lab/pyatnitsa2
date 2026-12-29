@@ -251,6 +251,12 @@ class Book:
             )
             del self.held[i]
 
+    def _sell_bar(self, i: int, p: Holding, row: np.ndarray, end: int):
+        if p.exit:
+            f = sale(p.remain, row, self.costs)
+            if f.lots:
+                self._reduce(i, p, end, f, p.exit)
+
     def _mark(self, end: int):
         self.peak_open = max(self.peak_open, len(self.held))
         if not self.held:
@@ -361,10 +367,8 @@ class Book:
                     if planned and p.notice >= r.tick
                     else self.costs.lag
                 )
-                if p.exit and first <= offset < first + EXIT_BARS:
-                    f = sale(p.remain, row, self.costs)
-                    if f.lots:
-                        self._reduce(i, p, end, f, p.exit)
+                if first <= offset < first + EXIT_BARS:
+                    self._sell_bar(i, p, row, end)
                 stale = end - p.seen >= DAY
                 terminal = last and offset == HOURS - 1
                 if stale and p.remain:

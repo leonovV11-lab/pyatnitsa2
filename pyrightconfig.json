@@ -192,6 +192,7 @@
     "research_launch_selection.py",
     "research_launch_attribution.py",
     "research_launch_carry_book.py",
+    "research_launch_carry_exposure.py",
     "research_launch_carry_fills.py",
     "research_launch_carry_market.py",
     "research_launch_carry_quality.py",
