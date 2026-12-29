@@ -104,7 +104,11 @@ def _read_json(p):
 
 def _listing(symbol: str, raw: bytes):
     """A truncated, malformed or foreign listing must never mean delisted."""
-    prefix = _prefix(symbol)
+    return _parse_listing(symbol, raw, _prefix(symbol))
+
+
+def _parse_listing(symbol: str, raw: bytes, prefix: str):
+    """Validate S3 keys against an exact prefix supplied by a pinned reader."""
     doc = ElementTree.fromstring(raw)
     for tag, want in (
         ("Name", "data.binance.vision"),
@@ -405,6 +409,13 @@ def _calendar(month):
         "2023-01",
         "2023-02",
         "2023-03",
+        "2023-04",
+        "2023-05",
+        "2023-06",
+        "2023-07",
+        "2023-08",
+        "2023-09",
+        "2023-10",
         "2023-11",
         "2023-12",
         "2024-01",
