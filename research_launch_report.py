@@ -21,7 +21,7 @@ import numpy as np
 BLOCK = 2016
 START = date(2024, 12, 30)
 METRICS = ("gross", "fees", "impact", "pnl")
-PERIOD = {-29: "E", 0: "A", 52: "B", 100: "C", 103: "D"}
+PERIOD = {-43: "G", -29: "E", 0: "A", 52: "B", 100: "C", 103: "D"}
 
 
 def groups():
@@ -41,6 +41,7 @@ def groups():
         ("V11", "recovery11", (-29, 0, 52, 100, 103)),
         ("V12", "horizon12", (0, 52, 100, 103)),
         ("V13", "capacity13", (0, 52, 100)),
+        ("V14", "payoff14", (-43, 0, 52, 100)),
     ):
         for start in spans:
             code = "F" if model == "V12" and start == 103 else PERIOD[start]
@@ -224,7 +225,9 @@ def inspect(folder, model, code, primary):
     records = partitions(folder / ("weeks.csv" if n else "partial.csv"), allowed)
     orders = partitions(folder / "orders.csv", allowed)
     trades = partitions(folder / "trades.csv", allowed)
-    fills = partitions(folder / "fills.csv", allowed) if model == "V13" else None
+    fills = (
+        partitions(folder / "fills.csv", allowed) if model in ("V13", "V14") else None
+    )
     with np.load(folder / "equity.npz", allow_pickle=False) as panels:
         if set(panels.files) != allowed:
             raise ValueError("missing curve")
@@ -263,6 +266,12 @@ def inspect(folder, model, code, primary):
                     **label,
                     **totals,
                     "marks": len(curve),
+                    "return_without_first_week": float(curve[-1] / curve[BLOCK] - 1.0)
+                    if n > 1
+                    else "",
+                    "hits_without_first_week": sum(i["reached"] for i in items[1:])
+                    if n > 1
+                    else "",
                     "empty_weeks": record["empty_weeks"],
                     "peak_slots": record["peak_slots"],
                     "exposure": record["mean_exposure"],

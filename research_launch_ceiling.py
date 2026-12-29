@@ -2,6 +2,7 @@
 
 python research_launch_ceiling.py ROOT --version 12
 python research_launch_ceiling.py ROOT --version 13
+python research_launch_ceiling.py ROOT --version 14
 """
 
 from __future__ import annotations
@@ -22,10 +23,11 @@ from research_launch_cash_fit import location
 from research_launch_horizon_study import dataset
 from research_launch_metrics import paired
 from research_launch_model import groups
-from research_launch_panel import WEEK, mark_data, stamp
+from research_launch_panel import WEEK, stamp
 from research_launch_paths import BUY, SELL
 from research_launch_study import table
 from research_launch_tail import write
+from research_launch_transfer import verified_marks
 
 
 def best_prefix(entry, quantity, prices, capacity):
@@ -120,6 +122,18 @@ def partition(folder, name):
     return trades, weeks
 
 
+def conditional_chance(row):
+    """Only a model with a separate fill estimate supplies a conditional chance."""
+    if "p_win_if_filled" not in row:
+        return None
+    p = float(row["p_win_if_filled"])
+    f = float(row["p_fill"])
+    q = float(row["p_positive"])
+    if not (0 <= p <= 1 and 0 <= f <= 1 and abs(f * p - q) <= 1e-12):
+        raise ValueError("inconsistent conditional probability")
+    return p
+
+
 def cross(x, chunk):
     lookup = {(r["time_msk"], r["asset"]): r for r in chunk}
     times = {int(t): stamp(int(x["week"]), t) for t in np.unique(x["tick"])}
@@ -141,6 +155,10 @@ def cross(x, chunk):
             "bought",
         )
     }
+    if matching and "p_win_if_filled" in matching[0]:
+        attrs["conditional"] = np.asarray(
+            [conditional_chance(r) for r in matching], dtype=float
+        )
     return attrs
 
 
@@ -153,29 +171,54 @@ def attribution(x, attrs):
     return np.mean(means, axis=0)
 
 
+def candidate_paths(root, version, first, stop):
+    if first == -43:
+        from research_launch_transfer import fetch
+
+        source = root / "holdout13" / "study"
+        pins = json.loads((source / "manifest.json").read_bytes())
+        for w in range(first, stop):
+            yield (
+                w,
+                fetch(source, pins, w, "panel"),
+                fetch(source, pins, w, "support"),
+                source,
+            )
+        return
+    panel = root / "capacity13" / "panel"
+    pins = (
+        json.loads((panel / "manifest_-16_103.json").read_bytes())
+        if version >= 13
+        else {}
+    )
+    for w, x, _ in dataset(root, first, stop):
+        yield (
+            w,
+            x,
+            checked(panel, w, pins) if version >= 13 else None,
+            root / "finish12" / "study" if w == 103 else location(root, w),
+        )
+
+
 def evaluate(root: Path, version, first, stop):
-    base = root / ("horizon12" if version == 12 else "capacity13")
+    base = root / {12: "horizon12", 13: "capacity13", 14: "payoff14"}[version]
     out = base / f"result_{first}"
-    name = "week" if version == 12 else "capacity"
+    name = {12: "week", 13: "capacity", 14: "payoff"}[version]
     trades, weekly = partition(out, name)
     by_week = defaultdict(list)
     for t in trades:
         by_week[int(t["tick"]) // WEEK].append(t)
-    panel = base / "panel"
-    pins = (
-        json.loads((panel / "manifest_-16_103.json").read_bytes())
-        if version == 13
-        else {}
-    )
     details = []
     forecast = []
     ranked = []
     paid = []
     won = []
     actual = []
+    conditional = []
+    attempts = []
     with gzip.open(out / "forecasts.csv.gz", "rt", encoding="utf8") as f:
         source = csv.DictReader(f)
-        for w, x, _ in dataset(root, first, stop):
+        for w, x, d, marks in candidate_paths(root, version, first, stop):
             r = weekly[w - first]
             nav = float(r["begin"])
             tr = by_week[w]
@@ -184,17 +227,15 @@ def evaluate(root: Path, version, first, stop):
                 or abs(fsum(float(o["pnl"]) for o in tr) + nav - float(r["end"])) > 1e-7
             ):
                 raise ValueError("requires complete weekly close")
-            d = checked(panel, w, pins) if version == 13 else None
             values = cross(x, [next(source) for _ in x["tick"]])
             np.testing.assert_allclose(
                 values["net"], (x if d is None else d)["net"], rtol=0, atol=1e-12
             )
+            attempts.extend(values["p_positive"][values["signal"] > 0])
             now = attributes(values)
             forecast.extend(now)
             ranked.append(attribution(x, values))
-            prices = mark_data(
-                root / "finish12" / "study" if w == 103 else location(root, w), w
-            )
+            prices = verified_marks(marks, w)
             idx = np.searchsorted(prices["ids"], x["asset"])
             np.testing.assert_array_equal(prices["ids"][idx], x["asset"])
             # Full week, including pre-entry marks, deliberately overstates buying power.
@@ -222,10 +263,12 @@ def evaluate(root: Path, version, first, stop):
             money = {(o["signal"], o["asset"]): o for o in tr}
             for i in np.flatnonzero(values["bought"]):
                 o = money.pop((stamp(w, int(x["tick"][i])), x["names"][x["asset"][i]]))
-                amount = float(o["budget" if version == 13 else "cost"])
+                amount = float(o["budget" if version >= 13 else "cost"])
                 paid.append(amount * values["expected_net"][i])
                 won.append(float(o["pnl"]) > 0)
                 actual.append(values["p_positive"][i])
+                if "conditional" in values:
+                    conditional.append(values["conditional"][i])
             if money:
                 raise ValueError("unmatched purchases")
         if next(source, None) is not None:
@@ -236,6 +279,13 @@ def evaluate(root: Path, version, first, stop):
         "economics": economics(trades),
         "cash_expectation_on_buys": float(fsum(paid)),
         "expected_positive_on_buys": float(np.mean(actual)) if actual else None,
+        "expected_if_filled_on_buys": float(np.mean(conditional))
+        if conditional
+        else None,
+        "expected_positive_on_signals": float(np.mean(attempts)) if attempts else None,
+        "observed_positive_on_signals": float(sum(won) / len(attempts))
+        if attempts
+        else None,
         "observed_positive_on_buys": float(np.mean(won)) if won else None,
         "weeks": len(details),
         "top2": float(np.mean(a[:, 1])),
@@ -286,11 +336,13 @@ def calibration(records):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--version", type=int, choices=(12, 13), required=True)
+    parser.add_argument("--version", type=int, choices=(12, 13, 14), required=True)
     args = parser.parse_args()
     cases = [(0, 52), (52, 100), (100, 103)]
     if args.version == 12:
         cases.append((103, 104))
+    if args.version == 14:
+        cases.append((-43, -31))
     for first, stop in cases:
         result = evaluate(args.root, args.version, first, stop)
         print(first, result["below_goal"])

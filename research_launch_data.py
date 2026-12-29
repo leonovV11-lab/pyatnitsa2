@@ -395,7 +395,19 @@ def catalog(root: Path, month: str) -> tuple[str, ...]:
 
 def _calendar(month):
     # Isolated earlier and daily captures do not extend the main inventory.
-    if month not in ("2024-06", "2024-07", "2024-08", "2026-12"):
+    if month not in (
+        "2023-11",
+        "2023-12",
+        "2024-01",
+        "2024-02",
+        "2024-03",
+        "2024-04",
+        "2024-05",
+        "2024-06",
+        "2024-07",
+        "2024-08",
+        "2026-12",
+    ):
         _months(month, month)
     first = datetime.fromisoformat(month + "-01").replace(tzinfo=UTC)
     return int(first.timestamp()), calendar.monthrange(first.year, first.month)[1] * 288

@@ -19,6 +19,22 @@ from research_launch_panel import STEP
 
 
 class EarlierClockTests(unittest.TestCase):
+    def test_holdout_clock_is_separate_from_main_acquisition(self):
+        for y, m, days in (
+            (2023, 11, 30),
+            (2023, 12, 31),
+            (2024, 1, 31),
+            (2024, 2, 29),
+            (2024, 3, 31),
+            (2024, 4, 30),
+            (2024, 5, 31),
+        ):
+            month = f"{y}-{m:02}"
+            first = int(datetime(y, m, 1, tzinfo=UTC).timestamp())
+            self.assertEqual(raw._calendar(month), (first, days * 288))
+            with self.assertRaises(ValueError):
+                raw._months(month, month)
+
     def test_calendar_is_decode_only(self):
         for m, days in ((6, 30), (7, 31), (8, 31)):
             month = f"2024-{m:02}"
@@ -34,7 +50,7 @@ class EarlierClockTests(unittest.TestCase):
             self.assertEqual(values.shape, (1, 9))
         self.assertEqual(raw.MONTHS[0], "2024-09")
         self.assertEqual(raw._calendar("2026-12")[1], 31 * 288)
-        for month in ("2024-05", "2024-6", "2027-01"):
+        for month in ("2023-10", "2024-6", "2027-01"):
             with self.assertRaises(ValueError):
                 raw._calendar(month)
 

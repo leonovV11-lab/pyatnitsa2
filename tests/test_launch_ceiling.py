@@ -7,6 +7,15 @@ from research_launch_paths import BUY, SELL
 
 
 class PortfolioCeiling(unittest.TestCase):
+    def test_buy_probability_has_a_conditional_denominator(self):
+        from research_launch_ceiling import conditional_chance
+
+        r = {"p_positive": "0.15", "p_win_if_filled": "0.6", "p_fill": "0.25"}
+        self.assertEqual(conditional_chance(r), 0.6)
+        self.assertIsNone(conditional_chance({"p_positive": "0.15"}))
+        with self.assertRaises(ValueError):
+            conditional_chance(dict(r, p_fill="0.5"))
+
     def test_optimal_amount_may_be_intermediate(self):
         p = np.array(
             [
