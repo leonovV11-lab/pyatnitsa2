@@ -52,6 +52,13 @@ class Attribution(unittest.TestCase):
         self.assertAlmostEqual(out["difference_others"]["difference"], 0.004)
         self.assertIsNone(contrasts([[]])["mean_signal"])
 
+    def test_empty_weeks_have_no_estimate_of_break_even(self):
+        empty = {"week": "2025-01-13", "begin": 1000, "end": 1000, "positions": 0}
+        result = money([empty], [])
+        self.assertEqual(result["gains_only_hits"], 0)
+        self.assertEqual(result["peak_gains_only"], 0.0)
+        self.assertIsNone(result["break_even_share_by_count"])
+
     def test_accounting_fixed_trades_includes_empty_weeks(self):
         week = {"week": "2025-01-06", "begin": 1000, "end": 1051, "positions": 0}
         empty = {"week": "2025-01-13", "begin": 1051, "end": 1051, "positions": 0}
@@ -66,6 +73,11 @@ class Attribution(unittest.TestCase):
         }
         second = dict(first, asset="BBB", pnl=-9, gross=-7, why="stop")
         result = money([week, empty], [first, second])
+        self.assertAlmostEqual(result["break_even_share_by_count"], 9 / 69)
+        self.assertAlmostEqual(result["peak_gains_only"], 0.06)
+        self.assertEqual(result["gains_only_hits"], 1)
+        self.assertEqual(result["positive_pnl"], 60.0)
+        self.assertEqual(result["nonpositive_pnl"], -9.0)
         self.assertEqual(result["gross_hits"], 1)
         self.assertEqual(result["net_hits"], 1)
         self.assertEqual(result["hits_without_best"], 0)

@@ -24,6 +24,7 @@ from research_launch_paths import (
     OUTSIDE,
     SELL,
     STOP,
+    TAKE,
     TRAIL,
     _first,
 )
@@ -72,11 +73,12 @@ def execution(a, eligible):
     return p, np.where(trade, a[..., 4] * SHARE, 0.0)
 
 
-def paths(a, ref, budget, *, daily=False, clock=TICKS):
+def paths(a, ref, budget, *, daily=False, clock=TICKS, capture=False):
     """Only fills consume the volume in their bar. No such volume is a predictor."""
     end = 289 if daily else len(a) - 9
     if (
-        ref.ndim != 1
+        (capture and daily)
+        or ref.ndim != 1
         or budget.shape != ref.shape
         or a.shape != ((300 if daily else end + 9), len(ref), 9)
         or clock not in (TICKS, tuple(range(0, 1440, 48)))
@@ -97,11 +99,14 @@ def paths(a, ref, budget, *, daily=False, clock=TICKS):
     if daily:
         best = np.maximum.accumulate(np.where(gap, 0.0, close), axis=0)
         trail = (best >= p * (1.03 - EPS)) & (close <= best * (0.9875 + EPS))
-    event = np.minimum(len(close) - 1, _first(gap | stopped | trail))
+    # V17. Observe the close, never the intrabar high. A trigger in bar i
+    # schedules the first sale in i+2, including a full bar after notification.
+    take = close >= p * (1.04 - EPS) if capture else np.zeros_like(stopped)
+    event = np.minimum(len(close) - 1, _first(gap | stopped | trail | take))
     j = np.arange(len(ref))
     why = np.select(
-        [gap[event, j], stopped[event, j], trail[event, j]],
-        [GAP, STOP, TRAIL],
+        [gap[event, j], stopped[event, j], trail[event, j], take[event, j]],
+        [GAP, STOP, TRAIL, TAKE],
         default=LIMIT,
     )
     why = np.where(bought, why, np.where(seen & ~close_enough, OUTSIDE, INACTIVE))
@@ -133,7 +138,7 @@ def paths(a, ref, budget, *, daily=False, clock=TICKS):
     }
 
 
-def prepare(rows, ids, x, *, clock=TICKS):
+def prepare(rows, ids, x, *, clock=TICKS, capture=False):
     pieces = []
     for part in groups(rows["tick"]):
         t = int(rows["tick"][part.start])
@@ -149,7 +154,7 @@ def prepare(rows, ids, x, *, clock=TICKS):
         amount = np.minimum(100.0, 0.001 * h)
         micro = flow(closed)
         future = x[WEEK + t : WEEK + CUT + 9, cols]
-        trial = paths(future, ref, amount, clock=clock)
+        trial = paths(future, ref, amount, clock=clock, capture=capture)
         pieces.append({"flow": micro, "budget": amount, **trial})
     data = {k: np.concatenate([a[k] for a in pieces]) for k in pieces[0]}
     return {**data, "keys": identity(rows), "week": rows["week"]}

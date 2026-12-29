@@ -14,7 +14,7 @@ HOLD = 288
 WINDOW = 300
 BUY = 1.0015 * 1.002
 SELL = 0.9985 * 0.998
-INACTIVE, OUTSIDE, STOP, TRAIL, LIMIT, GAP, LOST, PROTECT = range(8)
+INACTIVE, OUTSIDE, STOP, TRAIL, LIMIT, GAP, LOST, PROTECT, TAKE = range(9)
 REASONS = (
     "inactive",
     "outside",
@@ -24,6 +24,7 @@ REASONS = (
     "gap",
     "writeoff",
     "protect",
+    "take",
 )
 
 

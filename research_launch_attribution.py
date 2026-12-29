@@ -110,7 +110,22 @@ def money(weeks, trades):
         key=lambda r: float(r["pnl"]),
         default=None,
     )
-    result = {
+    # Sensitivities keep the original amounts and each observed week's initial
+    # equity. Removing all losing trades is hindsight, never an entry policy.
+    positive = [float(t["pnl"]) for t in trades if float(t["pnl"]) > 0]
+    nonpositive = [float(t["pnl"]) for t in trades if float(t["pnl"]) <= 0]
+    win = fmean(positive) if positive else None
+    loss = -fmean(nonpositive) if nonpositive else None
+    result: dict[str, Any] = {
+        "positive_pnl": fsum(positive),
+        "nonpositive_pnl": fsum(nonpositive),
+        "mean_win": win,
+        "mean_loss": loss,
+        "break_even_share_by_count": loss / (win + loss)
+        if loss is not None and win is not None
+        else None,
+        "gains_only_hits": 0,
+        "peak_gains_only": 0.0,
         "largest_win": {k: best[k] for k in ("asset", "signal", "pnl")}
         if best
         else None,
@@ -141,6 +156,11 @@ def money(weeks, trades):
             or not isclose(net + costs, gross, abs_tol=1e-7)
         ):
             raise ValueError("fixed-trade attribution does not reconcile")
+        if not a > 0:
+            raise ValueError("nonpositive initial capital")
+        gains = fsum(max(0.0, float(t["pnl"])) for t in batch)
+        result["gains_only_hits"] += int(a + gains >= a * 1.05)
+        result["peak_gains_only"] = max(result["peak_gains_only"], gains / a)
         result["gross_hits"] += int(a + gross >= a * 1.05)
         result["net_hits"] += int(b >= a * 1.05)
         result["gross_losing_weeks"] += int(gross < 0)
@@ -217,6 +237,7 @@ if __name__ == "__main__":
         ("payoff14", [-43, 0, 52, 100]),
         ("clock15", [-43, 0, 52, 100]),
         ("selection16", [-105, 52, 100]),
+        ("capture17", [-105, 52, 100]),
     ):
         for first in spans:
             code = {-105: "H", -43: "G"}.get(first, "standard")

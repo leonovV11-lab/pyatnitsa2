@@ -73,6 +73,23 @@ class IndependentReport(unittest.TestCase):
             expected,
         )
 
+    def test_new_exit_studies_are_not_pooled_or_filtered(self):
+        from research_launch_report import groups
+
+        entries = [
+            (period, folder)
+            for version, period, folder, _ in groups()
+            if version == "V17"
+        ]
+        self.assertEqual(
+            entries,
+            [
+                ("H", "capture17/result_-105"),
+                ("B", "capture17/result_52"),
+                ("C", "capture17/result_100"),
+            ],
+        )
+
     def test_inactive_portfolio_preserved(self):
         d = sequences(np.full(2017, 1000.0), 1)
         self.assertEqual(d["flat_weeks"], 1)

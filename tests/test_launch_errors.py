@@ -25,6 +25,20 @@ class Attribution(unittest.TestCase):
             **kwargs,
         )
 
+    def test_capture_entry_capacity_and_calendar(self):
+        from research_launch_errors import spans_for
+
+        self.assertEqual(spans_for(17, "both"), [52, 100, -105])
+        self.assertEqual(spans_for(15, "both"), [0, 52, 100, -43])
+        self.assertEqual(spans_for(17, "transfer"), [-105])
+        t = self.row(entry_cap=0.12)
+        previous = effects(t)
+        del t["filled_model"]
+        self.assertEqual(previous, effects(t))
+        for amount in (0, -0.01, float("nan")):
+            with self.assertRaises(ValueError):
+                effects({**t, "entry_cap": amount})
+
     def test_cash_bridge_on_gain(self):
         r = effects(self.row())
         self.assertAlmostEqual(r["estimate"], 1.6)

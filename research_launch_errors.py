@@ -1,7 +1,7 @@
-"""Post-protocol accounting of V14 signal errors. No ranking or fitting.
+"""Post-protocol accounting of V14, V15 and V17 signal errors. No ranking or fitting.
 
 Run python research_launch_errors.py ROOT. CSV inputs and outputs are relative to
-payoff14/result_{first}. For each original reserve B, replace the fill estimate
+payoff14, clock15 or capture17/result_{first}. For each original reserve B, replace the fill estimate
 by the fill, then conditional probability by the sign, then the corresponding
 amount by realized PnL. This telescoping identity is order dependent. It is
 descriptive, not a decomposition into independent causal effects.
@@ -42,7 +42,16 @@ def effects(row):
             "net",
         )
     )
-    buy, model, signal = (int(row[k]) for k in ("bought", "filled_model", "signal"))
+    buy, signal = int(row["bought"]), int(row["signal"])
+    if "entry_cap" in row:
+        cap = float(row["entry_cap"])
+        if not isfinite(cap) or cap < 0:
+            raise ValueError("invalid model volume")
+        model = int(cap > 0)
+        if "filled_model" in row:
+            equal(model, int(row["filled_model"]))
+    else:
+        model = int(row["filled_model"])
     if (
         not all(map(isfinite, (b, f, p, g, l, attempt, expected, y, net)))
         or min(f, p, l, attempt) < 0
@@ -55,7 +64,7 @@ def effects(row):
         or model not in (0, 1)
         or signal != 1
         or (not buy and y != 0)
-        or (not model and net != 0)
+        or (not model and (net != 0 or buy))
     ):
         raise ValueError("invalid forecast or outcome")
     before = p * g - (1 - p) * l
@@ -163,7 +172,7 @@ def analyse(path: Path):
     if open_orders or bought or count != summary["coverage"]["forecasts"]:
         raise ValueError("unmatched forecasts and executions")
     total = aggregate(details)
-    equal(total["estimate"], summary["quality"]["signal"]["expected_reserved"])
+    equal(total["estimate"], summary["quality"]["signal"].get("expected_reserved", 0.0))
     equal(total["settled"], account["pnl"])
     equal(total["signals"], account["signals"])
     equal(total["purchases"], account["trades"])
@@ -189,18 +198,26 @@ def analyse(path: Path):
     return total
 
 
+def spans_for(version, series):
+    if version not in (14, 15, 17) or series not in ("both", "standard", "transfer"):
+        raise ValueError("unknown forecast error study")
+    spans = (
+        [] if series == "transfer" else ([52, 100] if version == 17 else [0, 52, 100])
+    )
+    if series != "standard":
+        spans.append(-105 if version == 17 else -43)
+    return spans
+
+
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("root", type=Path)
-    cli.add_argument("--version", type=int, choices=(14, 15), default=14)
+    cli.add_argument("--version", type=int, choices=(14, 15, 17), default=14)
     cli.add_argument(
         "--series", choices=("standard", "transfer", "both"), default="both"
     )
     args = cli.parse_args()
-    folder = args.root / ("clock15" if args.version == 15 else "payoff14")
-    spans = [] if args.series == "transfer" else [0, 52, 100]
-    if args.series != "standard":
-        spans.append(-43)
-    for w in spans:
+    folder = args.root / {14: "payoff14", 15: "clock15", 17: "capture17"}[args.version]
+    for w in spans_for(args.version, args.series):
         a = analyse(folder / f"result_{w}")
         print(w, {k: round(a[k], 2) for k in CASH})
