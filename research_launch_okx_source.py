@@ -58,13 +58,26 @@ class Instrument:
 
     @property
     def first(self):
-        return max(WARM, self.listed // TICK_MS)
+        return first_tick(self, "O")
+
+
+# SPOT snapshot contTdSwTime for all instruments first listed in the
+# observation clock. listTime includes the pre-quote or auction hour.
+CONTINUOUS = {
+    "AERO": (1794402000000, 1794405600000),
+    "CT": (1790758800000, 1790762400000),
+    "STRN": (1796814000000, 1796817600000),
+    "XDP": (1790596800000, 1790600400000),
+}
 
 
 def first_tick(i: Instrument, section: str):
     if section not in RANGES:
         raise ValueError("unregistered OKX packet period")
-    return max(RANGES[section][0], i.listed // TICK_MS)
+    listed, open_ms = CONTINUOUS.get(i.coin, (i.listed, i.listed))
+    if listed != i.listed or open_ms < listed:
+        raise ValueError("listing metadata mismatch")
+    return max(RANGES[section][0], (open_ms + TICK_MS - 1) // TICK_MS)
 
 
 def sha(b: bytes):

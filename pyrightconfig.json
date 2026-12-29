@@ -212,6 +212,7 @@
     "research_launch_okx_paths.py",
     "research_launch_okx_source.py",
     "research_launch_okx_study.py",
+    "research_launch_okx_verify.py",
     "research_launch_day_book.py",
     "research_launch_day_features.py",
     "research_launch_day_input.py",

@@ -23,6 +23,20 @@ from research_launch_okx_source import (
 
 
 class CalendarTest(unittest.TestCase):
+    def test_trades_start_at_continuous_session_not_auction(self):
+        pairs = active()
+        for symbol, section, ts in [
+            ("STRN", "O", 1796817600000),
+            ("AERO", "B", 1794405600000),
+            ("CT", "A", 1790762400000),
+            ("XDP", "A", 1790600400000),
+        ]:
+            self.assertEqual(first_tick(pairs[symbol], section) * 300000, ts)
+        self.assertEqual(pairs["STRN"].first * 300000, 1796817600000)
+        self.assertRaises(
+            ValueError, parameters, pairs["STRN"], 1796817600000 // 300000
+        )
+
     def test_dates_and_incomplete_listings(self):
         self.assertEqual(
             calendar("A"), (WARM - 56 * DAY, origin("2026-10-20"), origin("2026-11-17"))
