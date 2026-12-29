@@ -29,6 +29,31 @@ def response(rows):
 
 
 class SourceTest(unittest.TestCase):
+    def test_unconfirmed_exception_drops_only_exact_row_of_pinned_page(self):
+        from unittest.mock import patch
+
+        import research_launch_okx_source as s
+
+        data = response(
+            [
+                candle(STOP - 1),
+                candle(STOP - 2, **{"8": "0"}),
+                candle(STOP - 3),
+                candle(WARM),
+            ]
+        )
+        i = active()["FLOW"]
+        p = {("FLOW-USDT", STOP): (s.sha(data), (STOP - 2) * TICK_MS)}
+        with patch.object(s, "QUARANTINE", p):
+            slots, _, info = decode(i, prepare(i, [data]))
+            self.assertEqual(slots.tolist(), [0, STOP - WARM - 3, STOP - WARM - 1])
+            self.assertEqual(info["excluded_ms"], [(STOP - 2) * TICK_MS])
+            self.assertRaises(ValueError, decode, i, prepare(i, [data + b" "]))
+            other = active()["BTC"]
+            self.assertRaises(ValueError, decode, other, prepare(other, [data]))
+            p[("FLOW-USDT", STOP)] = (s.sha(data), (STOP - 1) * TICK_MS)
+            self.assertRaises(ValueError, decode, i, prepare(i, [data]))
+
     def test_snapshot_known_before_first_decision(self):
         listing = instruments()
         self.assertEqual(len(listing), 497)

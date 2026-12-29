@@ -147,6 +147,42 @@ def parse(body: bytes, before: int):
     return ids, bars
 
 
+# One incomplete warm-up candle on 2026-11-19. Keep the response verbatim.
+# All other non-final bars remain a hard error. No substitute quote is used.
+QUARANTINE = {
+    ("FLOW-USDT", 5983872): (
+        "1709bbbd3a777c50cca04159358a576bdbe4f7405c2a90bf6a8d96f09b646f71",
+        1795102500000,
+    ),
+}
+
+
+def page(i: Instrument, body: bytes, before: int):
+    pin = QUARANTINE.get((i.symbol, before))
+    omitted = []
+    if pin is not None:
+        if len(body) > MAX_BODY or sha(body) != pin[0]:
+            raise ValueError("re-review changed historical exception")
+        doc = json.loads(body, object_pairs_hook=_object)
+        rows = doc["data"]
+        invalid = [j for j, r in enumerate(rows) if r[8] != "1"]
+        if len(invalid) != 1 or invalid[0] in (0, len(rows) - 1):
+            raise ValueError("wrong number or location of unfinished candles")
+        j = invalid[0]
+        if (
+            int(rows[j][0]) != pin[1]
+            or rows[j][8] != "0"
+            or int(rows[j - 1][0]) != pin[1] + TICK_MS
+            or int(rows[j + 1][0]) != pin[1] - TICK_MS
+        ):
+            raise ValueError("unexpected timestamp of unfinished bar")
+        del rows[j]
+        omitted.append(pin[1])
+        body = json.dumps(doc, separators=(",", ":")).encode()
+    ids, prices = parse(body, before)
+    return ids, prices, omitted
+
+
 def prepare(i: Instrument, pages: list[bytes]):
     if not 0 < len(pages) <= MAX_PAGES or any(
         not 0 < len(p) <= MAX_BODY for p in pages
@@ -175,6 +211,7 @@ def decode(i: Instrument, packet: bytes):
     pages = []
     before = STOP
     series = []
+    excluded = []
     while p < len(raw):
         if before <= i.first or len(pages) >= MAX_PAGES:
             raise ValueError("excess packet history")
@@ -183,8 +220,9 @@ def decode(i: Instrument, packet: bytes):
         if n > MAX_BODY or p + n > len(raw):
             raise ValueError("invalid frame")
         body = raw[p : p + n]
-        ids, bars = parse(body, before)
-        pages.append([before, sha(body), len(ids)])
+        ids, bars, omitted = page(i, body, before)
+        excluded.extend(omitted)
+        pages.append([before, sha(body), len(ids) + len(omitted)])
         before = int(ids[-1])
         mask = ids >= i.first
         series.append((ids[mask], bars[mask]))
@@ -208,5 +246,6 @@ def decode(i: Instrument, packet: bytes):
             "sha256": sha(packet),
             "body": sha(raw),
             "pages": pages,
+            "excluded_ms": excluded,
         },
     )
