@@ -55,6 +55,26 @@ class CashEnvelope(unittest.TestCase):
             self.assertLessEqual(x.pnl[0], bound + 1e-8)
         self.assertEqual(envelope(route, hour * 0, 1000.0), 0)
 
+    def test_prefix_uses_the_same_lot_grid_as_sale_execution(self):
+        # The first (cheap) bar can fill only 50,000 whole lots.
+        # Giving it a fractional lot would force an unwarranted loss and
+        # reduce the apparent maximum attainable on the next (dearer) bar.
+        a = np.ones((36, 1, 9))
+        a[:, 0, :4] = 100_000.0
+        a[:, 0, 4] = 0.1
+        a[30, 0, :4] = 90_000.0
+        a[30, 0, 4] = 0.0500008
+        a[31, 0, :4] = 120_000.0
+        a[31, 0, 4] = 0.05
+        a[:, 0, 5] = a[:, 0, 4] * a[:, 0, 3]
+        a[32:, 0, 4:7] = 0.0
+        route = execution(a, np.array([100_000.0]), BASE)
+        actual = settle(route, np.array([101.0]))
+        self.assertGreater(actual.pnl[0], 4.28)
+        limit = envelope(route, np.array([101_000.0]), 1_100.0)
+        self.assertGreaterEqual(limit, actual.pnl[0])
+        self.assertAlmostEqual(limit, actual.pnl[0], places=7)
+
     def test_replay_same_ideas_in_order(self):
         reserve = np.array([80.0, 100.0, 50.0])
         mask = np.array([1, 0, 1], bool)

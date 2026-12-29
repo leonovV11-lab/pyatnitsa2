@@ -19,7 +19,7 @@ from research_launch_day_model import SLOTS, order
 from research_launch_day_report import _trusted_files, forecasts
 from research_launch_day_source import DAY, SERIES, origin
 from research_launch_day_study import write_rows
-from research_launch_day_trade import BASE, Route, settle
+from research_launch_day_trade import BASE, SCALE, Route, lots, settle
 
 START = 1000.0
 
@@ -103,7 +103,11 @@ def envelope(
         cap = available[ready, None] / unit
         # Selling after the final execution cap contributes -1 per dollar.
         # It can never improve the supremum when smaller purchases are allowed.
-        sold = np.minimum(np.cumsum(z.volume[ready], axis=1), cap)
+        # The sale schedule is compulsory. Rounding capacity the same way
+        # as settle() is essential here: extra capacity at a poor price
+        # can displace a later and more profitable sale.
+        sale_caps = lots(z.volume[ready]) / SCALE
+        sold = np.minimum(np.cumsum(sale_caps, axis=1), cap)
         costs = sold * unit
         widths = np.diff(sold, axis=1, prepend=0.0)
         gain = (widths * (z.prices[ready] * sell - unit)).cumsum(1)
