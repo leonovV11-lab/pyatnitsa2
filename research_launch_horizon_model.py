@@ -45,7 +45,7 @@ def labels(x):
     return market, y, weight
 
 
-def view(x, c, arm):
+def view(x, c, arm, *, clock=TICKS):
     """Strict allow-list. No current or future outcome fields."""
     if int(c["week"]) != int(x["week"]) or str(c["keys"].item()) != str(
         np.asarray(x["parent"]).item()
@@ -57,7 +57,8 @@ def view(x, c, arm):
         not len(t)
         or mask.dtype.kind != "b"
         or mask.sum() != len(t)
-        or not np.isin(t, TICKS).all()
+        or clock not in (TICKS, tuple(range(0, 1440, STEP)))
+        or not np.isin(t, clock).all()
         or np.any(np.diff(t) < 0)
     ):
         raise ValueError("invalid clock")

@@ -86,7 +86,7 @@ def interval(archive, w, weeks=1):
     return names, ids, block[: len(ids)].transpose(1, 0, 2)
 
 
-def sample(w, names, ids, x):
+def sample(w, names, ids, x, *, clock=TICKS):
     if x.shape != (2 * WEEK, len(ids), 9):
         raise ValueError("two chronological weeks required")
     # Match the contiguous time-major arrays used in the original archive.
@@ -95,7 +95,7 @@ def sample(w, names, ids, x):
     chunks = []
     coverage = np.zeros((PER, len(names)), np.uint8)
     tape = {}
-    for t in TICKS:
+    for t in clock:
         past = x[t : t + WEEK].view()
         past.setflags(write=False)
         state = snapshot(past)
@@ -122,7 +122,7 @@ def sample(w, names, ids, x):
         )
     panel = {k: np.concatenate([r[k] for r in chunks]) for k in chunks[0]}
     panel.update(week=np.array(w), names=np.asarray(names))
-    rows = assemble(panel, x, ids, prediction_only=True)
+    rows = assemble(panel, x, ids, prediction_only=True, clock=clock)
     market = np.full((PER, len(tape[0])), np.nan)
     for k, v in tape.items():
         market[k] = v
@@ -133,7 +133,7 @@ def sample(w, names, ids, x):
         "coverage": coverage,
     }
     # Only after freezing the historical inputs do we open the remaining path.
-    data = prepare(rows, ids, x)
+    data = prepare(rows, ids, x, clock=clock)
     early = []
     extra = []
     for part in groups(rows["tick"]):

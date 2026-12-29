@@ -23,7 +23,7 @@ from research_launch_cash_fit import location
 from research_launch_horizon_study import dataset
 from research_launch_metrics import paired
 from research_launch_model import groups
-from research_launch_panel import WEEK, stamp
+from research_launch_panel import WEEK, stamp, weekfile
 from research_launch_paths import BUY, SELL
 from research_launch_study import table
 from research_launch_tail import write
@@ -172,6 +172,16 @@ def attribution(x, attrs):
 
 
 def candidate_paths(root, version, first, stop):
+    if version == 15:
+        from research_launch_clock import read, where
+
+        folder = root / "clock15" / "panel"
+        manifest = "transfer.json" if first == -43 else "standard.json"
+        pins = json.loads((folder / manifest).read_bytes())
+        for w in range(first, stop):
+            x, d, _ = read(folder, w, pins[weekfile(w)])
+            yield w, x, d, where(root, w)
+        return
     if first == -43:
         from research_launch_transfer import fetch
 
@@ -201,9 +211,12 @@ def candidate_paths(root, version, first, stop):
 
 
 def evaluate(root: Path, version, first, stop):
-    base = root / {12: "horizon12", 13: "capacity13", 14: "payoff14"}[version]
+    base = (
+        root
+        / {12: "horizon12", 13: "capacity13", 14: "payoff14", 15: "clock15"}[version]
+    )
     out = base / f"result_{first}"
-    name = {12: "week", 13: "capacity", 14: "payoff"}[version]
+    name = {12: "week", 13: "capacity", 14: "payoff", 15: "frequent"}[version]
     trades, weekly = partition(out, name)
     by_week = defaultdict(list)
     for t in trades:
@@ -336,13 +349,20 @@ def calibration(records):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--version", type=int, choices=(12, 13, 14), required=True)
+    parser.add_argument("--version", type=int, choices=(12, 13, 14, 15), required=True)
+    parser.add_argument(
+        "--series", choices=("standard", "transfer", "both"), default="both"
+    )
     args = parser.parse_args()
     cases = [(0, 52), (52, 100), (100, 103)]
     if args.version == 12:
         cases.append((103, 104))
-    if args.version == 14:
+    if args.series == "transfer":
+        cases = []
+    if args.version in (14, 15) and args.series != "standard":
         cases.append((-43, -31))
+    if not cases:
+        parser.error("no transfer for this version")
     for first, stop in cases:
         result = evaluate(args.root, args.version, first, stop)
         print(first, result["below_goal"])

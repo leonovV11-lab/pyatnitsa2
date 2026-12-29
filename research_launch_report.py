@@ -42,6 +42,7 @@ def groups():
         ("V12", "horizon12", (0, 52, 100, 103)),
         ("V13", "capacity13", (0, 52, 100)),
         ("V14", "payoff14", (-43, 0, 52, 100)),
+        ("V15", "clock15", (-43, 0, 52, 100)),
     ):
         for start in spans:
             code = "F" if model == "V12" and start == 103 else PERIOD[start]
@@ -226,7 +227,9 @@ def inspect(folder, model, code, primary):
     orders = partitions(folder / "orders.csv", allowed)
     trades = partitions(folder / "trades.csv", allowed)
     fills = (
-        partitions(folder / "fills.csv", allowed) if model in ("V13", "V14") else None
+        partitions(folder / "fills.csv", allowed)
+        if model in ("V13", "V14", "V15")
+        else None
     )
     with np.load(folder / "equity.npz", allow_pickle=False) as panels:
         if set(panels.files) != allowed:

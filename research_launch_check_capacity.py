@@ -10,7 +10,7 @@ import numpy as np
 _BUY = 1.0015 * 1.002
 _SELL = 0.9985 * 0.998
 _EPS = 1e-14
-_WEEKLY = tuple(1968 - tick + 9 for tick in range(0, 1153, 288))
+_WEEKLY = tuple(1968 - tick + 9 for tick in range(0, 1440, 48))
 
 
 def _active(row) -> bool:

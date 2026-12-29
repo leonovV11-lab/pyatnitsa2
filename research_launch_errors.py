@@ -192,7 +192,15 @@ def analyse(path: Path):
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("root", type=Path)
+    cli.add_argument("--version", type=int, choices=(14, 15), default=14)
+    cli.add_argument(
+        "--series", choices=("standard", "transfer", "both"), default="both"
+    )
     args = cli.parse_args()
-    for w in (0, 52, 100, -43):
-        a = analyse(args.root / "payoff14" / f"result_{w}")
+    folder = args.root / ("clock15" if args.version == 15 else "payoff14")
+    spans = [] if args.series == "transfer" else [0, 52, 100]
+    if args.series != "standard":
+        spans.append(-43)
+    for w in spans:
+        a = analyse(folder / f"result_{w}")
         print(w, {k: round(a[k], 2) for k in CASH})

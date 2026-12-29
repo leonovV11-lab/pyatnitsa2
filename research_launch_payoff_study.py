@@ -114,7 +114,7 @@ def observations(root, first, stop, marks):
         yield w, x, d, pred["payoff"], standard, cov[np.array(TICKS) // STEP]
 
 
-def actual_orders(x, book, w):
+def actual_orders(x, book, w, *, clock=TICKS):
     signal, bought = signal_flags(book, w, x, x["names"])
     cash = np.zeros(len(signal))
     pnl = np.zeros(len(signal))
@@ -135,7 +135,8 @@ def actual_orders(x, book, w):
     if (
         np.any(signal != (cash > 0))
         or state["positions"]
-        or state["signals"] > 10
+        or state["signals"] > 2 * len(clock)
+        or not np.isin(x["tick"][signal], clock).all()
         or int(signal.sum()) != state["signals"]
         or int(bought.sum()) != state["purchases"]
         or abs(pnl.sum() - state["realized"]) > 1e-7

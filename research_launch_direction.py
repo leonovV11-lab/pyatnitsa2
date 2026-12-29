@@ -29,12 +29,12 @@ def guard(w, provided):
     return list(window(w))
 
 
-def change(ticks, ids, reference, d):
+def change(ticks, ids, reference, d, *, clock=TICKS):
     pos = np.searchsorted(d["ids"], ids)
     np.testing.assert_array_equal(d["ids"][pos], ids)
     y = np.full(len(ticks), np.nan)
     for t in np.unique(ticks):
-        if t not in TICKS:
+        if t not in clock:
             raise ValueError("unexpected time")
         sel = ticks == t
         quotes = d["marks"][t : t + 288, pos[sel]]
@@ -65,7 +65,14 @@ def price(vol, momentum, y, new_vol, new_momentum):
     return result
 
 
-def calculate(root: Path, series):
+def calculate(root: Path, series, version=14):
+    from research_launch_clock import CLOCK, read
+
+    dense = version == 15
+    clock = CLOCK if dense else TICKS
+    destination = root / ("clock15" if dense else "payoff14")
+    extension = root / "clock15" / "panel"
+    extra = json.loads((extension / (series + ".json")).read_bytes()) if dense else {}
     earlier = series == "transfer"
     spans = [(ACTIVE.start, ACTIVE.stop)] if earlier else SPANS
     folder = root / ("holdout13/study" if earlier else "horizon12/panel")
@@ -76,7 +83,7 @@ def calculate(root: Path, series):
         dest = {}
         audit = {}
         for a, b in spans:
-            out = root / "payoff14" / f"result_{a}"
+            out = destination / f"result_{a}"
             out.mkdir(parents=True, exist_ok=True)
             dest[a] = stack.enter_context(compressed(out / "direction.csv.gz"))
             dest[a].writerow(
@@ -95,6 +102,8 @@ def calculate(root: Path, series):
             audit[a] = []
         for w in DAYS if earlier else range(-16, 103):
             rows = fetch(folder, pins, w, "panel") if earlier else get(folder, w, pins)
+            if dense and (w in ACTIVE if earlier else w >= 0):
+                rows = read(extension, w, extra[f"week_{w}.npz"])[0]
             vol = rows["features"][:, COLUMNS.index("vol24h")]
             momentum = rows["features"][:, COLUMNS.index("r4h")]
             a = next((a for a, b in spans if a <= w < b), None)
@@ -111,18 +120,20 @@ def calculate(root: Path, series):
                 rows["asset"],
                 rows["reference"],
                 verified_marks(folder if earlier else location(root, w), w),
+                clock=clock,
             )
-            if earlier:
+            if earlier or (dense and w >= 0):
                 np.testing.assert_allclose(
                     outcome, rows["change24"], equal_nan=True, atol=1e-12, rtol=1e-12
                 )
-            saved[w] = (vol, momentum, outcome)
+            midnight = np.isin(rows["tick"], TICKS)
+            saved[w] = (vol[midnight], momentum[midnight], outcome[midnight])
             saved.pop(w - 27, None)
             if a is None or pred is None:
                 continue
             valid = np.isfinite(outcome)
             audit[a].append(np.column_stack((pred[valid], outcome[valid])))
-            dates = {i: stamp(w, i) for i in TICKS}
+            dates = {i: stamp(w, i) for i in clock}
             for j, t in enumerate(rows["tick"]):
                 dest[a].writerow(
                     [
@@ -138,7 +149,7 @@ def calculate(root: Path, series):
         q = np.concatenate(res)
         y = q[:, 5]
         write(
-            root / "payoff14" / f"result_{a}" / "direction.json",
+            destination / f"result_{a}" / "direction.json",
             {
                 "supplement_only": True,
                 "scored": len(q),
@@ -156,5 +167,6 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("root", type=Path)
     cli.add_argument("--series", choices=("standard", "transfer"), required=True)
+    cli.add_argument("--version", type=int, choices=(14, 15), default=14)
     args = cli.parse_args()
-    calculate(args.root, args.series)
+    calculate(args.root, args.series, args.version)

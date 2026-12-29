@@ -72,14 +72,15 @@ def execution(a, eligible):
     return p, np.where(trade, a[..., 4] * SHARE, 0.0)
 
 
-def paths(a, ref, budget, *, daily=False):
+def paths(a, ref, budget, *, daily=False, clock=TICKS):
     """Only fills consume the volume in their bar. No such volume is a predictor."""
     end = 289 if daily else len(a) - 9
     if (
         ref.ndim != 1
         or budget.shape != ref.shape
         or a.shape != ((300 if daily else end + 9), len(ref), 9)
-        or (not daily and CUT - end not in TICKS)
+        or clock not in (TICKS, tuple(range(0, 1440, 48)))
+        or (not daily and CUT - end not in clock)
         or not np.all(np.isfinite(ref) & (ref > 0) & np.isfinite(budget) & (budget > 0))
     ):
         raise ValueError("invalid path length or budget")
@@ -132,11 +133,11 @@ def paths(a, ref, budget, *, daily=False):
     }
 
 
-def prepare(rows, ids, x):
+def prepare(rows, ids, x, *, clock=TICKS):
     pieces = []
     for part in groups(rows["tick"]):
         t = int(rows["tick"][part.start])
-        if t not in TICKS:
+        if t not in clock:
             raise ValueError("unexpected decision")
         cols = np.searchsorted(ids, rows["asset"][part])
         np.testing.assert_array_equal(ids[cols], rows["asset"][part])
@@ -148,7 +149,7 @@ def prepare(rows, ids, x):
         amount = np.minimum(100.0, 0.001 * h)
         micro = flow(closed)
         future = x[WEEK + t : WEEK + CUT + 9, cols]
-        trial = paths(future, ref, amount)
+        trial = paths(future, ref, amount, clock=clock)
         pieces.append({"flow": micro, "budget": amount, **trial})
     data = {k: np.concatenate([a[k] for a in pieces]) for k in pieces[0]}
     return {**data, "keys": identity(rows), "week": rows["week"]}

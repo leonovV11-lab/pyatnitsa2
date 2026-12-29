@@ -29,6 +29,16 @@ class Direction(unittest.TestCase):
         self.assertTrue(np.isnan(out[0]))
         self.assertEqual(out[1], 1.0)
 
+    def test_intraday_is_opt_in_and_uses_24h_not_midnight(self):
+        from research_launch_clock import CLOCK
+
+        ix = np.array([48])
+        src = {"marks": np.arange(1.0, 2017.0)[:, None], "ids": np.array([0])}
+        with self.assertRaises(ValueError):
+            change(ix, np.array([0]), np.array([48.0]), src)
+        result = change(ix, np.array([0]), np.array([48.0]), src, clock=CLOCK)
+        self.assertAlmostEqual(float(result[0]), 336 / 48 - 1)
+
     def test_whole_previous_week_is_embargoed(self):
         self.assertEqual(guard(52, set(range(25, 51))), list(range(25, 51)))
         with self.assertRaises(ValueError):

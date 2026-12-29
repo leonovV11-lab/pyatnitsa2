@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from research_launch_capacity_fit import checked, join, view_key
-from research_launch_horizon import relative
+from research_launch_horizon import TICKS, relative
 from research_launch_horizon_model import digest, forecast, history, view, window
 from research_launch_model import SETTINGS, groups
 from research_launch_panel import read_npz, safe_npz, weekfile
@@ -44,8 +44,8 @@ def combine(parts):
     return np.column_stack((parts, f * p, f * (p * g - (1.0 - p) * loss)))
 
 
-def predictors(x, c):
-    market, asset = view(x, c, "spot")
+def predictors(x, c, *, clock=TICKS):
+    market, asset = view(x, c, "spot", clock=clock)
     repeats = [s.stop - s.start for s in groups(x["tick"])]
     return np.column_stack((asset, np.repeat(market, repeats, axis=0)))
 
@@ -89,7 +89,7 @@ def tree(x, y, weight, test, binary):
     return model.predict(test, num_threads=2)
 
 
-def predict(w, hist, x, c):
+def predict(w, hist, x, c, *, clock=TICKS):
     span = window(w)
     if (
         set(hist) != set(span)
@@ -101,7 +101,7 @@ def predict(w, hist, x, c):
     a, filled, y, weights = (
         np.concatenate([block[j] for block in samples]) for j in range(4)
     )
-    b = predictors(x, c)
+    b = predictors(x, c, clock=clock)
     pos = filled & (y > 0)
     negative = filled & ~pos
     f = tree(a, filled, weights, b, True)
@@ -132,9 +132,9 @@ def examples(root, series):
         raise ValueError("unknown history")
 
 
-def evaluate_week(w, hist, x, c):
-    """Explicitly remove current targets. Evaluating a new week uses no future exits."""
-    current = {
+def before_decisions(x):
+    """The current test sample has no outcomes or execution prices."""
+    return {
         k: x[k]
         for k in (
             "asset",
@@ -148,6 +148,10 @@ def evaluate_week(w, hist, x, c):
             "select",
         )
     }
+
+
+def evaluate_week(w, hist, x, c):
+    current = before_decisions(x)
     span = window(w)
     previous = {u: hist[u] for u in span}
     predictions = {"payoff": predict(w, previous, current, c)}

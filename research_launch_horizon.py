@@ -158,14 +158,18 @@ def slices(root, first, stop):
             del x
 
 
-def assemble(rows, x, ids, *, prediction_only=False):
+def assemble(rows, x, ids, *, prediction_only=False, clock=TICKS):
+    if clock != TICKS and (
+        not prediction_only or clock != tuple(range(0, DAY * 5, STEP))
+    ):
+        raise ValueError("unexpected horizon clock")
     from research_launch_check_horizon import attempt, clock_features
 
     ref = rows["reference"]
     pieces = []
     for part in groups(rows["tick"]):
         t = int(rows["tick"][part.start])
-        if t not in TICKS:
+        if t not in clock:
             continue
         cols = np.searchsorted(ids, rows["asset"][part])
         np.testing.assert_array_equal(ids[cols], rows["asset"][part])
@@ -226,8 +230,7 @@ def assemble(rows, x, ids, *, prediction_only=False):
     if not pieces:
         raise ValueError("no daily observations")
     obs = inputs(rows)
-    keep = obs["tick"] % DAY == 0
-    keep &= obs["tick"] <= TICKS[-1]
+    keep = np.isin(obs["tick"], clock)
     cut = {k: a[keep] for k, a in obs.items()}
     combined = {k: np.concatenate([part[k] for part in pieces]) for k in pieces[0]}
     if identity(cut) != identity(combined):
