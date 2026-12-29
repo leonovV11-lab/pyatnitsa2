@@ -135,6 +135,10 @@ def parse(body: bytes, before: int):
         or np.any((v == 0) != (q == 0))
     ):
         raise ValueError("invalid price or spot volume")
+    # Allow one 1e-8 USDT reporting unit plus floating-point conversion.
+    eps = 1e-8 + np.spacing(q) * 8
+    if np.any(q < l * v - eps) or np.any(q > h * v + eps):
+        raise ValueError("quote turnover incompatible with OHLC and volume")
     # Only quote value and base amount are supplied. Never infer buy flow
     # or a transaction count from aggregate candles.
     bars = np.full((len(x), 9), np.nan)

@@ -89,6 +89,20 @@ class SourceTest(unittest.TestCase):
             ),
         )
 
+    def test_quote_value_must_be_bounded_by_actual_trades(self):
+        for usd in ("0.01", "15.9", "22.0001", "5000"):
+            self.assertRaises(
+                ValueError,
+                parse,
+                response([candle(START, **{"6": usd, "7": usd})]),
+                START + 1,
+            )
+        ids, _ = parse(
+            response([candle(START, **{"6": "22.000000001", "7": "22.000000001"})]),
+            START + 1,
+        )
+        self.assertEqual(ids[0], START)
+
     def test_zero_volume_has_no_fill_capacity(self):
         _, bars = parse(
             response([candle(START, **{"5": "0", "6": "0", "7": "0"})]), START + 1

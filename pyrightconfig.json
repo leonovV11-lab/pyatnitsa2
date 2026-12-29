@@ -205,6 +205,7 @@
     "research_launch_carry_ticker.py",
     "research_launch_okx_book.py",
     "research_launch_okx_capture.py",
+    "research_launch_okx_checks.py",
     "research_launch_okx_fills.py",
     "research_launch_okx_model.py",
     "research_launch_okx_paths.py",
