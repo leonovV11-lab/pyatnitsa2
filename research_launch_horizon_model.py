@@ -78,7 +78,7 @@ def view(x, c, arm):
     return mat, local
 
 
-def forecast(w, hist, x, c):
+def forecast(w, hist, x, c, *, spot_only=False):
     span = window(w)
     if (
         set(hist) != set(span)
@@ -90,7 +90,7 @@ def forecast(w, hist, x, c):
     targets = [labels(r) for r, _ in batch]
     base, y, weight = (np.concatenate([a[i] for a in targets]) for i in range(3))
     results = {}
-    for name in ("spot",) if w == 103 else ARMS:
+    for name in ("spot",) if w == 103 or spot_only else ARMS:
         current, coins = view(x, c, name)
         features = [view(r, z, name) for r, z in batch]
         market, local = (np.concatenate([a[i] for a in features]) for i in range(2))

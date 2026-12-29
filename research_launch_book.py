@@ -259,47 +259,51 @@ class Account:
         return week
 
     def totals(self):
-        if (
-            self.next_week != self.stop
-            or self.held
-            or len(self.curve) != 1 + self.end - self.first * WEEK
-        ):
-            raise ValueError("incomplete account")
-        curve = np.array(self.curve)
-        returns = np.array([w["return"] for w in self.weeks])
-        costs = {
-            k: sum(t[k] for t in self.trades)
-            for k in ("gross", "fees", "impact", "pnl")
-        }
-        if not isclose(
-            self.cash, STARTING_CASH + costs["pnl"], abs_tol=1e-7
-        ) or not isclose(
-            self.cash, STARTING_CASH * float(np.prod(1 + returns)), abs_tol=1e-7
-        ):
-            raise ArithmeticError("cash or week mismatch")
-        return {
-            **costs,
-            "weeks": len(self.weeks) if self.days == 7 else 0,
-            "final": self.cash,
-            "return": self.cash / STARTING_CASH - 1,
-            "signals": len(self.orders),
-            "trades": len(self.trades),
-            "winning_trades": sum(t["pnl"] > 0 for t in self.trades),
-            "profitable_weeks": int((returns > 0).sum()) if self.days == 7 else 0,
-            "target_weeks": sum(t["reached"] for t in self.weeks),
-            "fixed_target_weeks": sum(t["fixed_reached"] for t in self.weeks),
-            "empty_weeks": sum(t["purchases"] == 0 for t in self.weeks)
-            if self.days == 7
-            else 0,
-            "flat_weeks": int((returns == 0).sum()) if self.days == 7 else 0,
-            "best": float(returns.max()),
-            "worst": float(returns.min()),
-            "median": float(np.median(returns)),
-            "mean": float(returns.mean()),
-            "drawdown": float(np.min(curve / np.maximum.accumulate(curve) - 1)),
-            "peak_slots": self.peak_slots,
-            "min_cash": self.min_cash,
-            "mean_exposure": self.exposure / (len(curve) - 1),
-            "stale_marks": self.stale_marks,
-            "skips": dict(self.reasons),
-        }
+        return account_totals(self)
+
+
+def account_totals(account):
+    """Check cash and compounded returns for any settled historical ledger."""
+    if (
+        account.next_week != account.stop
+        or account.held
+        or len(account.curve) != 1 + account.end - account.first * WEEK
+    ):
+        raise ValueError("incomplete account")
+    curve = np.array(account.curve)
+    returns = np.array([w["return"] for w in account.weeks])
+    costs = {
+        k: sum(t[k] for t in account.trades) for k in ("gross", "fees", "impact", "pnl")
+    }
+    if not isclose(
+        account.cash, STARTING_CASH + costs["pnl"], abs_tol=1e-7
+    ) or not isclose(
+        account.cash, STARTING_CASH * float(np.prod(1 + returns)), abs_tol=1e-7
+    ):
+        raise ArithmeticError("cash or week mismatch")
+    return {
+        **costs,
+        "weeks": len(account.weeks) if account.days == 7 else 0,
+        "final": account.cash,
+        "return": account.cash / STARTING_CASH - 1,
+        "signals": len(account.orders),
+        "trades": len(account.trades),
+        "winning_trades": sum(t["pnl"] > 0 for t in account.trades),
+        "profitable_weeks": int((returns > 0).sum()) if account.days == 7 else 0,
+        "target_weeks": sum(t["reached"] for t in account.weeks),
+        "fixed_target_weeks": sum(t["fixed_reached"] for t in account.weeks),
+        "empty_weeks": sum(t["purchases"] == 0 for t in account.weeks)
+        if account.days == 7
+        else 0,
+        "flat_weeks": int((returns == 0).sum()) if account.days == 7 else 0,
+        "best": float(returns.max()),
+        "worst": float(returns.min()),
+        "median": float(np.median(returns)),
+        "mean": float(returns.mean()),
+        "drawdown": float(np.min(curve / np.maximum.accumulate(curve) - 1)),
+        "peak_slots": account.peak_slots,
+        "min_cash": account.min_cash,
+        "mean_exposure": account.exposure / (len(curve) - 1),
+        "stale_marks": account.stale_marks,
+        "skips": dict(account.reasons),
+    }
