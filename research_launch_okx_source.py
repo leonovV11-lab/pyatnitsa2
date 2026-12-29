@@ -19,13 +19,18 @@ from pathlib import Path
 import numpy as np
 
 from research_crossspot_data import _object, _read
-from research_launch_day_source import origin
+from research_launch_day_source import DAY, origin
 from research_launch_holdout_data import _file
 
 START = origin("2026-12-15")
 STOP = origin("2026-12-29")
 WARM = START - 697 * 12
 TICK_MS = 300_000
+RANGES = {
+    "O": (WARM, STOP),
+    "A": (WARM - 56 * DAY, WARM - 28 * DAY),
+    "B": (WARM - 28 * DAY, WARM),
+}
 # Quotes, cash substitutes and the BRL instrument are excluded by name.
 FIAT = frozenset(
     ["BRL1", "AUDM", "PYUSD", "RLUSD", "USAT", "USDC", "USD1", "USDS", "USDG"]
@@ -54,6 +59,12 @@ class Instrument:
     @property
     def first(self):
         return max(WARM, self.listed // TICK_MS)
+
+
+def first_tick(i: Instrument, section: str):
+    if section not in RANGES:
+        raise ValueError("unregistered OKX packet period")
+    return max(RANGES[section][0], i.listed // TICK_MS)
 
 
 def sha(b: bytes):
@@ -194,7 +205,11 @@ def prepare(i: Instrument, pages: list[bytes]):
     return gzip.compress(raw, compresslevel=5, mtime=0)
 
 
-def decode(i: Instrument, packet: bytes):
+def decode(i: Instrument, packet: bytes, section: str = "O"):
+    first = first_tick(i, section)
+    begin, stop = RANGES[section]
+    if first >= stop:
+        raise ValueError("symbol not listed in this part")
     if not 0 < len(packet) <= MAX_PACKED:
         raise ValueError("invalid packet length")
     obj = zlib.decompressobj(31)
@@ -209,11 +224,11 @@ def decode(i: Instrument, packet: bytes):
         raise ValueError("unexpected or truncated packet")
     p = len(header)
     pages = []
-    before = STOP
+    before = stop
     series = []
     excluded = []
     while p < len(raw):
-        if before <= i.first or len(pages) >= MAX_PAGES:
+        if before <= first or len(pages) >= MAX_PAGES:
             raise ValueError("excess packet history")
         n = int.from_bytes(raw[p : p + 4], "big")
         p += 4
@@ -224,24 +239,24 @@ def decode(i: Instrument, packet: bytes):
         excluded.extend(omitted)
         pages.append([before, sha(body), len(ids) + len(omitted)])
         before = int(ids[-1])
-        mask = ids >= i.first
+        mask = ids >= first
         series.append((ids[mask], bars[mask]))
         p += n
-    if before > i.first or not series:
+    if before > first or not series:
         raise ValueError("insufficient history")
-    slots = np.concatenate([r[0] for r in series])[::-1] - WARM
+    slots = np.concatenate([r[0] for r in series])[::-1] - begin
     quotes = np.concatenate([r[1] for r in series])[::-1]
-    if not len(slots) or np.any(np.diff(slots) <= 0) or slots[-1] >= STOP - WARM:
+    if not len(slots) or np.any(np.diff(slots) <= 0) or slots[-1] >= stop - begin:
         raise ValueError("invalid clock")
     return (
         slots,
         quotes,
         {
             "symbol": i.symbol,
-            "first": i.first,
-            "stop": STOP,
+            "first": first,
+            "stop": stop,
             "rows": len(slots),
-            "missing": STOP - i.first - len(slots),
+            "missing": stop - first - len(slots),
             "inactive": int((quotes[:, 6] == 0).sum()),
             "sha256": sha(packet),
             "body": sha(raw),

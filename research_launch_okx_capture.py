@@ -28,11 +28,12 @@ from research_launch_okx_source import (
     MAX_PACKED,
     MAX_PAGES,
     PIN,
-    STOP,
+    RANGES,
     TICK_MS,
     Instrument,
     active,
     decode,
+    first_tick,
     page,
     prepare,
 )
@@ -46,8 +47,8 @@ def name(i: Instrument):
     return "5m-" + i.symbol + ".gz"
 
 
-def parameters(i: Instrument, before: int):
-    if not i.first < before <= STOP:
+def parameters(i: Instrument, before: int, section: str = "O"):
+    if not first_tick(i, section) < before <= RANGES[section][1]:
         raise ValueError("out of range")
     return {
         "instId": i.symbol,
@@ -60,7 +61,10 @@ def parameters(i: Instrument, before: int):
 class Reader:
     """Use a shared conservative rate limit and one session per worker."""
 
-    def __init__(self):
+    def __init__(self, section: str = "O"):
+        if section not in RANGES:
+            raise ValueError("unregistered OKX request")
+        self.section = section
         self.lock = threading.Lock()
         self.next = 0.0
         self.local = threading.local()
@@ -81,7 +85,7 @@ class Reader:
             self.stop.wait(delay)
 
     def read(self, i: Instrument, before: int):
-        params = parameters(i, before)
+        params = parameters(i, before, self.section)
         if self.pairs.get(i.coin) != i:
             raise ValueError("not in historical universe")
         if not hasattr(self.local, "client"):
@@ -136,11 +140,14 @@ class Reader:
         raise RuntimeError("public request limit reached")
 
 
-def capture(root: Path, i: Instrument, reader: Reader | None):
+def capture(root: Path, i: Instrument, reader: Reader | None, section: str = "O"):
+    first = first_tick(i, section)
+    if first >= RANGES[section][1]:
+        raise ValueError("not listed")
     path = _file(_root(root, name(i)))
     if path.exists():
         try:
-            return decode(i, _read(path, MAX_PACKED))[2]
+            return decode(i, _read(path, MAX_PACKED), section)[2]
         except zlib.error as exc:
             raise ValueError("damaged historical packet") from exc
     if reader is None:
@@ -148,16 +155,16 @@ def capture(root: Path, i: Instrument, reader: Reader | None):
     if shutil.disk_usage(root).free < 600_000_000:
         raise OSError("disk reserve reached")
     pages = []
-    before = STOP
+    before = RANGES[section][1]
     for _ in range(MAX_PAGES):
-        if before <= i.first:
+        if before <= first:
             break
         response = reader.read(i, before)
         ids, _, _ = page(i, response, before)
         before = int(ids[-1])
         pages.append(response)
     data = prepare(i, pages)
-    receipt = decode(i, data)[2]
+    receipt = decode(i, data, section)[2]
     with path.open("xb") as f:
         f.write(data)
     if _read(path, MAX_PACKED) != data:
@@ -165,17 +172,21 @@ def capture(root: Path, i: Instrument, reader: Reader | None):
     return receipt
 
 
-def run(root: Path, fetch: bool = False, workers: int = 4):
+def run(root: Path, fetch: bool = False, workers: int = 4, section: str = "O"):
     if not 1 <= workers <= 6:
         raise ValueError("invalid worker count")
     _root(root.parent, root.name)
     if fetch:
         root.mkdir(exist_ok=True, parents=True)
-    reader = Reader() if fetch else None
+    reader = Reader(section) if fetch else None
     report = {}
     failures = []
     with ThreadPoolExecutor(workers) as pool:
-        futures = {pool.submit(capture, root, i, reader): i for i in active().values()}
+        futures = {
+            pool.submit(capture, root, i, reader, section): i
+            for i in active().values()
+            if first_tick(i, section) < RANGES[section][1]
+        }
         for f in as_completed(futures):
             i = futures[f]
             try:
