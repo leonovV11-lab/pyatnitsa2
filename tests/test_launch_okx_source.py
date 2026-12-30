@@ -65,7 +65,14 @@ class SourceTest(unittest.TestCase):
         import research_launch_okx_source as source
 
         no_data = b'{"code":"0","data":[],"msg":""}'
-        self.assertEqual(len(source.ARCHIVE_START), 14)
+        confirmed = {
+            ("S22W", "GALFT"): 5519892,
+        }
+        self.assertEqual(
+            {k: t for k, t in source.ARCHIVE_START.items() if k[0].startswith("S")},
+            confirmed,
+        )
+        self.assertEqual(len(source.ARCHIVE_START), 14 + len(confirmed))
         for (label, coin), tick in source.ARCHIVE_START.items():
             i = active()[coin]
             self.assertGreater(tick, source.first_tick(i, label))

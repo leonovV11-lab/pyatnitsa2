@@ -261,11 +261,12 @@ def prepare(i: Instrument, pages: list[bytes]):
     return gzip.compress(raw, compresslevel=5, mtime=0)
 
 
-# For these 2021 listings OKX ends the backwards scan with a final empty
+# For these historical listings OKX ends the backwards scan with a final empty
 # response. These are the first *returned* ticks, not revised listing times.
 # Retain the empty frame and count the earlier gap as missing. An empty
 # response anywhere else, or without a previous valid page, remains fatal.
 ARCHIVE_START = {
+    ("S22W", "GALFT"): 5519892,
     ("Q9", "AGLD"): 5435532,
     ("Q9", "DYDX"): 5437049,
     ("Q9", "GALA"): 5441016,
