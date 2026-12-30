@@ -197,6 +197,8 @@
     "research_launch_carry_market.py",
     "research_launch_carry_pause.py",
     "research_launch_carry_quality.py",
+    "research_launch_barrier_capacity.py",
+    "research_launch_barrier_ceiling.py",
     "research_launch_barrier_event.py",
     "research_launch_barrier_fit.py",
     "research_launch_barrier_paths.py",
