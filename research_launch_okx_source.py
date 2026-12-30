@@ -29,6 +29,10 @@ TICK_MS = 300_000
 RANGES = {
     "O": (WARM, STOP),
     # Additional, predeclared V21 packets. No extensions of V20's clock.
+    # Earlier V22 development-independent calendar, through 19 September.
+    "T7": (origin("2026-08-01") - 697 * 12, origin("2026-08-01")),
+    "T8": (origin("2026-08-01"), origin("2026-09-01")),
+    "T9": (origin("2026-09-01"), origin("2026-09-20")),
     "Q9": (origin("2021-09-01"), origin("2021-10-01")),
     "Q10": (origin("2021-10-01"), origin("2021-11-01")),
     "Q11": (origin("2021-11-01"), origin("2021-12-01")),
@@ -70,6 +74,13 @@ class Instrument:
 # SPOT snapshot contTdSwTime for all instruments first listed in the
 # observation clock. listTime includes the pre-quote or auction hour.
 CONTINUOUS = {
+    "AEON": (1785146400000, 1785150000000),
+    "CP": (1788355800000, 1788359400000),
+    "DOS": (1786611600000, 1786615200000),
+    "GRVT": (1785416400000, 1785420000000),
+    "PONS": (1789479000000, 1789482600000),
+    "SLX": (1783681200000, 1783684800000),
+    "VVV": (1789477200000, 1789480800000),
     "AERO": (1794402000000, 1794405600000),
     "CT": (1790758800000, 1790762400000),
     "STRN": (1796814000000, 1796817600000),
