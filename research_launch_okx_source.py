@@ -28,6 +28,17 @@ WARM = START - 697 * 12
 TICK_MS = 300_000
 RANGES = {
     "O": (WARM, STOP),
+    # V24 pre-registered, market-wide retrospective summer packets.
+    **{
+        f"S{year % 100}{tag}": (a, b)
+        for year in (2022, 2023, 2024)
+        for t in (origin(f"{year}-07-21"),)
+        for tag, a, b in (
+            ("W", t - 697 * 12, t),
+            ("A", t, t + 31 * DAY),
+            ("B", t + 31 * DAY, t + 50 * DAY),
+        )
+    },
     # Additional, predeclared V21 packets. No extensions of V20's clock.
     # Earlier V22 development-independent calendar, through 19 September.
     "T7": (origin("2026-08-01") - 697 * 12, origin("2026-08-01")),
@@ -74,6 +85,11 @@ class Instrument:
 # SPOT snapshot contTdSwTime for all instruments first listed in the
 # observation clock. listTime includes the pre-quote or auction hour.
 CONTINUOUS = {
+    "ARKM": (1723698000000, 1723701600000),
+    "BOME": (1723712400000, 1723716000000),
+    "DOGS": (1724670000000, 1724673600000),
+    "PIXEL": (1723705200000, 1723708800000),
+    "POL": (1725451200000, 1725454800000),
     "AEON": (1785146400000, 1785150000000),
     "CP": (1788355800000, 1788359400000),
     "DOS": (1786611600000, 1786615200000),
