@@ -207,6 +207,7 @@
     "research_launch_flow_history.py",
     "research_launch_flow_study.py",
     "research_launch_flow_tape.py",
+    "research_launch_flow_verify.py",
     "research_launch_okx_book.py",
     "research_launch_okx_capture.py",
     "research_launch_okx_checks.py",
