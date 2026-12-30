@@ -202,6 +202,8 @@
     "research_launch_barrier_paths.py",
     "research_launch_barrier_rates.py",
     "research_launch_barrier_scores.py",
+    "research_launch_barrier_study.py",
+    "research_launch_barrier_verify.py",
     "research_launch_carry_rank.py",
     "research_launch_carry_report.py",
     "research_launch_carry_robust.py",
