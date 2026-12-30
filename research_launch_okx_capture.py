@@ -34,6 +34,7 @@ from research_launch_okx_source import (
     active,
     decode,
     first_tick,
+    known_end,
     page,
     prepare,
 )
@@ -173,6 +174,9 @@ def capture(root: Path, i: Instrument, reader: Reader | None, section: str = "O"
         if before <= first:
             break
         response = reader.read(i, before)
+        if pages and known_end(i, section, before, response):
+            pages.append(response)
+            break
         ids, _, _ = page(i, response, before)
         before = int(ids[-1])
         pages.append(response)

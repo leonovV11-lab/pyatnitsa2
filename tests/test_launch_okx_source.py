@@ -29,6 +29,51 @@ def response(rows):
 
 
 class SourceTest(unittest.TestCase):
+    def test_tape_ends_are_explicit_and_calendar_gaps_remain(self):
+        from research_launch_okx_source import RANGES, first_tick
+
+        no_data = b'{"code":"0","data":[],"msg":""}'
+        i = active()["AGLD"]
+        first = first_tick(i, "Q9")
+        stop = RANGES["Q9"][1]
+        raw = response([candle(stop - 1), candle(5435532)])
+        slots, _, receipt = decode(i, prepare(i, [raw, no_data]), "Q9")
+        self.assertEqual(len(slots), 2)
+        self.assertEqual(receipt["missing"], stop - first - 2)
+        self.assertEqual(
+            receipt["pages"][-1],
+            [
+                5435532,
+                "fc24d69479edbb84f22c7d5bd4525349734056ad3baf7a5adf7e553f68c06a3a",
+                0,
+            ],
+        )
+        self.assertEqual(receipt["no_earlier_data"], 5435532)
+        for pages in (
+            [raw],
+            [no_data],
+            [raw, no_data + b" "],
+            [raw, no_data, no_data],
+            [response([candle(5435533)]), no_data],
+        ):
+            self.assertRaises(ValueError, decode, i, prepare(i, list(pages)), "Q9")
+        j = active()["BTC"]
+        self.assertRaises(ValueError, decode, j, prepare(j, [raw, no_data]), "Q9")
+        self.assertRaises(ValueError, parse, no_data, 5435532)
+
+    def test_checked_clock_gaps_apply_only_to_the_reviewed_instruments(self):
+        import research_launch_okx_source as source
+
+        no_data = b'{"code":"0","data":[],"msg":""}'
+        self.assertEqual(len(source.ARCHIVE_START), 14)
+        for (label, coin), tick in source.ARCHIVE_START.items():
+            i = active()[coin]
+            self.assertGreater(tick, source.first_tick(i, label))
+            self.assertTrue(source.known_end(i, label, tick, no_data))
+            self.assertFalse(source.known_end(i, label, tick - 1, no_data))
+            self.assertFalse(source.known_end(i, "O", tick, no_data))
+            self.assertFalse(source.known_end(i, label, tick, no_data + b" "))
+
     def test_unconfirmed_exception_drops_only_exact_row_of_pinned_page(self):
         from unittest.mock import patch
 

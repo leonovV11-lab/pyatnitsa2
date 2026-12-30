@@ -234,6 +234,35 @@ def prepare(i: Instrument, pages: list[bytes]):
     return gzip.compress(raw, compresslevel=5, mtime=0)
 
 
+# For these 2021 listings OKX ends the backwards scan with a final empty
+# response. These are the first *returned* ticks, not revised listing times.
+# Retain the empty frame and count the earlier gap as missing. An empty
+# response anywhere else, or without a previous valid page, remains fatal.
+ARCHIVE_START = {
+    ("Q9", "AGLD"): 5435532,
+    ("Q9", "DYDX"): 5437049,
+    ("Q9", "GALA"): 5441016,
+    ("Q9", "ILV"): 5436696,
+    ("Q11", "CVX"): 5459724,
+    ("Q11", "ENS"): 5454732,
+    ("Q11", "IMX"): 5453724,
+    ("Q11", "NFT"): 5455416,
+    ("Q11", "PEOPLE"): 5459736,
+    ("Q12", "AR"): 5467824,
+    ("Q12", "BICO"): 5461212,
+    ("Q12", "RAY"): 5465784,
+    ("Q12", "WIN"): 5461450,
+    ("Q12", "WOO"): 5465208,
+}
+
+
+def known_end(i: Instrument, section: str, before: int, raw: bytes):
+    return (
+        ARCHIVE_START.get((section, i.coin)) == before
+        and raw == b'{"code":"0","data":[],"msg":""}'
+    )
+
+
 def decode(i: Instrument, packet: bytes, section: str = "O"):
     first = first_tick(i, section)
     begin, stop = RANGES[section]
@@ -256,6 +285,7 @@ def decode(i: Instrument, packet: bytes, section: str = "O"):
     before = stop
     series = []
     excluded = []
+    final_frame = {}
     while p < len(raw):
         if before <= first or len(pages) >= MAX_PAGES:
             raise ValueError("excess packet history")
@@ -264,6 +294,12 @@ def decode(i: Instrument, packet: bytes, section: str = "O"):
         if n > MAX_BODY or p + n > len(raw):
             raise ValueError("invalid frame")
         body = raw[p : p + n]
+        if series and known_end(i, section, before, body):
+            if p + n != len(raw):
+                raise ValueError("data after end of history")
+            pages.append([before, sha(body), 0])
+            final_frame["no_earlier_data"] = before
+            break
         ids, bars, omitted = page(i, body, before)
         excluded.extend(omitted)
         pages.append([before, sha(body), len(ids) + len(omitted)])
@@ -271,7 +307,7 @@ def decode(i: Instrument, packet: bytes, section: str = "O"):
         mask = ids >= first
         series.append((ids[mask], bars[mask]))
         p += n
-    if before > first or not series:
+    if (before > first and not final_frame) or not series:
         raise ValueError("insufficient history")
     slots = np.concatenate([r[0] for r in series])[::-1] - begin
     quotes = np.concatenate([r[1] for r in series])[::-1]
@@ -291,5 +327,6 @@ def decode(i: Instrument, packet: bytes, section: str = "O"):
             "body": sha(raw),
             "pages": pages,
             "excluded_ms": excluded,
+            **final_frame,
         },
     )
