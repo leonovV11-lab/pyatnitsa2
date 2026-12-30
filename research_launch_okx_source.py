@@ -28,6 +28,12 @@ WARM = START - 697 * 12
 TICK_MS = 300_000
 RANGES = {
     "O": (WARM, STOP),
+    # Additional, predeclared V21 packets. No extensions of V20's clock.
+    "Q9": (origin("2021-09-01"), origin("2021-10-01")),
+    "Q10": (origin("2021-10-01"), origin("2021-11-01")),
+    "Q11": (origin("2021-11-01"), origin("2021-12-01")),
+    "Q12": (origin("2021-12-01"), origin("2022-01-01")),
+    "U": (STOP, STOP + DAY),
     "A": (WARM - 56 * DAY, WARM - 28 * DAY),
     "B": (WARM - 28 * DAY, WARM),
 }
