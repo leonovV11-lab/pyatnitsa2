@@ -20,6 +20,19 @@ def path():
 
 
 class Outcomes(unittest.TestCase):
+    def test_exact_boundary_keeps_tick_above_out(self):
+        for dist, threshold in ((0.015, 1.11305), (0.08, 1.0396)):
+            for price, expected in (
+                (threshold, 4),
+                (threshold + 0.00001, TIME_EXIT),
+                (threshold - 0.00001, 4),
+            ):
+                z = path()
+                z[2] = bar(1.13)
+                z[3] = bar(price)
+                z[4:] = bar(1.13)
+                self.assertEqual(trial(G, 1.0, dist, 100.0, z).trigger, expected)
+
     def test_trailing_exit_has_full_wait_and_does_not_see_later_high(self):
         z = path()
         z[4] = bar(1.1)

@@ -12,7 +12,7 @@ import numpy as np
 
 from research_launch_adaptive_features import LIFE, TIME_EXIT, View
 from research_launch_day_trade import BASE
-from research_launch_okx_fills import Grid, purchase, sell
+from research_launch_okx_fills import Grid, dec, purchase, sell
 
 
 @dataclass(frozen=True)
@@ -38,6 +38,14 @@ class Observation:
     paid_end: np.ndarray
 
 
+def stop_touched(last: float, peak: float, distance: float):
+    """Avoid a one-ULP false negative on the displayed stop price."""
+    threshold = peak * (1.0 - distance)
+    if abs(last - threshold) > 1e-14 * peak:
+        return last < threshold
+    return dec(last) <= dec(peak) * (1 - dec(distance))
+
+
 def trial(grid: Grid, ref: float, distance: float, budget: float, bars: np.ndarray):
     if bars.shape != (LIFE, 7) or not 0 < distance < 1 or budget <= 0:
         raise ValueError("invalid completed path")
@@ -48,8 +56,11 @@ def trial(grid: Grid, ref: float, distance: float, budget: float, bars: np.ndarr
     prices = bars[n:TIME_EXIT, 3]
     available = bars[n:TIME_EXIT, 6] > 0
     peak = np.maximum.accumulate(np.where(available, prices, -np.inf))
-    breach = np.flatnonzero(available & (prices <= peak * (1 - distance)))
-    signal = n + int(breach[0]) + 1 if breach.size else TIME_EXIT
+    near = np.flatnonzero(available & (prices <= peak * (1 - distance + 1e-14)))
+    signal = next(
+        (n + int(j) + 1 for j in near if stop_touched(prices[j], peak[j], distance)),
+        TIME_EXIT,
+    )
     left = entry.steps
     last = -1
     cash = entry.cash
