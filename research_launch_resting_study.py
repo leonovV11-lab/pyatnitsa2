@@ -33,6 +33,7 @@ from research_launch_okx_fills import purchase
 from research_launch_okx_source import active, sha
 from research_launch_panel import safe_npz
 from research_launch_resilience_book import decisions, restrict, validate
+from research_launch_resilience_history import SERIES as PLAN_SERIES
 from research_launch_resilience_history import calendar, panels
 from research_launch_resilience_study import TABLES
 from research_launch_resting_book import ARMS, Resting, acquire
@@ -79,7 +80,7 @@ DIAGNOSTICS = (
 
 
 def load_plan(folder: Path, series: str, pin: str):
-    require(series in SERIES, "unregistered period")
+    require(series in PLAN_SERIES, "unregistered period")
     _, start, stop = calendar(series)
     raw = _read(_file(_root(folder, "summary.json")), 200000)
     require(sha(raw) == pin, "wrong previous study")

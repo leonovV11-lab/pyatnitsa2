@@ -212,6 +212,7 @@
     "research_launch_resilience_observed.py",
     "research_launch_resilience_study.py",
     "research_launch_resting_book.py",
+    "research_launch_resting_capacity.py",
     "research_launch_resting_study.py",
     "research_launch_resting_tape.py",
     "research_launch_carry_rank.py",

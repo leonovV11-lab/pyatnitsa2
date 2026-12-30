@@ -90,10 +90,28 @@ def ceilings(a: np.ndarray, g: Grid, t: int, price: float, limit: float, asset: 
     ask = g.tick * (ref * BUY / g.tick).to_integral_value(rounding=ROUND_CEILING)
     if float(ask) != entry.price:
         raise ArithmeticError("unexpected price")
+    return post_entry(a, g, t, ask, entry.steps, asset)
+
+
+def post_entry(a: np.ndarray, g: Grid, t: int, ask: Decimal, steps: int, asset: int):
+    """Optimistic sale path shared by the two offline capacity checks."""
+    if (
+        t < 0
+        or t % STEP
+        or t >= len(a) - HOUR
+        or len(a) % DAY
+        or a.shape != (len(a), 7)
+        or not ask.is_finite()
+        or ask <= 0
+        or steps <= 0
+        or asset < 0
+    ):
+        raise ValueError("invalid entry for exit bound")
+    bought = t + BASE.lag
     basis = ask * g.lot / KEEP
     tail = g.minimum - 1
-    left = entry.steps + tail
-    earliest = signal(a, t, entry.price) + BASE.lag
+    left = steps + tail
+    earliest = signal(a, t, float(ask)) + BASE.lag
     begin = t
     arcs = []
     while left >= g.minimum and begin < len(a):
