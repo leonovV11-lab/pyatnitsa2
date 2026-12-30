@@ -206,6 +206,8 @@
     "research_launch_barrier_scores.py",
     "research_launch_barrier_study.py",
     "research_launch_barrier_verify.py",
+    "research_launch_resilience_book.py",
+    "research_launch_resilience_fit.py",
     "research_launch_resilience_history.py",
     "research_launch_resilience_observed.py",
     "research_launch_carry_rank.py",
