@@ -85,8 +85,21 @@ class Reader:
             self.stop.wait(delay)
 
     def read(self, i: Instrument, before: int):
-        params = parameters(i, before, self.section)
-        if self.pairs.get(i.coin) != i:
+        return self._read_public(i, parameters(i, before, self.section))
+
+    def _read_public(self, i: Instrument, params: dict[str, str]) -> bytes:
+        if (
+            self.pairs.get(i.coin) != i
+            or set(params) != {"instId", "after", "bar", "limit"}
+            or params.get("instId") != i.symbol
+            or params.get("bar") not in ("1m", "5m")
+            or not params["after"].isdigit()
+            or not params["limit"].isdigit()
+            or not 1 <= int(params["limit"]) <= 300
+            or not first_tick(i, self.section) * TICK_MS
+            < int(params["after"])
+            <= RANGES[self.section][1] * TICK_MS
+        ):
             raise ValueError("not in historical universe")
         if not hasattr(self.local, "client"):
             client = requests.Session()

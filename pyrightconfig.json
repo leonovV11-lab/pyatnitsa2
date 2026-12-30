@@ -208,6 +208,7 @@
     "research_launch_okx_checks.py",
     "research_launch_okx_earlier.py",
     "research_launch_okx_fills.py",
+    "research_launch_okx_minutes.py",
     "research_launch_okx_model.py",
     "research_launch_okx_paths.py",
     "research_launch_okx_source.py",

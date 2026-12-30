@@ -121,7 +121,13 @@ def active():
 
 
 def parse(body: bytes, before: int):
-    """Rows newest first. volCcy and volCcyQuote both quote USDT on SPOT."""
+    return parse_candles(body, before, TICK_MS)
+
+
+def parse_candles(body: bytes, before: int, unit: int):
+    """Newest first. Both volume fields quote USDT. Times in units of a bar."""
+    if unit not in (60_000, TICK_MS):
+        raise ValueError("unsupported candle length")
     if not 0 < len(body) <= MAX_BODY:
         raise ValueError("oversized or empty exchange response")
     doc = json.loads(body, object_pairs_hook=_object)
@@ -141,10 +147,10 @@ def parse(body: bytes, before: int):
         or len(r[0]) != 13
         for r in data
     ):
-        raise ValueError("malformed or unfinished 5m candles")
+        raise ValueError(f"malformed or unfinished {unit // 60000}m candles")
     ts = np.array([int(r[0]) for r in data], dtype=np.int64)
-    ids = ts // TICK_MS
-    if np.any(ts % TICK_MS) or ids[0] >= before or np.any(np.diff(ids) >= 0):
+    ids = ts // unit
+    if np.any(ts % unit) or ids[0] >= before or np.any(np.diff(ids) >= 0):
         raise ValueError("misaligned, unordered or out-of-bounds candles")
     x = np.array([r[1:8] for r in data], dtype=float)
     o, h, l, c, v, q, q2 = x.T
