@@ -213,6 +213,7 @@
     "research_launch_okx_minutes.py",
     "research_launch_okx_model.py",
     "research_launch_okx_paths.py",
+    "research_launch_okx_residual.py",
     "research_launch_okx_source.py",
     "research_launch_okx_study.py",
     "research_launch_okx_verify.py",
