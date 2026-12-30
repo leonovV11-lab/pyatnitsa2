@@ -203,6 +203,7 @@
     "research_launch_carry_source.py",
     "research_launch_carry_study.py",
     "research_launch_carry_ticker.py",
+    "research_launch_flow_controls.py",
     "research_launch_flow_fit.py",
     "research_launch_flow_history.py",
     "research_launch_flow_study.py",
