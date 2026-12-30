@@ -267,6 +267,7 @@ def prepare(i: Instrument, pages: list[bytes]):
 # response anywhere else, or without a previous valid page, remains fatal.
 ARCHIVE_START = {
     ("S22W", "GALFT"): 5519892,
+    ("S22B", "LDO"): 5540376,
     ("Q9", "AGLD"): 5435532,
     ("Q9", "DYDX"): 5437049,
     ("Q9", "GALA"): 5441016,

@@ -67,6 +67,7 @@ class SourceTest(unittest.TestCase):
         no_data = b'{"code":"0","data":[],"msg":""}'
         confirmed = {
             ("S22W", "GALFT"): 5519892,
+            ("S22B", "LDO"): 5540376,
         }
         self.assertEqual(
             {k: t for k, t in source.ARCHIVE_START.items() if k[0].startswith("S")},

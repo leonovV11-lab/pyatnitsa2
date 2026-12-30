@@ -1,0 +1,71 @@
+"""The partial cache cannot become an evaluation source without a full seal."""
+
+from __future__ import annotations
+
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+
+from research_launch_day_study import file_hash
+from research_launch_panel import safe_npz
+from research_launch_universe_data import (
+    active_names,
+    commit,
+    day,
+    label,
+    read_seal,
+    symbol_class,
+    symbols,
+    valid,
+)
+
+
+class DailyData(unittest.TestCase):
+    def test_sorted_labels_and_filter_are_distinct(self):
+        self.assertEqual(label("2025-08-02"), "2025-08-02.npz")
+        self.assertRaises(ValueError, label, "../x")
+        self.assertRaises(ValueError, label, "2025-05-31")
+        self.assertEqual(symbol_class("BTC-USDT"), "crypto")
+        self.assertEqual(symbol_class("OLDCOIN-USDT"), "crypto")
+        self.assertNotEqual(symbol_class("XAUT-USDT"), "crypto")
+        self.assertNotEqual(symbol_class("USDC-USDT"), "crypto")
+        self.assertNotEqual(symbol_class("XTESTA-USDT"), "crypto")
+        self.assertNotEqual(symbol_class("XAAPL-USDT"), "crypto")
+        self.assertNotEqual(symbol_class("BTC3L-USDT"), "crypto")
+        self.assertEqual(
+            active_names(("A-USDT", "OLDCOIN-USDT", "USDC-USDT")),
+            ("A-USDT", "OLDCOIN-USDT"),
+        )
+        self.assertRaises(ValueError, symbols, ["ETH-USDT", "BTC-USDT"])
+        self.assertRaises(ValueError, symbols, ["A-USDT", "A-USDT"])
+
+    def test_missing_must_cover_whole_bar(self):
+        a = np.full((288, 1, 6), np.nan)
+        names = ("ABC-USDT",)
+        valid(names, a)
+        a[0, 0] = [1.0, 1.0, 1.0, 1.0, 1.0, np.nan]
+        self.assertRaises(ValueError, valid, names, a)
+        a[0, 0] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        valid(names, a)
+        self.assertRaises(ValueError, valid, names, a[:-1])
+
+    def test_cache_has_no_path_to_training_until_complete(self):
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            tag = "2025-06-01"
+            bars = np.full((288, 1, 6), np.nan)
+            names = ("ABC-USDT",)
+            meta = {"sha256": "f" * 64, "member_sha256": "a" * 64}
+            rec = commit(p, tag, names, bars, {"names": 1}, meta)
+            data = p / label(tag)
+            self.assertEqual(rec["data_sha256"], file_hash(data))
+            self.assertEqual(day(p, tag, rec["data_sha256"])[0], names)
+            self.assertRaises((ValueError, OSError), read_seal, p, "0" * 64)
+            self.assertRaises(ValueError, day, p, tag, "1" * 64)
+            safe_npz(data, names=np.array(names), bars=bars[:2])
+            self.assertRaises(ValueError, day, p, tag, file_hash(data))
+            self.assertRaises(
+                ValueError, commit, p, tag, names, bars, {"names": 1}, meta
+            )

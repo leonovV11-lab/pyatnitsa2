@@ -1,0 +1,323 @@
+"""Build a resumable, offline V26 cache of all observed USDT pairs.
+
+A partial cache can never be used by the replay. Sealing requires the
+manifest and the contents of each archive, every source CSV receipt and
+every bar file. Symbol exclusions never affect the raw coverage report.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+from collections import Counter
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+
+from research_crossspot_data import _object, _read
+from research_launch_adaptive_verify import require
+from research_launch_day_input import _root, _save
+from research_launch_day_study import file_hash
+from research_launch_flow_verify import unpack
+from research_launch_holdout_data import _file
+from research_launch_okx_source import FIAT, instruments, sha
+from research_launch_panel import safe_npz
+from research_launch_universe_source import CATALOGUE, begin_ms, dates, read_archive
+
+CASH = FIAT | frozenset(
+    (
+        "DAI",
+        "USDD",
+        "TUSD",
+        "USDK",
+        "FDUSD",
+        "BUSD",
+        "PAX",
+        "USDP",
+        "EURT",
+        "EURS",
+        "EURC",
+        "USDE",
+        "USDF",
+        "USDJ",
+        "GUSD",
+        "USDB",
+        "USD0",
+        "PYUSD",
+        "USDH",
+        "USDQ",
+        "USDZ",
+        "SUSD",
+        "FRAX",
+        "BRL",
+        "TRY",
+        "EUR",
+        "GBP",
+        "AUD",
+        "JPY",
+        "USD",
+        "USDC",
+        "EURR",
+        "USDS",
+        "USDL",
+        "USDA",
+        "AUSD",
+        "BUIDL",
+    )
+)
+METALS = frozenset(("PAXG", "XAUT", "XAU", "XAG", "XAUT0"))
+
+
+def label(tag: str):
+    require(tag in dates(), "unplanned day")
+    return tag + ".npz"
+
+
+@lru_cache(maxsize=1)
+def exclusions():
+    return {k for k, v in instruments().items() if v.category != "1"}
+
+
+@lru_cache(maxsize=4096)
+def symbol_class(name: str):
+    require(re.fullmatch(r"[A-Z0-9]{1,30}-USDT", name), "unexpected name")
+    k = name[:-5]
+    if k in CASH:
+        return "cash"
+    if k in METALS:
+        return "metal"
+    if k in exclusions():
+        return "other_category"
+    if k.startswith(("TEST", "XTEST")):
+        return "test"
+    if re.search(r"[235][LS]$", k):
+        return "leveraged"
+    return "crypto"
+
+
+def symbols(seq):
+    names = tuple(str(k) for k in seq)
+    require(
+        0 < len(names) <= 1600 and tuple(sorted(set(names))) == names,
+        "duplicate or unsorted symbols",
+    )
+    for k in names:
+        symbol_class(k)
+    return names
+
+
+def active_names(seq):
+    return tuple(k for k in symbols(seq) if symbol_class(k) == "crypto")
+
+
+def valid(names, bars):
+    symbols(names)
+    require(
+        bars.dtype == np.float64 and bars.shape == (288, len(names), 6),
+        "bad bar tensor",
+    )
+    good = np.isfinite(bars).all(axis=2)
+    require(np.all(good | np.isnan(bars).all(axis=2)), "partial quote")
+    o, h, l, c, v, q = bars[good].T
+    eps = 5e-8 + 32 * np.spacing(q)
+    require(
+        np.all(
+            (l > 0)
+            & (l <= np.minimum(o, c))
+            & (h >= np.maximum(o, c))
+            & (v >= 0)
+            & (q >= 0)
+            & ((v == 0) == (q == 0))
+            & (q >= l * v - eps)
+            & (q <= h * v + eps)
+        ),
+        "wrong aggregate",
+    )
+
+
+def day(root: Path, tag: str, pin: str):
+    path = _file(_root(root, label(tag)))
+    require(
+        path.stat().st_size <= 32_000_000 and file_hash(path) == pin, "unsealed day"
+    )
+    q = unpack(path)
+    require(
+        set(q) == {"names", "bars"} and q["names"].dtype.kind == "U", "foreign columns"
+    )
+    names = symbols(q["names"])
+    valid(names, q["bars"])
+    return names, q["bars"]
+
+
+def commit(root: Path, tag: str, names, bars, totals, meta):
+    valid(names, bars)
+    dst = _file(_root(root, label(tag)))
+    receipt = _root(root, "receipts") / (tag + ".json")
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        x, a = day(root, tag, file_hash(dst))
+        require(
+            names == x and np.array_equal(a, bars, equal_nan=True),
+            "conflicting staged bars",
+        )
+    else:
+        safe_npz(dst, names=np.asarray(names, dtype=str), bars=bars)
+    r = {
+        "date": tag,
+        "data_sha256": file_hash(dst),
+        "zip_sha256": meta["sha256"],
+        "csv_sha256": meta["member_sha256"],
+        "counts": totals,
+        "names": list(names),
+    }
+    _save(receipt, r)
+    return r
+
+
+def read_json(p: Path, pin: str | None = None):
+    body = _read(_file(p), 3_000_000)
+    if pin is not None:
+        require(sha(body) == pin, "wrong manifest or receipt")
+    return json.loads(body, object_pairs_hook=_object)
+
+
+def read_seal(root: Path, pin: str):
+    m = read_json(_root(root, "manifest.json"), pin)
+    require(
+        m["venue"] == "OKX spot"
+        and m["catalogue_sha256"] == CATALOGUE
+        and set(m["sha256"]) == {label(t) for t in dates()}
+        and set(m["receipts"]) == set(dates())
+        and m["days"] == len(dates()),
+        "partial cache",
+    )
+    total: Counter = Counter()
+    labels = set()
+    for t in dates():
+        r = read_json(_root(root, "receipts") / (t + ".json"), m["receipts"][t])
+        require(
+            r["date"] == t and r["data_sha256"] == m["sha256"][label(t)],
+            "different day",
+        )
+        labels.update(symbols(r["names"]))
+        total.update(r["counts"])
+    require(
+        sorted(labels) == m["names"]
+        and dict(total) == m["counts"]
+        and list(active_names(sorted(labels))) == m["active"],
+        "wrong inventory",
+    )
+    return m
+
+
+def build(src: Path, out: Path, pin: str | None = None):
+    catalogue = read_json(_root(src, "catalogue.json"), CATALOGUE)
+    require(set(catalogue["archives"]) == set(dates()), "missing catalog entries")
+    manifest = None
+    if pin:
+        manifest = read_json(_root(src, "manifest.json"), pin)
+        require(
+            manifest["zip_count"] == len(dates())
+            and manifest["sha256"]["catalogue.json"] == CATALOGUE
+            and set(manifest["archives"]) == set(dates()),
+            "wrong input inventory",
+        )
+    out = _root(out.parent, out.name)
+    out.mkdir(parents=True, exist_ok=True)
+    hashes = {}
+    receipts = {}
+    labels = set()
+    total: Counter = Counter()
+    for j, t in enumerate(dates(), 1):
+        name = label(t)
+        check = "checks/" + t + ".json"
+        data = "zip/" + t + ".zip"
+        archive = _file(_root(src, data))
+        if manifest is None and not archive.is_file():
+            break
+        meta = read_json(
+            _root(src, check), manifest["sha256"][check] if manifest else None
+        )
+        require(
+            meta["path"] == data
+            and int(meta["dateTs"]) == begin_ms(t)
+            and all(meta[k] == v for k, v in catalogue["archives"][t].items()),
+            "different receipt",
+        )
+        if manifest is not None:
+            require(
+                meta == manifest["archives"][t]
+                and meta["sha256"] == manifest["sha256"][data],
+                "different ZIP receipt",
+            )
+        receipt = _root(out, "receipts") / (t + ".json")
+        if receipt.exists():
+            r = read_json(receipt)
+            require(
+                r["date"] == t
+                and r["zip_sha256"] == meta["sha256"]
+                and r["csv_sha256"] == meta["member_sha256"]
+                and r["data_sha256"] == file_hash(_file(_root(out, name))),
+                "cache pin mismatch",
+            )
+            if manifest is not None:
+                require(file_hash(archive) == meta["sha256"], "changed input ZIP")
+        else:
+            try:
+                names, b, counts = read_archive(archive, t, meta)
+            except Exception as exc:
+                raise ValueError(f"review {t}: {exc}") from exc
+            r = commit(out, t, names, b, counts, meta)
+            del b
+        total.update(r["counts"])
+        labels.update(symbols(r["names"]))
+        hashes[name] = r["data_sha256"]
+        receipts[t] = file_hash(receipt)
+        if j == 1 or j % 10 == 0 or j == len(dates()):
+            print(j, t, len(labels), total["complete"], flush=True)
+    if not pin:
+        return {"staged": len(hashes)}
+    doc = {
+        "venue": "OKX spot",
+        "previous_sha256": pin,
+        "catalogue_sha256": CATALOGUE,
+        "days": len(hashes),
+        "sha256": hashes,
+        "receipts": receipts,
+        "counts": dict(total),
+        "names": sorted(labels),
+        "active": list(active_names(sorted(labels))),
+        "excluded": {
+            k: symbol_class(k) for k in sorted(labels) if symbol_class(k) != "crypto"
+        },
+    }
+    path = out / "manifest.json"
+    _save(path, doc)
+    digest = file_hash(path)
+    require(read_seal(out, digest) == doc, "reopen failure")
+    return {
+        "days": len(hashes),
+        "symbols": len(labels),
+        "crypto": len(doc["active"]),
+        "sha256": digest,
+        "counts": dict(total),
+    }
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("archives", type=Path)
+    p.add_argument("output", type=Path)
+    gr = p.add_mutually_exclusive_group(required=True)
+    gr.add_argument("--seal")
+    gr.add_argument("--stage", action="store_true")
+    a = p.parse_args()
+    if a.seal is not None and not re.fullmatch("[0-9a-f]{64}", a.seal):
+        raise ValueError("invalid SHA")
+    print(build(a.archives, a.output, a.seal))
+
+
+if __name__ == "__main__":
+    main()
