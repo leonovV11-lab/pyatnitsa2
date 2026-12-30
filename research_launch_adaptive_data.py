@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from research_crossspot_data import _object, _read
+from research_launch_adaptive_trades import add_quarter, symbols
 from research_launch_day_book import stamp
 from research_launch_day_input import _root, _save
 from research_launch_day_source import DAY, origin
@@ -110,7 +111,9 @@ def append_rows(cube, col, offset, slots, quotes):
 def extra(series: str, cache: Path, public: Path, receipt: Path):
     warm, start, end = calendar(series)
     labels = ("O", "U") if series == "U" else SECTIONS[series]
-    items = members(labels[-1])
+    items = symbols(labels[-1]) if series == "Q" else members(labels[-1])
+    if series == "Q" and set(items) - set(members(labels[-1])) != {"RVN"}:
+        raise ValueError("unexpected delistings")
     counts = {}
     index = {}
     cube = np.full((end - warm, len(items), 7), np.nan)
@@ -123,7 +126,11 @@ def extra(series: str, cache: Path, public: Path, receipt: Path):
             else _root(cache, label + ".json")
         )
         doc = json.loads(_read(_file(p), 3_000_000), object_pairs_hook=_object)
-        wanted = {i.symbol for i in items.values() if first_tick(i, label) < stop}
+        wanted = {
+            i.symbol
+            for i in items.values()
+            if first_tick(i, label) < stop and not (series == "Q" and i.coin == "RVN")
+        }
         if (
             doc.get("endpoint") != ENDPOINT
             or doc.get("instruments") != PIN
@@ -154,6 +161,8 @@ def extra(series: str, cache: Path, public: Path, receipt: Path):
             }
     if not all_cached(index, series):
         raise ValueError("missing historical group")
+    if series == "Q":
+        add_quarter(cache.parent, cube, items, counts, warm, end)
     for col, rec in enumerate(counts.values()):
         if rec["rows"] != int(np.isfinite(cube[:, col, 3]).sum()):
             raise ArithmeticError("coverage drift")
