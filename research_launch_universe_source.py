@@ -93,7 +93,7 @@ def parse(stream, tag: str, chunksize: int = 50000):
         **options,
     )
     if isinstance(data, pd.DataFrame):
-        raise ValueError("expected streamed chunks")
+        raise TypeError("expected streamed chunks")
     with data as reader:
         for chunk in reader:
             require(isinstance(chunk.index, pd.RangeIndex), "shifted minute columns")
