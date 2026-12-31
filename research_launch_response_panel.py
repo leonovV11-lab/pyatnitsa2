@@ -221,7 +221,7 @@ def validate_packet(z, start, stop, size):
         )
 
 
-def pack(tile: Tile, stage: str):
+def pack(tile: Tile, stage: str, exact=False):
     edges = calendar(stage)
     require(edges[0] <= tile.start < tile.stop <= edges[-1], "mixed windows")
     rows = []
@@ -230,7 +230,7 @@ def pack(tile: Tile, stage: str):
         deadline = next(b for b in edges if b > t)
         j = LOOKBACK + t - tile.start
         path = tile.raw[j : j + min(deadline - t, HORIZON)]
-        rows.append(obs | observations(t, obs, path, deadline))
+        rows.append(obs | observations(t, obs, path, deadline, exact))
     z = {k: np.concatenate([r[k] for r in rows]) for k in rows[0]}
     validate_packet(z, tile.start, tile.stop, len(tile.names))
     return z
@@ -268,7 +268,7 @@ def panels(stage, path: Path, pin):
         del z
 
 
-def generate(stage, source, names, tables, dest):
+def generate(stage, source, names, tables, dest, exact=False):
     edges = calendar(stage)
     out = _root(dest.parent, dest.name)
     require(not out.exists() or not any(out.iterdir()), "use an empty destination")
@@ -284,7 +284,7 @@ def generate(stage, source, names, tables, dest):
             and tile.names == names,
             "source order",
         )
-        z = pack(tile, stage)
+        z = pack(tile, stage, exact)
         key = f"{j:03d}.npz"
         safe_npz(out / key, **z)
         hashes[key] = file_hash(out / key)
@@ -311,6 +311,8 @@ def generate(stage, source, names, tables, dest):
         "buys": buys,
         "max_simultaneous": peak,
     }
+    if exact:
+        doc["decimal_thresholds"] = True
     _save(out / "manifest.json", doc)
     return doc
 
@@ -323,6 +325,7 @@ def main():
     p.add_argument("dest", type=Path)
     p.add_argument("--next", type=Path)
     p.add_argument("--next-sha")
+    p.add_argument("--decimal", action="store_true")
     a = p.parse_args()
     doc = read_seal(a.year, a.year_sha)
     names = tuple(doc["active"])
@@ -337,7 +340,7 @@ def main():
         names = tuple(sorted(set(names).union(other["active"])))
         pins["next"] = a.next_sha
         source = holdout((a.year, doc), (a.next, other), names)
-    generate(a.stage, pins, names, source, a.dest)
+    generate(a.stage, pins, names, source, a.dest, a.decimal)
     print(file_hash(a.dest / "manifest.json"))
 
 

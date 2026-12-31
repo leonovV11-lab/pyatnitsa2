@@ -11,7 +11,7 @@ import math
 import numpy as np
 
 from research_launch_adaptive_verify import require
-from research_launch_universe_cash import EVENT, acquire, dispose
+from research_launch_universe_cash import EVENT, acquire, dispose, threshold
 
 TERMS = EVENT["guard"]
 HORIZON = 84
@@ -26,21 +26,32 @@ TARGET = {
 }
 
 
-def exit_signal(path: np.ndarray, price: float):
+def exit_signal(path: np.ndarray, price: float, exact=False):
     # At t+2 the purchase is confirmed. The t+72 time exit has priority.
     z = path[1 : TERMS.lifetime - 1]
     live = z[:, 4] > 0
     px = z[:, 3]
     peak = np.maximum.accumulate(np.where(live, px, -np.inf))
     lower = px <= 0.97 * price
-    hit = np.flatnonzero(live & (lower | (px <= 0.95 * peak)))
+    trail = px <= 0.95 * peak
+    if exact:
+        # Numerical comparisons far from equality agree. Use integer percent
+        # comparisons on the decimal representations in the rounding band.
+        for j in np.flatnonzero(
+            live & (np.abs(px - 0.97 * price) <= 8 * math.ulp(0.97 * price))
+        ):
+            lower[j] = threshold(px[j], price, 97, True)
+        line = 0.95 * peak
+        for j in np.flatnonzero(live & (np.abs(px - line) <= 8 * np.spacing(line))):
+            trail[j] = threshold(px[j], peak[j], 95, True)
+    hit = np.flatnonzero(live & (lower | trail))
     if not len(hit):
         return TERMS.lifetime, "time"
     j = int(hit[0])
     return j + 2, "stop" if lower[j] else "trail"
 
 
-def single(t: int, price: float, hour: float, path: np.ndarray):
+def single(t: int, price: float, hour: float, path: np.ndarray, exact=False):
     require(path.shape == (HORIZON, 6), "incomplete label window")
     reserve = min(RESERVE, hour * TERMS.cap)
     buy = acquire(TERMS, price, reserve, path[0], path[1])
@@ -53,7 +64,7 @@ def single(t: int, price: float, hour: float, path: np.ndarray):
             "net": 0.0,
             "final": 0,
         }
-    trigger, code = exit_signal(path, buy.price)
+    trigger, code = exit_signal(path, buy.price, exact)
     left = buy.steps
     final = t + HORIZON
     proceeds = []
@@ -76,7 +87,7 @@ def single(t: int, price: float, hour: float, path: np.ndarray):
     }
 
 
-def observations(t: int, info, path: np.ndarray, stop: int):
+def observations(t: int, info, path: np.ndarray, stop: int, exact=False):
     n = len(info["tick"])
     require((info["tick"] == t).all() and t < stop, "crossed signal clock")
     if t + HORIZON > stop:
@@ -92,7 +103,7 @@ def observations(t: int, info, path: np.ndarray, stop: int):
     out = {k: np.empty(n, dtype=dtype) for k, dtype in TARGET.items()}
     for j, i in enumerate(info["asset"]):
         values = single(
-            t, float(info["price"][j]), float(info["hour"][j]), path[:, i, :]
+            t, float(info["price"][j]), float(info["hour"][j]), path[:, i, :], exact
         )
         for key, x in out.items():
             x[j] = values[key]

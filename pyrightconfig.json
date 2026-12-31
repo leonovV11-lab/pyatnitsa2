@@ -229,6 +229,7 @@
     "research_launch_diagnostic_study.py",
     "research_launch_response_fit.py",
     "research_launch_response_panel.py",
+    "research_launch_response_study.py",
     "research_launch_response_target.py",
     "research_launch_carry_rank.py",
     "research_launch_carry_report.py",

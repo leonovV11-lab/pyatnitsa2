@@ -82,6 +82,24 @@ class Targets(unittest.TestCase):
                 self.assertAlmostEqual(r["net"], b.summary()["net"] / 250, places=11)
                 self.assertAlmostEqual(r["spent"], b.deals[0]["spent"], places=11)
 
+    def test_decimal_exit_equality_is_recorded_without_rewriting_first_version(self):
+        x = np.tile([10.0, 10.0, 10.0, 10.0, 5000.0, 50000.0], (HORIZON, 1))
+        x[2] = [12.0, 12.0, 12.0, 12.0, 5000.0, 60000.0]
+        x[3:] = [11.4, 11.4, 11.4, 11.4, 5000.0, 57000.0]
+        before = single(T, 10.0, 5e4, x)
+        self.assertEqual(before["reason"], "time")
+        corrected = single(T, 10.0, 5e4, x, True)
+        self.assertEqual((corrected["reason"], corrected["final"]), ("trail", T + 6))
+        b = Book(
+            "response", "agreement", NAMES[:1], T, T + DAY, decimal_thresholds=True
+        )
+        b.request(T, 0, 10.0, 5e4)
+        for j in range(6):
+            b.advance(T + j, x[j : j + 1])
+        self.assertEqual(b.deals[0]["reason"], "trail")
+        self.assertAlmostEqual(corrected["net"], b.deals[0]["pnl"] / 250)
+        self.assertEqual(single(T, 10.0, 5e4, x), before)
+
     def test_training_payoff_is_not_clipped_in_raw_data(self):
         x = market()
         x[73] = [200.0, 200.0, 200.0, 200.0, 300.0, 60000.0]

@@ -53,8 +53,25 @@ EVENT = {
 }
 
 
+RESPONSE = {
+    "agreement": EVENT["guard"],
+    "median": EVENT["guard"],
+    "rank": EVENT["guard"],
+    "placebo": EVENT["guard"],
+    "zero": replace(EVENT["zero"], guard=0.005),
+    "stress": replace(EVENT["stress"], guard=0.005),
+    "late": replace(EVENT["late"], guard=0.005),
+}
+
+
+def threshold(close, base, percent, exact=False):
+    if exact:
+        return dec(close) * 100 <= dec(base) * percent
+    return close <= base * (percent / 100)
+
+
 def profile(study, policy):
-    arms = {"universe": ANNUAL, "impulse": EVENT, "recent": EVENT}
+    arms = {"universe": ANNUAL, "impulse": EVENT, "recent": EVENT, "response": RESPONSE}
     if study not in arms or policy not in arms[study]:
         raise ValueError("unknown study or account")
     return arms[study][policy]

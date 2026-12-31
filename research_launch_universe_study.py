@@ -42,7 +42,12 @@ from research_launch_universe_fit import (
 )
 
 LEDGERS = ("orders", "fills", "deals", "days")
-MAIN = {"universe": "gate", "impulse": "early", "recent": "early"}
+MAIN = {
+    "universe": "gate",
+    "impulse": "early",
+    "recent": "early",
+    "response": "agreement",
+}
 
 
 def volume(total: float):

@@ -20,6 +20,7 @@ from research_launch_universe_cash import (
     dispose,
     mark,
     profile,
+    threshold,
     traded,
 )
 from research_launch_universe_features import DAY, HOUR
@@ -73,7 +74,8 @@ def metrics(days):
 
 
 class Book:
-    def __init__(self, study, policy, names, start, stop):
+    def __init__(self, study, policy, names, start, stop, *, decimal_thresholds=False):
+        self.decimal_thresholds = decimal_thresholds
         self.c = profile(study, policy)
         require(
             stop - start > HOUR and start % DAY == stamp_origin() and len(names) > 0,
@@ -200,9 +202,9 @@ class Book:
             elif end >= p.tick + self.c.lifetime:
                 p.reason = "time"
             elif self.c.impulse and live:
-                if p.last <= p.price * 0.97:
+                if threshold(p.last, p.price, 97, self.decimal_thresholds):
                     p.reason = "stop"
-                elif p.last <= p.peak * 0.95:
+                elif threshold(p.last, p.peak, 95, self.decimal_thresholds):
                     p.reason = "trail"
             if p.reason:
                 p.trigger = end
