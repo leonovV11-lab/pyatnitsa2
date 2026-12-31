@@ -86,6 +86,16 @@ STRENGTH = {
 }
 
 
+TIMEOUT = {
+    "protect": V27,
+    "time": replace(V27, impulse=False),
+    "immediate": RECLAIM["immediate"],
+    "immediate_time": replace(RECLAIM["immediate"], impulse=False),
+    "reclaim": RECLAIM["reclaim"],
+    "reclaim_time": replace(RECLAIM["reclaim"], impulse=False),
+}
+
+
 def threshold(close, base, percent, exact=False):
     if exact:
         return dec(close) * 100 <= dec(base) * percent
@@ -100,6 +110,7 @@ def profile(study, policy):
         "response": RESPONSE,
         "reclaim": RECLAIM,
         "strength": STRENGTH,
+        "timeout": TIMEOUT,
     }
     if study not in arms or policy not in arms[study]:
         raise ValueError("unknown study or account")

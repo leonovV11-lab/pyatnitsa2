@@ -23,7 +23,7 @@ from research_launch_response_panel import TEST_STOP, holdout
 from research_launch_response_target import HORIZON, single
 from research_launch_universe_book import Book
 from research_launch_universe_cash import RECLAIM
-from research_launch_universe_data import read_json, read_seal
+from research_launch_universe_data import ACTIVE, read_json, read_seal
 from research_launch_universe_features import DAY, HOUR, LOOKBACK, START, STOP, tiles
 from research_launch_universe_study import export
 
@@ -108,18 +108,8 @@ def compare(labels):
     }
 
 
-def simulate(dest: Path, series, names, start, stop, stream, pin, year_hash):
-    out = _root(dest.parent, dest.name)
-    require(
-        (not out.exists() or not any(out.iterdir()))
-        and series in ("year", "test", "recent"),
-        "fresh result folder required",
-    )
-    out.mkdir(exist_ok=True, parents=True)
-    books = {
-        k: Book("reclaim", k, names, start, stop, decimal_thresholds=True)
-        for k in RECLAIM
-    }
+def decision_stream(out, names, start, stop, stream, books, series, advance, measure):
+    """Both experiments get the same observed events before measuring any future exit."""
     monitor = Watch(names)
     last: dict[int, int] = {}
     requests = []
@@ -155,9 +145,9 @@ def simulate(dest: Path, series, names, start, stop, stream, pin, year_hash):
                 cut["reclaim"] = sum(r["kind"] == "reclaim" for r in selected)
                 writer.writerow(cut)
                 requests.extend(selected)
-                step(clock, x[j], selected, monitor.idx, books)
+                advance(clock, x[j], selected, monitor.idx, books)
                 clock += 1
-            labels.extend(observe(stop, t, x, monitor.idx, requests[started:]))
+            labels.extend(measure(stop, t, x, monitor.idx, requests[started:]))
             print(
                 stamp(clock),
                 len(monitor.watches),
@@ -169,11 +159,6 @@ def simulate(dest: Path, series, names, start, stop, stream, pin, year_hash):
     monitor.finish()
     write_rows(out / "watches.csv", monitor.watches, WATCHES)
     write_rows(out / "decisions.csv", requests, DECISIONS)
-    write_rows(
-        out / "isolated.csv",
-        labels,
-        (*DECISIONS, "reason", "fill", "spent", "proceeds", "net", "final"),
-    )
     states = Counter(w["status"] for w in monitor.watches)
     total = len(monitor.watches)
     require(len(requests) == total + states["reclaim"], "inconsistent recovery count")
@@ -184,14 +169,37 @@ def simulate(dest: Path, series, names, start, stop, stream, pin, year_hash):
         "immediate": total,
         "reclaim": states["reclaim"],
         "states": dict(states),
-        **compare(labels),
     }
+    return labels, quality
+
+
+def simulate(dest: Path, series, names, start, stop, stream, pin, year_hash):
+    out = _root(dest.parent, dest.name)
+    require(
+        (not out.exists() or not any(out.iterdir()))
+        and series in ("year", "test", "recent"),
+        "fresh result folder required",
+    )
+    out.mkdir(exist_ok=True, parents=True)
+    books = {
+        k: Book("reclaim", k, names, start, stop, decimal_thresholds=True)
+        for k in RECLAIM
+    }
+    labels, quality = decision_stream(
+        out, names, start, stop, stream, books, series, step, observe
+    )
+    quality.update(compare(labels))
+    write_rows(
+        out / "isolated.csv",
+        labels,
+        (*DECISIONS, "reason", "fill", "spent", "proceeds", "net", "final"),
+    )
     if year_hash is not None:
         quality["year_sha256"] = year_hash
     return export(out, "reclaim", pin, books, quality, EXTRAS)
 
 
-def run(series, root, pin, output, year, year_sha):
+def inputs(series, root, pin, year, year_sha, *, active_only=False):
     if series == "recent":
         names = tuple(sorted(i.symbol for i in active().values()))
         x = days_recent(root, read_json(_root(root, "manifest.json"), pin), names)
@@ -199,18 +207,30 @@ def run(series, root, pin, output, year, year_sha):
         stream = iter([(a, b - a, x)])
     elif series == "year":
         doc = read_seal(root, pin)
+        if active_only:
+            require(doc.get("aggregation") == ACTIVE, "traded bars required")
         names = tuple(doc["active"])
         a, b = START, STOP
         stream = chunks(tiles(root, doc, a, b))
     elif series == "test" and year is not None and year_sha:
         previous = read_seal(year, year_sha)
         next_doc = read_seal(root, pin, "next")
+        if active_only:
+            require(
+                previous.get("aggregation") == next_doc.get("aggregation") == ACTIVE,
+                "traded panels required",
+            )
         names = tuple(sorted(set(previous["active"]).union(next_doc["active"])))
         a, b = STOP, TEST_STOP
         stream = chunks(holdout((year, previous), (root, next_doc), names))
     else:
         raise ValueError("missing series or history")
     require(series == "test" or (year is None and year_sha is None), "extra history")
+    return names, a, b, stream
+
+
+def run(series, root, pin, output, year, year_sha):
+    names, a, b, stream = inputs(series, root, pin, year, year_sha)
     return simulate(output, series, names, a, b, stream, pin, year_sha)
 
 

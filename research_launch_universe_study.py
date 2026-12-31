@@ -49,6 +49,7 @@ MAIN = {
     "response": "agreement",
     "reclaim": "reclaim",
     "strength": "persistent",
+    "timeout": "time",
 }
 
 
