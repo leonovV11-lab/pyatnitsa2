@@ -32,6 +32,21 @@ MAX_DAY = 420_000_000
 CATALOGUE = "c90e36e412fdbdd62d2f59b3e336cc69de7e3931b821a575bcb87c6420c72a95"
 
 
+# Exchange-confirmed flat OHLC and incompatible quote/base volumes. Both
+# observations recur in the official 1m API. Never repair from 5m prices.
+# An exception matches only the full observed tuple in the pinned ZIP.
+QUARANTINE = {
+    "2026-05-21": (
+        "MEGA-USDT",
+        (0.0849,) * 4 + (313.08, 26.567969, 26.567969, 1779330120000, 1),
+    ),
+    "2026-06-29": (
+        "AVNT-USDT",
+        (0.0934,) * 4 + (3562.886, 332.9160678, 332.9160678, 1782705660000, 1),
+    ),
+}
+
+
 def dates():
     return tuple(
         (FIRST + timedelta(days=j)).isoformat() for j in range((LAST - FIRST).days + 1)
@@ -74,7 +89,7 @@ def parse(stream, tag: str, chunksize: int = 50000):
         "unknown minute columns",
     )
     minutes = {}
-    n = m = unconfirmed = 0
+    n = m = unconfirmed = quarantined = 0
     types: dict[str, Any] = {
         k: ("str" if not j else "float64") for j, k in enumerate(COLS)
     }
@@ -103,7 +118,18 @@ def parse(stream, tag: str, chunksize: int = 50000):
             if use.empty:
                 continue
             values = use[COLS[1:]].to_numpy(dtype=np.float64)
-            validate_frame(values, tag)
+            status = values[:, 8]
+            if tag in QUARANTINE:
+                pair, sample = QUARANTINE[tag]
+                omitted = (use["instrument_name"].to_numpy() == pair) & np.all(
+                    values == np.asarray(sample), axis=1
+                )
+                validate_frame(values[~omitted], tag)
+                quarantined += int(omitted.sum())
+                # Sentinel preserves the duplicate check and original flag count.
+                status = np.where(omitted, 2.0, status)
+            else:
+                validate_frame(values, tag)
             indexes = ((values[:, 7].astype(np.int64) - start) // MINUTE_MS).astype(int)
             m += len(values)
             unconfirmed += int(np.count_nonzero(values[:, 8] == 0))
@@ -126,7 +152,7 @@ def parse(stream, tag: str, chunksize: int = 50000):
                 ):
                     raise ValueError(f"{tag} duplicate minute in {name}")
                 arr[slots, :6] = values[by, :6]
-                arr[slots, 6] = values[by, 8]
+                arr[slots, 6] = status[by]
     require(m > 0, "no USDT instruments")
     names = tuple(sorted(minutes))
     bars = np.full((288, len(names), 6), np.nan)
@@ -150,6 +176,8 @@ def parse(stream, tag: str, chunksize: int = 50000):
         "active": int((bars[:, :, 4] > 0).sum()),
         "absent": 1440 * len(names) - m,
     }
+    if quarantined:
+        totals["quarantined"] = quarantined
     return names, bars, totals
 
 

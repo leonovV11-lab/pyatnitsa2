@@ -81,6 +81,43 @@ class Source(unittest.TestCase):
             with self.subTest(rows=rows):
                 self.assertRaises(ValueError, parse_rows, rows)
 
+    def test_only_the_two_exact_inconsistent_source_minutes_are_quarantined(self):
+        for tag, name, clock, px, vol, q in (
+            ("2026-05-21", "MEGA-USDT", 1779330120000, "0.0849", "313.08", "26.567969"),
+            (
+                "2026-06-29",
+                "AVNT-USDT",
+                1782705660000,
+                "0.0934",
+                "3562.886",
+                "332.9160678",
+            ),
+        ):
+            raw = f"{name},{px},{px},{px},{px},{vol},{q},{q},{clock},1\r\n".encode()
+            base = clock // 300000 * 300000
+            lines = [candle(j, name, base) for j in range(10)]
+            lines[(clock - base) // 60000] = raw
+            _, bars, counts = parse(io.BytesIO(HEADER + b"".join(lines)), tag, 2)
+            k = (base - begin_ms(tag)) // 300000
+            self.assertTrue(np.isnan(bars[k, 0, :]).all())
+            self.assertTrue(np.isfinite(bars[k + 1, 0, :]).all())
+            self.assertEqual(
+                (
+                    counts["quarantined"],
+                    counts["unconfirmed"],
+                    counts["minutes"],
+                    counts["complete"],
+                ),
+                (1, 0, 10, 1),
+            )
+            for corrupt in (
+                raw.replace(name.encode(), b"OTHER-USDT"),
+                raw.replace(q.encode(), b"900.8"),
+                raw.replace(str(clock).encode(), str(clock + 60000).encode()),
+                raw + raw,
+            ):
+                self.assertRaises(ValueError, parse, io.BytesIO(HEADER + corrupt), tag)
+
     def test_zip_must_match_member_day_and_pins(self):
         raw = HEADER + b"".join(candle(i) for i in range(5))
         name = "allspot-candlesticks-" + DATE + ".csv"
