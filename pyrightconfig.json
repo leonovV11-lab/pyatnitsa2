@@ -238,6 +238,7 @@
     "research_launch_strength_study.py",
     "research_launch_timeout_pairs.py",
     "research_launch_timeout_study.py",
+    "research_launch_okx_certificate.py",
     "research_launch_carry_rank.py",
     "research_launch_carry_report.py",
     "research_launch_carry_robust.py",

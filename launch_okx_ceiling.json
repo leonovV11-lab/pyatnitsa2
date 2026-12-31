@@ -1,0 +1,50 @@
+{
+  "cash_settlement": {
+    "compounded_excluded": true,
+    "daily_growth_factor": "1.05",
+    "days": 365,
+    "fixed_excluded": false,
+    "flat_daily_target": "50.00",
+    "initial_usdt": "1000",
+    "minimum_last_gain": "2581516265.61",
+    "minimum_last_open": "51630325312.23",
+    "minimum_terminal": "54211841577.84",
+    "shortfall": "592810740.32"
+  },
+  "first_msk": "2025-07-01",
+  "last_day_ms_half_open": [
+    1782766800000,
+    1782853200000
+  ],
+  "last_msk": "2026-06-30",
+  "manifest_sha256": "a07c4334bd346f2de550fa06f4e286f892ea8080f266145ed75c4fb971746526",
+  "recorded": {
+    "active_assets": 301,
+    "assets": 384,
+    "minute_buckets": 1440,
+    "partial_assets_minutes": {
+      "TAO-USDT": 540
+    },
+    "positive_symbol_minutes": 205729,
+    "symbol_minutes": 552060,
+    "usdt_turnover": "1988705525.2886518271741"
+  },
+  "sources": [
+    {
+      "csv_sha256": "125cb5828bb8c544737e575227d85e03f083c63e7b7231f50a731037063aabd6",
+      "symbol_minutes": 436860,
+      "url": "https://static.okx.com/cdn/okex/traderecords/candlesticks/daily/20260630/allspot-candlesticks-2026-06-30.zip?v=1001",
+      "usdt_turnover": "1784757297.8194293162582",
+      "utc8_date": "2026-06-30",
+      "zip_sha256": "df4d682a0d7c42f6952ffffdd462c5a32394aed85fddf61105009045838ea1a4"
+    },
+    {
+      "csv_sha256": "26286341e6bfab297ad68ca6848270c6c59db20f16417de271ab3edc1e9dd924",
+      "symbol_minutes": 115200,
+      "url": "https://static.okx.com/cdn/okex/traderecords/candlesticks/daily/20260701/allspot-candlesticks-2026-07-01.zip?v=1001",
+      "usdt_turnover": "203948227.4692225109159",
+      "utc8_date": "2026-07-01",
+      "zip_sha256": "6af379c358f6e8db47c8fb3185612177102fdf6d91b00488357d5a1be465be51"
+    }
+  ]
+}
