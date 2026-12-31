@@ -222,6 +222,8 @@
     "research_launch_universe_fit.py",
     "research_launch_universe_source.py",
     "research_launch_universe_study.py",
+    "research_launch_impulse_features.py",
+    "research_launch_impulse_study.py",
     "research_launch_carry_rank.py",
     "research_launch_carry_report.py",
     "research_launch_carry_robust.py",
