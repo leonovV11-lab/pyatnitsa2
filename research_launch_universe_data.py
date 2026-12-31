@@ -11,6 +11,7 @@ import argparse
 import json
 import re
 from collections import Counter
+from datetime import date, timedelta
 from functools import lru_cache
 from pathlib import Path
 
@@ -70,8 +71,25 @@ CASH = FIAT | frozenset(
 METALS = frozenset(("PAXG", "XAUT", "XAU", "XAG", "XAUT0"))
 
 
-def label(tag: str):
-    require(tag in dates(), "unplanned day")
+CATALOGUES = {
+    "year": CATALOGUE,
+    "next": "b014ee85c9bc1d7bdba5ebbd5eaadc660a5d9643a43bd9d6a2c66bbd8d630361",
+}
+
+
+@lru_cache(maxsize=2)
+def calendar(period: str):
+    if period == "year":
+        return dates()
+    if period == "next":
+        return tuple(
+            (date(2026, 7, 2) + timedelta(days=j)).isoformat() for j in range(182)
+        )
+    raise ValueError("unknown inventory")
+
+
+def label(tag: str, period: str = "year"):
+    require(tag in calendar(period), "unplanned day")
     return tag + ".npz"
 
 
@@ -137,8 +155,8 @@ def valid(names, bars):
     )
 
 
-def day(root: Path, tag: str, pin: str):
-    path = _file(_root(root, label(tag)))
+def day(root: Path, tag: str, pin: str, period: str = "year"):
+    path = _file(_root(root, label(tag, period)))
     require(
         path.stat().st_size <= 32_000_000 and file_hash(path) == pin, "unsealed day"
     )
@@ -151,13 +169,13 @@ def day(root: Path, tag: str, pin: str):
     return names, q["bars"]
 
 
-def commit(root: Path, tag: str, names, bars, totals, meta):
+def commit(root: Path, tag: str, names, bars, totals, meta, period: str = "year"):
     valid(names, bars)
-    dst = _file(_root(root, label(tag)))
+    dst = _file(_root(root, label(tag, period)))
     receipt = _root(root, "receipts") / (tag + ".json")
     receipt.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists():
-        x, a = day(root, tag, file_hash(dst))
+        x, a = day(root, tag, file_hash(dst), period)
         require(
             names == x and np.array_equal(a, bars, equal_nan=True),
             "conflicting staged bars",
@@ -183,22 +201,22 @@ def read_json(p: Path, pin: str | None = None):
     return json.loads(body, object_pairs_hook=_object)
 
 
-def read_seal(root: Path, pin: str):
+def read_seal(root: Path, pin: str, period: str = "year"):
     m = read_json(_root(root, "manifest.json"), pin)
     require(
         m["venue"] == "OKX spot"
-        and m["catalogue_sha256"] == CATALOGUE
-        and set(m["sha256"]) == {label(t) for t in dates()}
-        and set(m["receipts"]) == set(dates())
-        and m["days"] == len(dates()),
+        and m["catalogue_sha256"] == CATALOGUES[period]
+        and set(m["sha256"]) == {label(t, period) for t in calendar(period)}
+        and set(m["receipts"]) == set(calendar(period))
+        and m["days"] == len(calendar(period)),
         "partial cache",
     )
     total: Counter = Counter()
     labels = set()
-    for t in dates():
+    for t in calendar(period):
         r = read_json(_root(root, "receipts") / (t + ".json"), m["receipts"][t])
         require(
-            r["date"] == t and r["data_sha256"] == m["sha256"][label(t)],
+            r["date"] == t and r["data_sha256"] == m["sha256"][label(t, period)],
             "different day",
         )
         labels.update(symbols(r["names"]))
@@ -212,16 +230,18 @@ def read_seal(root: Path, pin: str):
     return m
 
 
-def build(src: Path, out: Path, pin: str | None = None):
-    catalogue = read_json(_root(src, "catalogue.json"), CATALOGUE)
-    require(set(catalogue["archives"]) == set(dates()), "missing catalog entries")
+def build(src: Path, out: Path, pin: str | None = None, period: str = "year"):
+    catalogue = read_json(_root(src, "catalogue.json"), CATALOGUES[period])
+    require(
+        set(catalogue["archives"]) == set(calendar(period)), "missing catalog entries"
+    )
     manifest = None
     if pin:
         manifest = read_json(_root(src, "manifest.json"), pin)
         require(
-            manifest["zip_count"] == len(dates())
-            and manifest["sha256"]["catalogue.json"] == CATALOGUE
-            and set(manifest["archives"]) == set(dates()),
+            manifest["zip_count"] == len(calendar(period))
+            and manifest["sha256"]["catalogue.json"] == CATALOGUES[period]
+            and set(manifest["archives"]) == set(calendar(period)),
             "wrong input inventory",
         )
     out = _root(out.parent, out.name)
@@ -230,8 +250,8 @@ def build(src: Path, out: Path, pin: str | None = None):
     receipts = {}
     labels = set()
     total: Counter = Counter()
-    for j, t in enumerate(dates(), 1):
-        name = label(t)
+    for j, t in enumerate(calendar(period), 1):
+        name = label(t, period)
         check = "checks/" + t + ".json"
         data = "zip/" + t + ".zip"
         archive = _file(_root(src, data))
@@ -269,20 +289,20 @@ def build(src: Path, out: Path, pin: str | None = None):
                 names, b, counts = read_archive(archive, t, meta)
             except Exception as exc:
                 raise ValueError(f"review {t}: {exc}") from exc
-            r = commit(out, t, names, b, counts, meta)
+            r = commit(out, t, names, b, counts, meta, period)
             del b
         total.update(r["counts"])
         labels.update(symbols(r["names"]))
         hashes[name] = r["data_sha256"]
         receipts[t] = file_hash(receipt)
-        if j == 1 or j % 10 == 0 or j == len(dates()):
+        if j == 1 or j % 10 == 0 or j == len(calendar(period)):
             print(j, t, len(labels), total["complete"], flush=True)
     if not pin:
         return {"staged": len(hashes)}
     doc = {
         "venue": "OKX spot",
         "previous_sha256": pin,
-        "catalogue_sha256": CATALOGUE,
+        "catalogue_sha256": CATALOGUES[period],
         "days": len(hashes),
         "sha256": hashes,
         "receipts": receipts,
@@ -296,7 +316,7 @@ def build(src: Path, out: Path, pin: str | None = None):
     path = out / "manifest.json"
     _save(path, doc)
     digest = file_hash(path)
-    require(read_seal(out, digest) == doc, "reopen failure")
+    require(read_seal(out, digest, period) == doc, "reopen failure")
     return {
         "days": len(hashes),
         "symbols": len(labels),
@@ -310,13 +330,14 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("archives", type=Path)
     p.add_argument("output", type=Path)
+    p.add_argument("--period", choices=("year", "next"), default="year")
     gr = p.add_mutually_exclusive_group(required=True)
     gr.add_argument("--seal")
     gr.add_argument("--stage", action="store_true")
     a = p.parse_args()
     if a.seal is not None and not re.fullmatch("[0-9a-f]{64}", a.seal):
         raise ValueError("invalid SHA")
-    print(build(a.archives, a.output, a.seal))
+    print(build(a.archives, a.output, a.seal, a.period))
 
 
 if __name__ == "__main__":

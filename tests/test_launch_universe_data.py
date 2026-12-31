@@ -41,6 +41,25 @@ class DailyData(unittest.TestCase):
         self.assertRaises(ValueError, symbols, ["ETH-USDT", "BTC-USDT"])
         self.assertRaises(ValueError, symbols, ["A-USDT", "A-USDT"])
 
+    def test_new_calendar_keeps_disjoint_artifacts_on_boundary(self):
+        self.assertEqual(label("2026-07-01"), "2026-07-01.npz")
+        self.assertRaises(ValueError, label, "2026-07-02")
+        self.assertRaises(ValueError, label, "2026-07-01", "next")
+        self.assertEqual(label("2026-07-02", "next"), "2026-07-02.npz")
+        self.assertEqual(label("2026-12-30", "next"), "2026-12-30.npz")
+        self.assertRaises(ValueError, label, "2026-12-31", "next")
+        self.assertRaises(ValueError, label, "2026-07-29", "other")
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            tag = "2026-09-11"
+            bars = np.full((288, 1, 6), np.nan)
+            names = ("ABC-USDT",)
+            meta = {"sha256": "f" * 64, "member_sha256": "a" * 64}
+            rec = commit(p, tag, names, bars, {"names": 1}, meta, "next")
+            self.assertEqual(day(p, tag, rec["data_sha256"], "next")[0], names)
+            self.assertRaises(ValueError, day, p, tag, rec["data_sha256"])
+            self.assertRaises((ValueError, OSError), read_seal, p, "0" * 64, "next")
+
     def test_missing_must_cover_whole_bar(self):
         a = np.full((288, 1, 6), np.nan)
         names = ("ABC-USDT",)
