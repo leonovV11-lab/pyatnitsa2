@@ -225,6 +225,7 @@
     "research_launch_impulse_features.py",
     "research_launch_impulse_study.py",
     "research_launch_diagnostic_cases.py",
+    "research_launch_diagnostic_mark.py",
     "research_launch_diagnostic_study.py",
     "research_launch_carry_rank.py",
     "research_launch_carry_report.py",
