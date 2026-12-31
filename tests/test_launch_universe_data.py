@@ -23,6 +23,23 @@ from research_launch_universe_data import (
 
 
 class DailyData(unittest.TestCase):
+    def test_past_series_separate_from_warmup_and_its_own_seal(self):
+        from research_launch_universe_data import CATALOGUES, calendar
+
+        days = calendar("past")
+        self.assertEqual(
+            (len(days), days[0], days[-1]), (212, "2024-11-01", "2025-05-31")
+        )
+        self.assertTrue(set(days).isdisjoint(calendar("year")))
+        self.assertTrue(set(days).isdisjoint(calendar("next")))
+        self.assertEqual(
+            CATALOGUES["past"],
+            "2c9fa0b3ad619cefc440b76247a4d6a8d6fa1d9fbb0f44c401f77a415e44edf1",
+        )
+        self.assertEqual(label(days[0], "past"), days[0] + ".npz")
+        self.assertRaises(ValueError, label, days[-1])
+        self.assertRaises(ValueError, label, "2025-06-01", "past")
+
     def test_aggregation_must_match_across_receipts_and_holdout(self):
         from research_launch_universe_data import same_aggregation
 

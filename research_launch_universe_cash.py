@@ -71,6 +71,21 @@ RECLAIM = {
 }
 
 
+WEEK = replace(BASE, lifetime=7 * 288)
+STRENGTH = {
+    "persistent": WEEK,
+    "one_day": BASE,
+    "protect": replace(WEEK, impulse=True),
+    "raw": WEEK,
+    "ungated": WEEK,
+    "liquid": WEEK,
+    "btc": ANNUAL["btc"],
+    "zero": replace(WEEK, fee=0.0, impact=0.0),
+    "stress": replace(WEEK, fee=0.003, impact=0.003),
+    "late": replace(WEEK, lag=2),
+}
+
+
 def threshold(close, base, percent, exact=False):
     if exact:
         return dec(close) * 100 <= dec(base) * percent
@@ -84,6 +99,7 @@ def profile(study, policy):
         "recent": EVENT,
         "response": RESPONSE,
         "reclaim": RECLAIM,
+        "strength": STRENGTH,
     }
     if study not in arms or policy not in arms[study]:
         raise ValueError("unknown study or account")

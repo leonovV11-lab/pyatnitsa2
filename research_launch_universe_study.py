@@ -48,6 +48,7 @@ MAIN = {
     "recent": "early",
     "response": "agreement",
     "reclaim": "reclaim",
+    "strength": "persistent",
 }
 
 

@@ -234,6 +234,8 @@
     "research_launch_reclaim_study.py",
     "research_launch_reclaim_watch.py",
     "research_launch_traded_compare.py",
+    "research_launch_strength_features.py",
+    "research_launch_strength_study.py",
     "research_launch_carry_rank.py",
     "research_launch_carry_report.py",
     "research_launch_carry_robust.py",
