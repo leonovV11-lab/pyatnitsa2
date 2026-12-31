@@ -64,6 +64,13 @@ RESPONSE = {
 }
 
 
+RECLAIM = {
+    "reclaim": RESPONSE["agreement"],
+    "immediate": RESPONSE["agreement"],
+    **{k: RESPONSE[k] for k in ("zero", "stress", "late")},
+}
+
+
 def threshold(close, base, percent, exact=False):
     if exact:
         return dec(close) * 100 <= dec(base) * percent
@@ -71,7 +78,13 @@ def threshold(close, base, percent, exact=False):
 
 
 def profile(study, policy):
-    arms = {"universe": ANNUAL, "impulse": EVENT, "recent": EVENT, "response": RESPONSE}
+    arms = {
+        "universe": ANNUAL,
+        "impulse": EVENT,
+        "recent": EVENT,
+        "response": RESPONSE,
+        "reclaim": RECLAIM,
+    }
     if study not in arms or policy not in arms[study]:
         raise ValueError("unknown study or account")
     return arms[study][policy]
