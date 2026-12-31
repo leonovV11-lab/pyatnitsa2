@@ -82,7 +82,7 @@ def validate_frame(values: np.ndarray, tag: str):
         raise ValueError(f"{tag} invalid minute at row {np.flatnonzero(~valid)[0]}")
 
 
-def parse(stream, tag: str, chunksize: int = 50000):
+def parse(stream, tag: str, chunksize: int = 50000, *, traded: bool = True):
     start = begin_ms(tag)
     require(
         stream.readline(514).removeprefix(b"\xef\xbb\xbf").rstrip(b"\r\n") == HEADER,
@@ -162,10 +162,19 @@ def parse(stream, tag: str, chunksize: int = 50000):
         clean = a[ok]
         if not len(clean):
             continue
-        bars[ok, j, 0] = clean[:, 0, 0]
-        bars[ok, j, 1] = clean[:, :, 1].max(axis=1)
-        bars[ok, j, 2] = clean[:, :, 2].min(axis=1)
-        bars[ok, j, 3] = clean[:, -1, 3]
+        # A confirmed minute without prints often carries a price from before
+        # the interval. Do not let it invent the first fill or the extremes.
+        # Keep a wholly inactive bar observable for calendar marks only.
+        take = clean[:, :, 4] > 0
+        if traded:
+            take |= ~take.any(axis=1, keepdims=True)
+        else:
+            take[:] = True
+        row = np.arange(len(clean))
+        bars[ok, j, 0] = clean[row, take.argmax(axis=1), 0]
+        bars[ok, j, 1] = np.max(clean[:, :, 1], where=take, initial=-np.inf, axis=1)
+        bars[ok, j, 2] = np.min(clean[:, :, 2], where=take, initial=np.inf, axis=1)
+        bars[ok, j, 3] = clean[row, 4 - take[:, ::-1].argmax(axis=1), 3]
         bars[ok, j, 4:6] = clean[:, :, 4:6].sum(axis=1)
     totals = {
         "spot_minutes": n,
@@ -181,7 +190,7 @@ def parse(stream, tag: str, chunksize: int = 50000):
     return names, bars, totals
 
 
-def read_archive(path: Path, tag: str, info: dict):
+def read_archive(path: Path, tag: str, info: dict, *, traded: bool = True):
     f = _file(path)
     require(
         0 < f.stat().st_size == info["bytes"] <= MAX_ARCHIVE
@@ -207,4 +216,4 @@ def read_archive(path: Path, tag: str, info: dict):
                 "changed CSV",
             )
         with z.open(member) as stream:
-            return parse(stream, tag)
+            return parse(stream, tag, traded=traded)

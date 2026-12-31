@@ -23,6 +23,42 @@ from research_launch_universe_data import (
 
 
 class DailyData(unittest.TestCase):
+    def test_aggregation_must_match_across_receipts_and_holdout(self):
+        from research_launch_universe_data import same_aggregation
+
+        current = {"aggregation": "active-minutes-v1"}
+        same_aggregation({}, {})
+        same_aggregation(current, current)
+        self.assertRaises(ValueError, same_aggregation, {}, current)
+        self.assertRaises(ValueError, same_aggregation, current, {})
+        self.assertRaises(
+            ValueError,
+            same_aggregation,
+            {"aggregation": "weird"},
+            {"aggregation": "weird"},
+        )
+        self.assertRaises(ValueError, same_aggregation, {}, {"aggregation": None})
+
+    def test_new_receipt_stamps_price_method(self):
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            tag = "2025-06-01"
+            bars = np.full((288, 1, 6), np.nan)
+            meta = {"sha256": "f" * 64, "member_sha256": "a" * 64}
+            rec = commit(p, tag, ("ABC-USDT",), bars, {"names": 1}, meta)
+            self.assertEqual(rec["aggregation"], "active-minutes-v1")
+            self.assertRaises(
+                (ValueError, OSError),
+                commit,
+                p,
+                tag,
+                ("ABC-USDT",),
+                bars,
+                {"names": 1},
+                meta,
+                traded=False,
+            )
+
     def test_sorted_labels_and_filter_are_distinct(self):
         self.assertEqual(label("2025-08-02"), "2025-08-02.npz")
         self.assertRaises(ValueError, label, "../x")

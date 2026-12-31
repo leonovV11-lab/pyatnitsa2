@@ -169,7 +169,30 @@ def day(root: Path, tag: str, pin: str, period: str = "year"):
     return names, q["bars"]
 
 
-def commit(root: Path, tag: str, names, bars, totals, meta, period: str = "year"):
+ACTIVE = "active-minutes-v1"
+
+
+def same_aggregation(a: dict, b: dict):
+    """Old manifests omit the flag. Never silently combine both methods."""
+    for info in (a, b):
+        require(
+            "aggregation" not in info or info["aggregation"] == ACTIVE,
+            "unknown aggregation",
+        )
+    require(a.get("aggregation") == b.get("aggregation"), "mixed aggregation")
+
+
+def commit(
+    root: Path,
+    tag: str,
+    names,
+    bars,
+    totals,
+    meta,
+    period: str = "year",
+    *,
+    traded: bool = True,
+):
     valid(names, bars)
     dst = _file(_root(root, label(tag, period)))
     receipt = _root(root, "receipts") / (tag + ".json")
@@ -190,6 +213,10 @@ def commit(root: Path, tag: str, names, bars, totals, meta, period: str = "year"
         "counts": totals,
         "names": list(names),
     }
+    if traded:
+        r["aggregation"] = ACTIVE
+    if receipt.exists():
+        same_aggregation(r, read_json(receipt))
     _save(receipt, r)
     return r
 
@@ -215,6 +242,7 @@ def read_seal(root: Path, pin: str, period: str = "year"):
     labels = set()
     for t in calendar(period):
         r = read_json(_root(root, "receipts") / (t + ".json"), m["receipts"][t])
+        same_aggregation(m, r)
         require(
             r["date"] == t and r["data_sha256"] == m["sha256"][label(t, period)],
             "different day",
@@ -230,7 +258,14 @@ def read_seal(root: Path, pin: str, period: str = "year"):
     return m
 
 
-def build(src: Path, out: Path, pin: str | None = None, period: str = "year"):
+def build(
+    src: Path,
+    out: Path,
+    pin: str | None = None,
+    period: str = "year",
+    *,
+    traded: bool = True,
+):
     catalogue = read_json(_root(src, "catalogue.json"), CATALOGUES[period])
     require(
         set(catalogue["archives"]) == set(calendar(period)), "missing catalog entries"
@@ -275,6 +310,7 @@ def build(src: Path, out: Path, pin: str | None = None, period: str = "year"):
         receipt = _root(out, "receipts") / (t + ".json")
         if receipt.exists():
             r = read_json(receipt)
+            same_aggregation({"aggregation": ACTIVE} if traded else {}, r)
             require(
                 r["date"] == t
                 and r["zip_sha256"] == meta["sha256"]
@@ -286,10 +322,10 @@ def build(src: Path, out: Path, pin: str | None = None, period: str = "year"):
                 require(file_hash(archive) == meta["sha256"], "changed input ZIP")
         else:
             try:
-                names, b, counts = read_archive(archive, t, meta)
+                names, b, counts = read_archive(archive, t, meta, traded=traded)
             except Exception as exc:
                 raise ValueError(f"review {t}: {exc}") from exc
-            r = commit(out, t, names, b, counts, meta, period)
+            r = commit(out, t, names, b, counts, meta, period, traded=traded)
             del b
         total.update(r["counts"])
         labels.update(symbols(r["names"]))
@@ -313,6 +349,8 @@ def build(src: Path, out: Path, pin: str | None = None, period: str = "year"):
             k: symbol_class(k) for k in sorted(labels) if symbol_class(k) != "crypto"
         },
     }
+    if traded:
+        doc["aggregation"] = ACTIVE
     path = out / "manifest.json"
     _save(path, doc)
     digest = file_hash(path)
@@ -331,13 +369,18 @@ def main():
     p.add_argument("archives", type=Path)
     p.add_argument("output", type=Path)
     p.add_argument("--period", choices=("year", "next"), default="year")
+    p.add_argument(
+        "--legacy-calendar",
+        action="store_true",
+        help="Reproduce pre-V31 calendar OHLC only",
+    )
     gr = p.add_mutually_exclusive_group(required=True)
     gr.add_argument("--seal")
     gr.add_argument("--stage", action="store_true")
     a = p.parse_args()
     if a.seal is not None and not re.fullmatch("[0-9a-f]{64}", a.seal):
         raise ValueError("invalid SHA")
-    print(build(a.archives, a.output, a.seal, a.period))
+    print(build(a.archives, a.output, a.seal, a.period, traded=not a.legacy_calendar))
 
 
 if __name__ == "__main__":

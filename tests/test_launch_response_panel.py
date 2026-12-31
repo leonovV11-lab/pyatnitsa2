@@ -34,6 +34,16 @@ def synthetic():
 
 
 class Panel(unittest.TestCase):
+    def test_holdout_rejects_two_aggregation_rules_before_first_bar(self):
+        from pathlib import Path
+
+        from research_launch_response_panel import holdout
+
+        legacy = (Path("unused"), {})
+        updated = (Path("unused"), {"aggregation": "active-minutes-v1"})
+        with self.assertRaisesRegex(ValueError, "aggregation"):
+            next(holdout(legacy, updated, ("AAA-USDT",)))
+
     def test_enriched_features_and_illiquid_rows(self):
         a = synthetic()
         a[0, 2, :] = np.nan

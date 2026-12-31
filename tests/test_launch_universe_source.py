@@ -29,6 +29,23 @@ def parse_rows(lines):
 
 
 class Source(unittest.TestCase):
+    def test_only_prints_determine_ohlc_when_the_bar_traded(self):
+        rows = [candle(i, vol=2 if i in (1, 3) else 0) for i in range(5)]
+        # A stale price inside the interval must not distort the low.
+        rows[2] = rows[2].replace(b",102,103,101,102,", b",22,22,22,22,")
+        _, b, info = parse_rows(rows)
+        np.testing.assert_array_equal(b[0, 0], [101, 104, 100, 103, 4, 408])
+        self.assertEqual((info["complete"], info["active"]), (1, 1))
+        _, old, _ = parse(io.BytesIO(HEADER + b"".join(rows)), DATE, 2, traded=False)
+        np.testing.assert_array_equal(old[0, 0], [100, 105, 22, 104, 4, 408])
+
+    def test_single_print_last_minute_and_missing_slot(self):
+        rows = [candle(i, vol=2 if i == 4 else 0) for i in range(5)]
+        _, b, _ = parse_rows(rows[::-1])
+        np.testing.assert_array_equal(b[0, 0], [104, 105, 103, 104, 2, 208])
+        _, broken, _ = parse_rows(rows[1:])
+        self.assertTrue(np.isnan(broken[0, 0]).all())
+
     def test_clock_and_exact_boundaries(self):
         d = dates()
         self.assertEqual((len(d), d[0], d[-1]), (396, DATE, "2026-07-01"))

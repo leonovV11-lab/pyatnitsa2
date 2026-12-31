@@ -20,7 +20,14 @@ from research_launch_flow_verify import unpack
 from research_launch_holdout_data import _file
 from research_launch_panel import safe_npz
 from research_launch_response_target import HORIZON, TARGET, observations
-from research_launch_universe_data import day, label, read_json, read_seal, symbols
+from research_launch_universe_data import (
+    day,
+    label,
+    read_json,
+    read_seal,
+    same_aggregation,
+    symbols,
+)
 from research_launch_universe_features import (
     AFTER,
     BLOCK,
@@ -91,6 +98,7 @@ def placement(t):
 
 def holdout(previous, latest, names):
     """Weekly streaming of test prices spanning two archive sources."""
+    same_aggregation(previous[1], latest[1])
     lookup = {k: i for i, k in enumerate(names)}
     last = None
     for t in range(STOP, TEST_STOP, BLOCK):
