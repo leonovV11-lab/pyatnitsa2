@@ -23,6 +23,24 @@ from research_launch_universe_data import (
 
 
 class DailyData(unittest.TestCase):
+    def test_extra_archive_ends_before_past_and_is_independently_sealed(self):
+        from research_launch_universe_data import CATALOGUES, calendar
+
+        extra = calendar("extra")
+        self.assertEqual(
+            (len(extra), extra[0], extra[-1]), (53, "2024-09-09", "2024-10-31")
+        )
+        for p in ("past", "year", "next"):
+            self.assertTrue(set(extra).isdisjoint(calendar(p)))
+            with self.assertRaises(ValueError):
+                label(extra[0], p)
+        self.assertEqual(
+            CATALOGUES["extra"],
+            "297f52483a54fca18028fc7e8ca64620bba071377533548b1d49449520972d4b",
+        )
+        self.assertEqual(label(extra[-1], "extra"), "2024-10-31.npz")
+        self.assertRaises(ValueError, label, "2024-11-01", "extra")
+
     def test_past_series_separate_from_warmup_and_its_own_seal(self):
         from research_launch_universe_data import CATALOGUES, calendar
 

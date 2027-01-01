@@ -96,6 +96,18 @@ TIMEOUT = {
 }
 
 
+CATCH_UP = replace(BASE, cap=0.01, lifetime=12)
+LAG = {
+    "lag": CATCH_UP,
+    "simple": CATCH_UP,
+    "leader": CATCH_UP,
+    "zero": replace(CATCH_UP, fee=0.0, impact=0.0),
+    "stress": replace(CATCH_UP, fee=0.003, impact=0.003),
+    "late": replace(CATCH_UP, lag=2),
+    "rolling": CATCH_UP,
+}
+
+
 def threshold(close, base, percent, exact=False):
     if exact:
         return dec(close) * 100 <= dec(base) * percent
@@ -111,6 +123,7 @@ def profile(study, policy):
         "reclaim": RECLAIM,
         "strength": STRENGTH,
         "timeout": TIMEOUT,
+        "lag": LAG,
     }
     if study not in arms or policy not in arms[study]:
         raise ValueError("unknown study or account")

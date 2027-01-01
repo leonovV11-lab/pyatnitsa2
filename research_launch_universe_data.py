@@ -72,14 +72,19 @@ METALS = frozenset(("PAXG", "XAUT", "XAU", "XAG", "XAUT0"))
 
 
 CATALOGUES = {
+    "extra": "297f52483a54fca18028fc7e8ca64620bba071377533548b1d49449520972d4b",
     "year": CATALOGUE,
     "past": "2c9fa0b3ad619cefc440b76247a4d6a8d6fa1d9fbb0f44c401f77a415e44edf1",
     "next": "b014ee85c9bc1d7bdba5ebbd5eaadc660a5d9643a43bd9d6a2c66bbd8d630361",
 }
 
 
-@lru_cache(maxsize=3)
+@lru_cache(maxsize=4)
 def calendar(period: str):
+    if period == "extra":
+        return tuple(
+            (date(2024, 9, 9) + timedelta(days=j)).isoformat() for j in range(53)
+        )
     if period == "year":
         return dates()
     if period == "past":
@@ -373,7 +378,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("archives", type=Path)
     p.add_argument("output", type=Path)
-    p.add_argument("--period", choices=("year", "next", "past"), default="year")
+    p.add_argument(
+        "--period", choices=("year", "next", "past", "extra"), default="year"
+    )
     p.add_argument(
         "--legacy-calendar",
         action="store_true",
