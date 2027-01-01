@@ -23,6 +23,29 @@ from research_launch_universe_data import (
 
 
 class DailyData(unittest.TestCase):
+    def test_spring_and_video_without_implicit_fills(self):
+        from research_launch_universe_data import CATALOGUES, calendar
+
+        tags = calendar("spring")
+        self.assertEqual(
+            (len(tags), tags[0], tags[-1]), (83, "2024-04-30", "2024-07-21")
+        )
+        self.assertEqual(calendar("video"), ("2026-12-31",))
+        self.assertEqual(
+            CATALOGUES["spring"],
+            "e8e69cc6d21d5222321c282761e4f3ec9a452bb5773b1895232cec701d025a81",
+        )
+        self.assertEqual(
+            CATALOGUES["video"],
+            "9b06241324036421b4ac8a55a71117462331f02276fe0e909852ba4f4960e526",
+        )
+        for k in ("extra", "past", "year", "next"):
+            self.assertTrue(set(tags).isdisjoint(calendar(k)))
+            with self.assertRaises(ValueError):
+                label("2026-12-31", k)
+        self.assertRaises(ValueError, label, "2027-01-01", "video")
+        self.assertRaises(ValueError, label, "2024-07-22", "spring")
+
     def test_extra_archive_ends_before_past_and_is_independently_sealed(self):
         from research_launch_universe_data import CATALOGUES, calendar
 

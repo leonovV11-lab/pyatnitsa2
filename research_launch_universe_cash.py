@@ -108,6 +108,21 @@ LAG = {
 }
 
 
+SHOCK = {
+    name: replace(LAG[base], lifetime=24)
+    for name, base in {
+        "shock": "lag",
+        "flow": "lag",
+        "bounce": "lag",
+        "plain": "lag",
+        "zero": "zero",
+        "stress": "stress",
+        "late": "late",
+        "rolling": "rolling",
+    }.items()
+}
+
+
 def threshold(close, base, percent, exact=False):
     if exact:
         return dec(close) * 100 <= dec(base) * percent
@@ -124,6 +139,7 @@ def profile(study, policy):
         "strength": STRENGTH,
         "timeout": TIMEOUT,
         "lag": LAG,
+        "shock": SHOCK,
     }
     if study not in arms or policy not in arms[study]:
         raise ValueError("unknown study or account")

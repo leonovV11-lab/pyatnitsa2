@@ -72,6 +72,10 @@ def windows(start, stop, names, parts, load):
 
 def inputs(series, sources):
     parts = periods(series)
+    return history(parts, sources, *DATES[series])
+
+
+def history(parts, sources, start, stop):
     require(set(sources) == set(parts), "missing or excess inputs")
     docs = {}
     union = set()
@@ -87,5 +91,4 @@ def inputs(series, sources):
         key = label(tag, part)
         return day(sources[part][0], tag, docs[part]["sha256"][key], part)
 
-    start, stop = DATES[series]
     return names, start, stop, windows(start, stop, names, parts, load)

@@ -248,6 +248,8 @@
     "research_launch_oracle_market.py",
     "research_launch_oracle_path.py",
     "research_launch_oracle_study.py",
+    "research_launch_shock_features.py",
+    "research_launch_shock_study.py",
     "research_launch_carry_rank.py",
     "research_launch_carry_report.py",
     "research_launch_carry_robust.py",

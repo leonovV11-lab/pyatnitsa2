@@ -6,7 +6,9 @@ import argparse
 import csv
 import math
 import statistics
+from collections.abc import Callable
 from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -28,12 +30,25 @@ TABLES = (*LEDGER, "days", "cuts", "decisions", "outcomes")
 LABELS = ("tick", "kind", "rank", "symbol", "due", "close", "change")
 
 
-def outcomes(rows, start, x, idx):
+@dataclass(frozen=True)
+class Experiment:
+    name: str
+    periods: tuple[str, ...]
+    policies: tuple[str, ...]
+    kinds: tuple[str, ...]
+    horizon: int
+    cuts: tuple[str, ...]
+    fields: tuple[str, ...]
+    engine: Callable
+    scanner: Callable
+
+
+def outcomes(rows, start, x, idx, horizon=HOUR):
     # Descriptive reference-to-close changes, never fed back to the strategy.
     observed = []
     for r in rows:
         t = r["tick"]
-        j = t - start + DAY + HOUR - 1
+        j = t - start + DAY + horizon - 1
         require(DAY <= j < 2 * DAY, "missing hour")
         bar = x[j, idx[r["symbol"]]]
         price = float(bar[3]) if traded(bar) else None
@@ -43,7 +58,7 @@ def outcomes(rows, start, x, idx):
                 "kind": r["kind"],
                 "rank": r["rank"],
                 "symbol": r["symbol"],
-                "due": t + HOUR,
+                "due": t + horizon,
                 "close": price,
                 "change": None if price is None else price / r["reference"] - 1,
             }
@@ -82,13 +97,13 @@ def independent(days, written):
     return results
 
 
-def advance(t, books, requests, idx, current):
+def advance(t, books, requests, idx, current, kinds=KINDS):
     for r in requests:
         require(t == r["tick"], "early or late decision")
-        if r["kind"] == "lag":
-            keys = ("lag", "zero", "stress", "late", "rolling")
+        if r["kind"] == kinds[0]:
+            keys = (kinds[0], "zero", "stress", "late", "rolling")
         else:
-            require(r["kind"] in ("leader", "simple"), "unknown control")
+            require(r["kind"] in kinds[1:], "unknown control")
             keys = (r["kind"],)
         for k in keys:
             books[k].request(
@@ -99,24 +114,39 @@ def advance(t, books, requests, idx, current):
 
 
 def simulate(path, series, names, start, stop, stream, pins):
+    rules = Experiment(
+        "lag", tuple(DATES), tuple(LAG), KINDS, HOUR, CUTS, FIELDS, Selection, scan
+    )
+    return replay(path, series, names, start, stop, stream, pins, rules)
+
+
+def replay(path, series, names, start, stop, stream, pins, rules: Experiment):
+    """Run the same chronological accounting for each registered classifier."""
+    core = rules.kinds[0]
+    require(
+        set(rules.kinds).isdisjoint(("zero", "late", "stress", "rolling"))
+        and set(rules.policies)
+        == set(rules.kinds) | {"zero", "late", "stress", "rolling"},
+        "inconsistent accounts",
+    )
     out = _root(path.parent, path.name)
     require(
-        series in DATES
+        series in rules.periods
         and start < stop
         and (stop - start) % DAY == 0
         and (not out.exists() or not any(out.iterdir())),
         "new output and full days required",
     )
     out.mkdir(parents=True, exist_ok=True)
-    strategy = Selection(names)
+    strategy = rules.engine(names)
     idx = {s: i for i, s in enumerate(names)}
-    rolling = Book("lag", "rolling", names, start, stop)
-    when = {k: [] for k in LAG}
-    curves = {k: [] for k in LAG}
-    written = dict.fromkeys(LAG, 0)
-    count = dict.fromkeys(KINDS, 0)
-    seen = dict.fromkeys(KINDS, 0)
-    positive = dict.fromkeys(KINDS, 0)
+    rolling = Book(rules.name, "rolling", names, start, stop)
+    when = {k: [] for k in rules.policies}
+    curves = {k: [] for k in rules.policies}
+    written = dict.fromkeys(rules.policies, 0)
+    count = dict.fromkeys(rules.kinds, 0)
+    seen = dict.fromkeys(rules.kinds, 0)
+    positive = dict.fromkeys(rules.kinds, 0)
     wide = peak = alt = 0
     clock = start
     tail = None
@@ -149,26 +179,26 @@ def simulate(path, series, names, start, stop, stream, pins):
                 )
             tail = x[DAY:].copy()
             books = {
-                k: rolling if k == "rolling" else Book("lag", k, names, t, t + DAY)
-                for k in LAG
+                k: rolling if k == "rolling" else Book(rules.name, k, names, t, t + DAY)
+                for k in rules.policies
             }
             position = {
                 k: tuple(len(getattr(b, a)) for a in LEDGER) for k, b in books.items()
             }
             rows = []
             cuts = []
-            for j, (cut, requests) in enumerate(scan(t, x, strategy)):
+            for j, (cut, requests) in enumerate(rules.scanner(t, x, strategy)):
                 require(cut["tick"] == t + j == clock and j < DAY, "missing cut")
                 wide += cut["wide"]
                 alt += cut["liquid"]
                 peak = max(peak, cut["liquid"])
                 cuts.append(cut)
                 rows.extend(requests)
-                advance(clock, books, requests, idx, x[DAY + j])
+                advance(clock, books, requests, idx, x[DAY + j], rules.kinds)
                 clock += 1
             require(clock == t + DAY, "missing slices")
-            dump("cuts", cuts, CUTS)
-            dump("decisions", rows, FIELDS)
+            dump("cuts", cuts, rules.cuts)
+            dump("decisions", rows, rules.fields)
             for k, b in books.items():
                 if k != "rolling":
                     b.summary()
@@ -189,7 +219,7 @@ def simulate(path, series, names, start, stop, stream, pins):
                             for r in getattr(b, name)[offset:]
                         ],
                     )
-            labels = outcomes(rows, t, x, idx)
+            labels = outcomes(rows, t, x, idx, rules.horizon)
             dump("outcomes", labels, LABELS)
             for y in labels:
                 k = y["kind"]
@@ -205,10 +235,10 @@ def simulate(path, series, names, start, stop, stream, pins):
                 dump(table, [], ("policy", "date"))
     accounts = {
         k: rolling.summary() if k == "rolling" else independent(when[k], written[k])
-        for k in LAG
+        for k in rules.policies
     }
     for k, u in accounts.items():
-        kind = k if k in KINDS else "lag"
+        kind = k if k in rules.kinds else core
         require(count[kind] == u["orders"] + u["skipped"], "lost decisions")
     safe_npz(out / "equity.npz", **{k: np.asarray(path) for k, path in curves.items()})
     files = [n + ".csv" for n in TABLES] + ["equity.npz"]
@@ -223,9 +253,9 @@ def simulate(path, series, names, start, stop, stream, pins):
         "max_simultaneous": peak,
     }
     result = {
-        "study": "lag",
+        "study": rules.name,
         "venue": "OKX spot",
-        "primary": "lag",
+        "primary": core,
         "start": FUNDS,
         "first_tick": start,
         "stop_tick": stop,
