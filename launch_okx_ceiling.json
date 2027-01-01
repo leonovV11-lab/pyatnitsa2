@@ -18,6 +18,14 @@
   ],
   "last_msk": "2026-06-30",
   "manifest_sha256": "a07c4334bd346f2de550fa06f4e286f892ea8080f266145ed75c4fb971746526",
+  "model_terms": {
+    "all_positive_starts_excluded": true,
+    "largest_possible_start_upper": "7.703638",
+    "max_share_per_bar": "0.01",
+    "minimum_purchase_usdt": "10",
+    "required_at_minimum": "25815162.66",
+    "sales_upper_with_cushion": "19887065.46"
+  },
   "recorded": {
     "active_assets": 301,
     "assets": 384,

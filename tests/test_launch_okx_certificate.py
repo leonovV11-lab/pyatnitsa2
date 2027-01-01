@@ -89,6 +89,26 @@ class TestCashBound(unittest.TestCase):
         )
         self.assertEqual(below["minimum_terminal"], "54211841577.84")
 
+    def test_any_initial_funds_for_the_frozen_cash_terms(self):
+        from research_launch_universe_cash import MINIMUM, SHARE
+
+        self.assertEqual(proof.MODEL_MIN, Decimal(str(MINIMUM)))
+        self.assertEqual(proof.MODEL_SHARE, SHARE)
+        result = proof.model_bound(Decimal("1988705525.2886518271741"))
+        self.assertEqual(result["sales_upper_with_cushion"], "19887065.46")
+        self.assertEqual(result["required_at_minimum"], "25815162.66")
+        self.assertEqual(result["largest_possible_start_upper"], "7.703638")
+        self.assertTrue(result["all_positive_starts_excluded"])
+
+    def test_loose_condition_may_be_inconclusive(self):
+        m = proof.model_bound(Decimal(3000000000))
+        self.assertFalse(m["all_positive_starts_excluded"])
+        self.assertGreater(Decimal(m["largest_possible_start_upper"]), proof.MODEL_MIN)
+        with self.assertRaises(ValueError):
+            proof.model_bound(Decimal("NaN"))
+        with self.assertRaises(ValueError):
+            proof.model_bound(Decimal(-1))
+
     def test_bad_archive_manifest(self):
         from tempfile import TemporaryDirectory
 

@@ -16,7 +16,7 @@ import hashlib
 import json
 import re
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal, localcontext
+from decimal import ROUND_CEILING, Decimal, localcontext
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -114,6 +114,41 @@ def bound(turnover: Decimal, days: int = N_DAYS):
         }
 
 
+MODEL_MIN = Decimal(10)
+MODEL_SHARE = Decimal(".01")
+
+
+def model_bound(turnover: Decimal):
+    """One account, no inventory at inception and at most one holding per pair.
+
+    Under the replay's spot terms the first purchase requires at least
+    MODEL_MIN in cash. A sale consumes at most MODEL_SHARE of the bar's base
+    quantity at VWAP or worse, hence the same share of gross quote turnover.
+    Add the same one-sided cushion as in the V26 aggregate capacity check.
+    Neither a starting amount below the minimum nor a shortfall on day 365
+    permits daily compounding. No claim about a fixed daily amount.
+    """
+    if not turnover.is_finite() or turnover < 0:
+        raise ValueError("invalid turnover")
+    with localcontext() as ctx:
+        ctx.prec = 1200
+        growth = TARGET ** (N_DAYS - 1) * (TARGET - 1)
+        sales = turnover * MODEL_SHARE * (1 + Decimal("1e-8")) + 10
+        minimum_gain = MODEL_MIN * growth
+        return {
+            "max_share_per_bar": str(MODEL_SHARE),
+            "minimum_purchase_usdt": str(MODEL_MIN),
+            "sales_upper_with_cushion": str(
+                sales.quantize(Decimal(".01"), rounding=ROUND_CEILING)
+            ),
+            "required_at_minimum": format(minimum_gain, ".2f"),
+            "largest_possible_start_upper": str(
+                (sales / growth).quantize(Decimal(".000001"), rounding=ROUND_CEILING)
+            ),
+            "all_positive_starts_excluded": bool(sales < minimum_gain),
+        }
+
+
 def certificate(folder: Path):
     raw = (folder / "manifest.json").read_bytes()
     if hashlib.sha256(raw).hexdigest() != SHA:
@@ -171,6 +206,7 @@ def certificate(folder: Path):
             "sources": sources,
             "recorded": counts.finish(),
             "cash_settlement": bound(counts.amount),
+            "model_terms": model_bound(counts.amount),
         }
 
 
@@ -203,6 +239,7 @@ def main():
         or sum(x["symbol_minutes"] for x in result["sources"])
         != result["recorded"]["symbol_minutes"]
         or result["cash_settlement"] != bound(q)
+        or result["model_terms"] != model_bound(q)
     ):
         raise ValueError("record fails arithmetic or date checks")
     print(
@@ -211,6 +248,7 @@ def main():
         else "Arithmetic check only"
     )
     print(json.dumps(result["cash_settlement"], sort_keys=True))
+    print(json.dumps(result["model_terms"], sort_keys=True))
 
 
 if __name__ == "__main__":
